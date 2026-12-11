@@ -1,0 +1,46 @@
+{
+  "name": "typespace",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:http": "VITE_API_MODE=http vite",
+    "dev:fullstack": "sh -c 'trap \"kill 0\" INT TERM EXIT; bun run src/server/index.ts & VITE_API_MODE=http vite'",
+    "server": "bun run src/server/index.ts",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "oxlint",
+    "lint:fix": "oxlint --fix",
+    "typecheck": "tsc --noEmit",
+    "test": "bun --bun vitest run",
+    "test:coverage": "bun --bun vitest run --coverage",
+    "test:watch": "bun --bun vitest",
+    "check": "bun run lint && bun run typecheck && bun run test"
+  },
+  "dependencies": {
+    "drizzle-orm": "^0.45.4",
+    "effect": "4.2.0",
+    "prosemirror-commands": "^1.7.1",
+    "prosemirror-history": "^1.4.1",
+    "prosemirror-inputrules": "^1.5.1",
+    "prosemirror-keymap": "^1.2.3",
+    "prosemirror-model": "^1.25.1",
+    "prosemirror-state": "^1.4.3",
+    "prosemirror-view": "^1.38.1"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "^0.74.2",
+    "@effect/vitest": "4.2.0",
+    "@oxlint/plugins": "1.96.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/bun": "^1.4.5",
+    "@vitest/coverage-v8": "^5.1.2",
+    "oxlint": "1.96.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "upstream": "https://github.com/dmmulroy/anti-slop",
+  "commit": "63dbb09f73438e550a6991dc6d778f979ffbf183",
+  "vendoredAt": "2026-12-06",
+  "notes": "Vendored src/ with both generic anti-slop rules and opt-in anti-slop-effect rules."
+}

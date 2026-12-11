@@ -1,0 +1,158 @@
+## Style Guide
+
+### General Principles
+
+- Keep things in one function unless composable or reusable
+- Validate unknown values once at the boundary that owns them. Pass typed values inward instead of repeating `typeof value === "object"` and property-existence checks. Do not defensively revalidate values already guaranteed by a schema, constructor, or internal type.
+- Do not extract single-use helpers preemptively. Inline the logic at the call site unless the helper is reused, hides a genuinely complex boundary, or has a clear independent name that improves the caller.
+- Before adding complexity for a speculative or vanishingly unlikely race or security edge case, explain the concrete failure mode, likelihood, and complexity cost to the user and get their buy-in. Do not silently expand scope for theoretical robustness.
+- Avoid `try`/`catch` where possible
+- Avoid using the `any` type
+- Use Bun APIs when possible, like `Bun.file()`
+- Rely on type inference when possible; avoid explicit type annotations or interfaces unless necessary for exports or clarity
+- Prefer functional array methods (`flatMap`, `filter`, `map`) over `for` loops; use type guards on `filter` to maintain type inference downstream
+- In Effect generators, bind services to named variables before calling methods. Do not use nested service yields such as `yield* (yield* Foo.Service).bar()`.
+
+Reduce total variable count by inlining when a value is only used once.
+
+```ts
+// Good
+const journal = await Bun.file(path.join(dir, "journal.json")).json()
+
+// Bad
+const journalPath = path.join(dir, "journal.json")
+const journal = await Bun.file(journalPath).json()
+```
+
+### Destructuring
+
+Avoid unnecessary destructuring. Use dot notation to preserve context.
+
+```ts
+// Good
+obj.a
+obj.b
+
+// Bad
+const { a, b } = obj
+```
+
+### Filenames
+
+Use `kebab-case` for all source, test, style, and config filenames (for example `editor-engine.ts`, `editor-engine.test.ts`, `app-shell.ts`, `drizzle-server-repo.ts`). Enforced via `unicorn/filename-case` in `oxlint.config.ts`.
+
+### Imports
+
+- Never alias imports. Do not use `import { foo as bar } from "..."` or renamed imports like `resolve as pathResolve`.
+- Never use type-position `import("...")` references such as `Schema.declare<import("./editor/contract.ts").EditorAction>`. Only when two imports genuinely collide on a name and no other option exists, an aliased type import (`import type { Foo as FooDefinition } from "..."`) is permitted as a last resort — still strongly preferred not to.
+- Never use star imports. Do not use `import * as Foo from "..."` or `import type * as Foo from "..."`.
+- If a namespace-style value is needed, import the module's own exported namespace by name, then reference `Module.Member`.
+- Prefer dynamic imports for heavy modules that are only needed in selected code paths, especially in startup-sensitive entrypoints. Destructure dynamic import bindings near the top of the narrowest scope that needs them so they read like normal imports. Avoid inline chains such as `await import("./module").then((mod) => mod.value())` or `(await import("./module")).value()`. Keep branch-specific imports inside the branch that needs them to preserve lazy loading.
+
+### Variables
+
+Prefer `const` over `let`. Use ternaries or early returns instead of reassignment.
+
+```ts
+// Good
+const foo = condition ? 1 : 2
+
+// Bad
+let foo
+if (condition) foo = 1
+else foo = 2
+```
+
+### Control Flow
+
+Avoid `else` statements. Prefer early returns.
+
+```ts
+// Good
+function foo() {
+  if (condition) return 1
+  return 2
+}
+
+// Bad
+function foo() {
+  if (condition) return 1
+  else return 2
+}
+```
+
+### Complex Logic
+
+When a function has several validation branches or supporting details, make the main function read as the happy path and move supporting details into small helpers below it.
+
+```ts
+// Good
+export function loadThing(input: unknown) {
+  const config = requireConfig(input)
+  const metadata = readMetadata(input)
+  return createThing({ config, metadata })
+}
+
+function requireConfig(input: unknown) {
+  // ...
+}
+```
+
+- Keep helpers close to the code they support, below the main export when that improves readability.
+- Do not over-abstract simple expressions into many single-use helpers; extract only when it names a real concept like `requireConfig` or `readMetadata`.
+- Do not return `Effect` from helpers unless they actually perform effectful work. Synchronous parsing, validation, and option building should stay synchronous.
+- Prefer Effect schema helpers such as `Schema.UnknownFromJsonString` and `Schema.decodeUnknownOption` over manual `JSON.parse` wrapped in `Effect.try` when parsing untrusted JSON strings.
+- Add comments for non-obvious constraints and surprising behavior, not for obvious assignments or control flow.
+
+### Schema Definitions (Drizzle)
+
+Use `snake_case` for field names so column names don't need to be redefined as strings.
+
+```ts
+// Good
+const table = sqliteTable("session", {
+  id: text().primaryKey(),
+  project_id: text().notNull(),
+  created_at: integer().notNull(),
+})
+
+// Bad
+const table = sqliteTable("session", {
+  id: text("id").primaryKey(),
+  projectID: text("project_id").notNull(),
+  createdAt: integer("created_at").notNull(),
+})
+```
+
+### Module Exports & Naming
+
+- **Export only intentional public surface**: Keep internal helpers, row codecs, sub-schemas, and internal component `Props` schemas unexported so every `export` documents a real contract.
+- **Align module exports with filenames and Effect roles**:
+  - Pure logic / helpers (`export.ts`, `repo-helpers.ts`, `block-commands.ts`): export named pure functions (primary export matching filename when the module represents one main function).
+  - Effect services (`media-client.ts`, `workspace-sync.ts`): export the `Context.Service` tag (`ClientMediaService`, `EditorEngineService`) and explicit `Layer` constructors (`localMediaClientLayer`, `httpMediaClientLayer`).
+  - UI features (`sidebar.ts`, `header.ts`): export the `Html.component` (`Sidebar`, `Header`) and its `Events` schema (`SidebarEvents`, `HeaderEvents`).
+  - Thin wiring & pure declarations (`schema.ts`, `contract.ts`, `contracts.ts`, `typespace-api.ts`, `services.ts`, `main.ts`, `index.ts`, thin `features/*/handler.ts`): no standalone unit test file required.
+- **No internal barrel re-exports**: Import symbols directly from their owning leaf module instead of re-exporting them through sibling components.
+
+### Testing
+
+- **Co-locate 1:1 with the module under test** (`export.ts` → `export.test.ts`, `block-commands.ts` → `block-commands.test.ts`, `sidebar.ts` → `sidebar.test.ts`). Test files must respect the same layer boundaries as production code (e.g., `src/shared/**/*.test.ts` never imports from `src/client/editor/` or `src/client/ui/`).
+- **Cover every exported runtime symbol**: Each behavioral module's `*.test.ts` file should contain a `describe("<exportedSymbol>", ...)` block for every exported runtime function, `Layer`, `Mount`, or `Html.component` (thin declaration/wiring files and HTTP route handlers are covered via `tsc`, contract suites, and `src/server/http/router.test.ts`).
+- **One behavior per test, grouped by `describe`**: Keep each test focused on a single capability (Arrange → Act → Assert). Avoid kitchen-sink tests that chain unrelated scenarios in a single `it` block.
+- **Prefer small fixture builders over copy-paste setup**: Extract lightweight local builders (`makeStory`, `makeDoc`, `makeState`) so splitting tests stays concise.
+- **Use `it(...)` for pure synchronous code and `it.effect(...)` for Effects**: Do not wrap pure synchronous assertions in `Effect.sync`.
+- **Use deterministic Effect primitives**: Use `TestClock.adjust(...)` for sleeps/debounces, `Deferred`/`Queue`/`Latch` completed inside the target fiber for async synchronization, and `TestService` + `Layer.effectContext` for stateful fakes with failure injection. Never use `vi.mock` or `Effect.yieldNow` to paper over race conditions.
+- **Share contract suites across swappable implementations**: When multiple layers implement the same service (such as `InMemoryServerRepoLayer` and `DrizzleServerRepoLayer`), put behavioral tests in a shared `*.contract.ts` helper and run it against each implementation.
+- **Never hide assertions behind `if` branches**: Assert the discriminant and unwrap (or call `expect.unreachable()`) so a failed precondition cannot silently skip assertions.
+
+```ts
+// Good
+expect(Option.isSome(loaded)).toBe(true)
+const snapshot = Option.getOrThrow(loaded)
+expect(snapshot.theme).toBe("dark")
+
+// Bad
+if (Option.isSome(loaded)) {
+  expect(loaded.value.theme).toBe("dark")
+}
+```

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.vite/
+coverage/
+data/
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.local
+.env
+.env.*
+.DS_Store
+.zed/
+native/target/

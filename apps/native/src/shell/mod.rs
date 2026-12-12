@@ -19,6 +19,8 @@ use crate::sync::media::MediaClient;
 use crate::sync::{SyncSaveOutcome, VersionConflict, WorkspaceSync, create_workspace_sync};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::ThemePalette;
+use crate::theme_tokens::{MOTION_SIDEBAR_MS, RADIUS_XL, SIDEBAR_WIDTH};
+use crate::ui::{ButtonVariant, button, floating_pill};
 use crate::workspace::{Page, WorkspaceData, media_cache_dir, now_millis};
 
 actions!(
@@ -839,16 +841,8 @@ impl Render for AppShell {
                                 .child(format!("Deleted \"{name}\"")),
                         )
                         .child(
-                            div()
-                                .id("toast-undo-btn")
-                                .cursor_pointer()
-                                .px_2()
+                            button("toast-undo-btn", ButtonVariant::Accent, palette)
                                 .py_0p5()
-                                .rounded_md()
-                                .bg(palette.accent)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.elevated)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.undo_delete(window, cx);
                                 }))
@@ -872,13 +866,10 @@ impl Render for AppShell {
                 .flex()
                 .justify_center()
                 .child(
-                    div()
+                    floating_pill(palette)
                         .px_3p5()
                         .py_2()
-                        .rounded_xl()
-                        .bg(palette.bubble_bg)
-                        .border_1()
-                        .border_color(palette.bubble_border)
+                        .rounded(px(RADIUS_XL))
                         .shadow_lg()
                         .child(inner)
                         .with_animation(
@@ -947,9 +938,9 @@ impl Render for AppShell {
                             .child(sidebar_el)
                             .with_animation(
                                 SharedString::from(format!("sidebar-open-{anim_seq}")),
-                                Animation::new(Duration::from_millis(170))
+                                Animation::new(Duration::from_millis(MOTION_SIDEBAR_MS))
                                     .with_easing(ease_out_quint()),
-                                |el, delta| el.w(px(250. * delta)).opacity(0.4 + 0.6 * delta),
+                                |el, delta| el.w(px(SIDEBAR_WIDTH * delta)).opacity(0.4 + 0.6 * delta),
                             ),
                     )
                 }

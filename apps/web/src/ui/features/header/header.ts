@@ -2,7 +2,8 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { Folder, Page } from "@typespace/shared/domain/document"
-import { renderIcon } from "../../icons.ts"
+import { iconButton } from "../../primitives/icon-button.ts"
+import { statusPill } from "../../primitives/status-pill.ts"
 
 export const SaveStatus = Schema.Literals(["idle", "saved", "saving", "error"])
 
@@ -68,26 +69,23 @@ export const Header = Html.component({
           .key("header-left")
           .class("flex items-center gap-1.5 min-w-0")
           .children(
-            h.button
-              .attr("type", "button")
-              .attr("aria-label", props.sidebarOpen ? "Hide sidebar" : "Show sidebar")
-              .attr("aria-pressed", props.sidebarOpen ? "true" : "false")
-              .class(
-                "w-7 h-7 rounded-md inline-flex items-center justify-center text-[var(--ed-ink-2)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] active:scale-[0.96] transition-colors cursor-pointer shrink-0",
-              )
-              .on("click", () => HeaderMessage.ClickedToggleSidebar())
-              .children(renderIcon(h, "sidebar")),
+            iconButton(h, {
+              icon: "sidebar",
+              label: props.sidebarOpen ? "Hide sidebar" : "Show sidebar",
+              size: "md",
+              pressed: props.sidebarOpen,
+              className: "active:scale-[0.96]",
+              onClick: () => HeaderMessage.ClickedToggleSidebar(),
+            }),
             !props.sidebarOpen &&
-              h.button
-                .key("header-search")
-                .attr("type", "button")
-                .attr("aria-label", "Search pages")
-                .attr("title", "Search pages (Cmd+K)")
-                .class(
-                  "w-7 h-7 rounded-md inline-flex items-center justify-center text-[var(--ed-ink-2)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] active:scale-[0.96] transition-colors cursor-pointer shrink-0",
-                )
-                .on("click", () => HeaderMessage.ClickedOpenSearch())
-                .children(renderIcon(h, "search")),
+              iconButton(h, {
+                icon: "search",
+                label: "Search pages",
+                title: "Search pages (Cmd+K)",
+                size: "md",
+                className: "active:scale-[0.96]",
+                onClick: () => HeaderMessage.ClickedOpenSearch(),
+              }).key("header-search"),
             h.nav
               .attr("aria-label", "Breadcrumb")
               .class("flex items-center gap-1.5 text-xs min-w-0 ml-1")
@@ -121,73 +119,53 @@ function renderConnectionIndicator(
   if (connectionStatus === "silent" || connectionStatus === "connected") return false
 
   if (connectionStatus === "offline") {
-    return h.span
-      .key("conn-offline")
-      .attr("title", "Offline — edits saved locally")
-      .class(
-        "typespace-fade inline-flex items-center gap-1.5 text-[11px] text-[var(--ed-ink-muted)] select-none",
-      )
-      .children(
-        h.span
-          .attr("aria-hidden", "true")
-          .class("w-1.5 h-1.5 rounded-full bg-amber-500/80"),
-        h.span.class("sr-only sm:not-sr-only").children("Offline"),
-      )
+    return statusPill(h, {
+      label: "Offline",
+      title: "Offline — edits saved locally",
+      tone: "warning",
+      compactLabelOnMobile: true,
+      className: "typespace-fade",
+    }).key("conn-offline")
   }
 
-  return h.span
-    .key("conn-reconnecting")
-    .attr("title", "Reconnecting to live sync…")
-    .class(
-      "typespace-fade inline-flex items-center gap-1.5 text-[11px] text-[var(--ed-ink-muted)] select-none",
-    )
-    .children(
-      h.span
-        .attr("aria-hidden", "true")
-        .class("w-1.5 h-1.5 rounded-full bg-[var(--ed-ink-muted)] animate-pulse"),
-      h.span.class("sr-only sm:not-sr-only").children("Reconnecting…"),
-    )
+  return statusPill(h, {
+    label: "Reconnecting…",
+    title: "Reconnecting to live sync…",
+    tone: "muted",
+    pulse: true,
+    compactLabelOnMobile: true,
+    className: "typespace-fade",
+  }).key("conn-reconnecting")
 }
 
 function renderSaveIndicator(h: Html.H<typeof HeaderMessage.Type>, saveStatus: SaveStatus) {
   if (saveStatus === "idle") return false
 
   if (saveStatus === "error") {
-    return h.button
-      .key("save-error")
-      .attr("type", "button")
-      .attr("title", "Save failed. Click to retry.")
-      .class(
-        "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:bg-[var(--ed-subtle-hover)] transition-colors cursor-pointer",
-      )
-      .on("click", () => HeaderMessage.ClickedRetrySave())
-      .children(
-        h.span.attr("aria-hidden", "true").class("w-1.5 h-1.5 rounded-full bg-amber-500"),
-        h.span.children("Retry save"),
-      )
+    return statusPill(h, {
+      label: "Retry save",
+      title: "Save failed. Click to retry.",
+      tone: "warning",
+      onClick: () => HeaderMessage.ClickedRetrySave(),
+    }).key("save-error")
   }
 
   if (saveStatus === "saving") {
-    return h.span
-      .key("save-saving")
-      .attr("title", "Saving...")
-      .class("typespace-saving-delay inline-flex items-center gap-1.5 text-[11px] text-[var(--ed-ink-muted)]")
-      .children(
-        h.span
-          .attr("aria-hidden", "true")
-          .class("w-1.5 h-1.5 rounded-full bg-[var(--ed-accent)] animate-pulse"),
-        h.span.class("sr-only sm:not-sr-only").children("Saving…"),
-      )
+    return statusPill(h, {
+      label: "Saving…",
+      title: "Saving...",
+      tone: "accent",
+      pulse: true,
+      compactLabelOnMobile: true,
+      className: "typespace-saving-delay",
+    }).key("save-saving")
   }
 
-  return h.span
-    .key("save-saved")
-    .attr("title", "Saved")
-    .class(
-      "typespace-saved-flash inline-flex items-center gap-1 text-[11px] text-[var(--ed-ink-muted)]/85 pointer-events-none select-none",
-    )
-    .children(
-      renderIcon(h, "check", { size: 11, strokeWidth: 2 }),
-      h.span.class("sr-only sm:not-sr-only").children("Saved"),
-    )
+  return statusPill(h, {
+    label: "Saved",
+    title: "Saved",
+    icon: "check",
+    compactLabelOnMobile: true,
+    className: "typespace-saved-flash opacity-85 pointer-events-none",
+  }).key("save-saved")
 }

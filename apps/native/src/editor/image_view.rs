@@ -7,6 +7,8 @@ use crate::editor::media::{ImageResizeState, ResizeSide};
 use crate::icons::{Icon, icon};
 use crate::text_input::TextInput;
 use crate::theme::ThemePalette;
+use crate::theme_tokens::{RADIUS_PILL, RADIUS_XL};
+use crate::ui::{ButtonVariant, IconButtonSurface, button, floating_pill, icon_button};
 
 pub struct ImageBlockProps<'a> {
     pub row_index: usize,
@@ -56,36 +58,31 @@ fn render_empty_image_bar(
             .child(icon(Icon::Link, px(14.), palette.ink_muted))
             .child(div().flex_1().min_w_0().child(input.clone()))
             .child(
-                div()
-                    .id(SharedString::from(format!("img-url-apply-{row_index}")))
-                    .cursor_pointer()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.ink_2)
-                    .hover(move |s| s.bg(palette.subtle_hover).text_color(palette.ink))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.submit_image_url_input(window, cx);
-                    }))
-                    .child("Apply"),
+                button(
+                    SharedString::from(format!("img-url-apply-{row_index}")),
+                    ButtonVariant::Ghost,
+                    palette,
+                )
+                .py_0p5()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.submit_image_url_input(window, cx);
+                }))
+                .child("Apply"),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!("img-url-cancel-{row_index}")))
-                    .cursor_pointer()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(move |s| s.bg(palette.subtle_hover))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.cancel_inline_input(window, cx);
-                    }))
-                    .child(icon(Icon::Close, px(12.), palette.ink_muted)),
+                icon_button(
+                    SharedString::from(format!("img-url-cancel-{row_index}")),
+                    Icon::Close,
+                    palette,
+                )
+                .size(px(22.))
+                .icon_size(px(12.))
+                .muted(true)
+                .tooltip("Cancel")
+                .build()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.cancel_inline_input(window, cx);
+                })),
             )
             .into_any_element()
     } else {
@@ -132,36 +129,31 @@ fn render_empty_image_bar(
                     .items_center()
                     .gap_1()
                     .child(
-                        div()
-                            .id(SharedString::from(format!("img-paste-link-{row_index}")))
-                            .cursor_pointer()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.ink_muted)
-                            .hover(move |s| s.bg(palette.subtle_hover).text_color(palette.ink))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_image_url_input(node_pos, window, cx);
-                            }))
-                            .child("Paste link"),
+                        button(
+                            SharedString::from(format!("img-paste-link-{row_index}")),
+                            ButtonVariant::Ghost,
+                            palette,
+                        )
+                        .text_color(palette.ink_muted)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_image_url_input(node_pos, window, cx);
+                        }))
+                        .child("Paste link"),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("img-empty-rm-{row_index}")))
-                            .cursor_pointer()
-                            .w(px(22.))
-                            .h(px(22.))
-                            .rounded_md()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |s| s.bg(palette.subtle_hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_block(row_index, cx);
-                            }))
-                            .child(icon(Icon::Close, px(12.), palette.ink_muted)),
+                        icon_button(
+                            SharedString::from(format!("img-empty-rm-{row_index}")),
+                            Icon::Close,
+                            palette,
+                        )
+                        .size(px(22.))
+                        .icon_size(px(12.))
+                        .muted(true)
+                        .tooltip("Remove block")
+                        .build()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.delete_block(row_index, cx);
+                        })),
                     ),
             )
             .into_any_element()
@@ -171,7 +163,7 @@ fn render_empty_image_bar(
         .id(SharedString::from(format!("block-img-empty-{row_index}")))
         .my_3()
         .w_full()
-        .rounded_xl()
+        .rounded(px(RADIUS_XL))
         .border_1()
         .border_dashed()
         .border_color(palette.border_strong)
@@ -194,18 +186,11 @@ fn render_loaded_image(props: ImageBlockProps<'_>, cx: &mut Context<ProseEditor>
     let inner_w = (display_w - px(2.)).max(px(160.));
     let is_resizing = props.live_resize.is_some();
 
-    let action_pill = div()
+    let action_pill = floating_pill(palette)
         .absolute()
         .top_2p5()
         .right_2p5()
         .p_0p5()
-        .rounded_full()
-        .bg(palette.bubble_bg)
-        .border_1()
-        .border_color(palette.bubble_border)
-        .shadow_md()
-        .flex()
-        .items_center()
         .gap_0p5()
         .opacity(0.0)
         .group_hover("image-card", |s| s.opacity(1.0))
@@ -216,7 +201,7 @@ fn render_loaded_image(props: ImageBlockProps<'_>, cx: &mut Context<ProseEditor>
                 .cursor_pointer()
                 .h(px(20.))
                 .px_2()
-                .rounded_full()
+                .rounded(px(RADIUS_PILL))
                 .flex()
                 .items_center()
                 .text_size(px(11.))
@@ -229,20 +214,20 @@ fn render_loaded_image(props: ImageBlockProps<'_>, cx: &mut Context<ProseEditor>
                 .child("Replace"),
         )
         .child(
-            div()
-                .id(SharedString::from(format!("img-rm-{row_index}")))
-                .cursor_pointer()
-                .w(px(20.))
-                .h(px(20.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(move |s| s.bg(palette.bubble_hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.delete_block(row_index, cx);
-                }))
-                .child(icon(Icon::Close, px(11.), palette.bubble_ink)),
+            icon_button(
+                SharedString::from(format!("img-rm-{row_index}")),
+                Icon::Close,
+                palette,
+            )
+            .size(px(20.))
+            .icon_size(px(11.))
+            .surface(IconButtonSurface::Bubble)
+            .pill()
+            .tooltip("Remove image")
+            .build()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.delete_block(row_index, cx);
+            })),
         );
 
     let resize_handle = |side: ResizeSide, id_suffix: &'static str| {
@@ -427,17 +412,11 @@ fn render_size_pill(width_pct: u8, palette: ThemePalette) -> impl IntoElement {
         .flex()
         .justify_center()
         .child(
-            div()
+            floating_pill(palette)
                 .px_2()
                 .py_0p5()
-                .rounded_full()
-                .bg(palette.bubble_bg)
-                .border_1()
-                .border_color(palette.bubble_border)
-                .shadow_md()
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.bubble_ink)
                 .child(format!("{width_pct}%")),
         )
 }

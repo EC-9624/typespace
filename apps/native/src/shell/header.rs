@@ -6,6 +6,8 @@ use crate::icons::{Icon, icon};
 use crate::shell::{AppShell, SaveVisual};
 use crate::sync::events::SseConnectionState;
 use crate::theme::ThemePalette;
+use crate::theme_tokens::HEADER_HEIGHT;
+use crate::ui::{ButtonVariant, StatusTone, button, icon_button, status_pill};
 
 pub fn render_header(
     shell: &AppShell,
@@ -30,37 +32,20 @@ pub fn render_header(
         .gap_2()
         .min_w_0()
         .child(
-            div()
-                .id("header-toggle-sidebar")
-                .cursor_pointer()
-                .w(px(26.))
-                .h(px(26.))
-                .rounded_md()
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(move |s| s.bg(palette.subtle))
+            icon_button("header-toggle-sidebar", Icon::Sidebar, palette)
+                .icon_size(px(15.))
+                .tooltip("Toggle sidebar (⌘\\)")
+                .build()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_sidebar(cx);
-                }))
-                .child(icon(Icon::Sidebar, px(15.), palette.ink_2)),
+                })),
         );
 
     if !sidebar_open {
         left = left.child(
-            div()
-                .id("header-search-fallback")
-                .cursor_pointer()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(palette.subtle)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .text_xs()
-                .text_color(palette.ink_2)
-                .hover(move |s| s.bg(palette.subtle_hover).text_color(palette.ink))
+            button("header-search-fallback", ButtonVariant::Subtle, palette)
+                .border_0()
+                .font_weight(FontWeight::NORMAL)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_search_palette(window, cx);
                 }))
@@ -96,26 +81,17 @@ pub fn render_header(
             .flex()
             .items_center()
             .gap_2()
+            .child(status_pill(
+                "Updated elsewhere",
+                None,
+                StatusTone::Danger,
+                palette,
+            ))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.danger)
-                    .child("Updated elsewhere"),
-            )
-            .child(
-                div()
-                    .id("header-conflict-reload")
-                    .cursor_pointer()
-                    .px_2()
+                button("header-conflict-reload", ButtonVariant::Subtle, palette)
                     .py_0p5()
-                    .rounded_md()
-                    .bg(palette.subtle)
-                    .border_1()
                     .border_color(palette.border_strong)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.ink)
-                    .hover(move |s| s.bg(palette.subtle_hover))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.resolve_conflict_use_server(cx);
                     }))
@@ -124,29 +100,34 @@ pub fn render_header(
             .into_any_element()
     } else {
         match &shell.save_visual {
-            SaveVisual::SavedFlash(seq) => render_flash("saved-flash", *seq, "Saved", palette),
-            SaveVisual::SyncedFlash(seq) => render_flash("synced-flash", *seq, "Synced", palette),
-            SaveVisual::Offline => div()
-                .text_xs()
-                .text_color(palette.ink_muted)
-                .child("Offline · saved locally")
-                .into_any_element(),
-            SaveVisual::Error(msg) => div()
-                .text_xs()
-                .text_color(palette.danger)
-                .child(format!("Save failed: {msg}"))
-                .into_any_element(),
+            SaveVisual::SavedFlash(seq) => {
+                render_flash("saved-flash", *seq, "Saved", StatusTone::Muted, palette)
+            }
+            SaveVisual::SyncedFlash(seq) => {
+                render_flash("synced-flash", *seq, "Synced", StatusTone::Accent, palette)
+            }
+            SaveVisual::Offline => status_pill(
+                "Offline · saved locally",
+                None,
+                StatusTone::Muted,
+                palette,
+            )
+            .into_any_element(),
+            SaveVisual::Error(msg) => status_pill(
+                format!("Save failed: {msg}"),
+                None,
+                StatusTone::Danger,
+                palette,
+            )
+            .into_any_element(),
             SaveVisual::Idle => match shell.connection_state {
-                Some(SseConnectionState::Reconnecting) => div()
-                    .text_xs()
-                    .text_color(palette.ink_muted)
-                    .child("Reconnecting…")
-                    .into_any_element(),
-                Some(SseConnectionState::Disconnected) => div()
-                    .text_xs()
-                    .text_color(palette.ink_muted)
-                    .child("Offline")
-                    .into_any_element(),
+                Some(SseConnectionState::Reconnecting) => {
+                    status_pill("Reconnecting…", None, StatusTone::Muted, palette)
+                        .into_any_element()
+                }
+                Some(SseConnectionState::Disconnected) => {
+                    status_pill("Offline", None, StatusTone::Muted, palette).into_any_element()
+                }
                 None
                 | Some(SseConnectionState::Connecting | SseConnectionState::Connected) => {
                     div().into_any_element()
@@ -158,7 +139,7 @@ pub fn render_header(
     div()
         .id("workspace-header")
         .w_full()
-        .h(px(46.))
+        .h(px(HEADER_HEIGHT))
         .flex_shrink_0()
         .pl(left_pad)
         .pr_4()
@@ -174,16 +155,10 @@ fn render_flash(
     id_prefix: &'static str,
     seq: u64,
     label: &'static str,
+    tone: StatusTone,
     palette: ThemePalette,
 ) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .text_xs()
-        .text_color(palette.ink_muted)
-        .child(icon(Icon::Check, px(12.), palette.ink_muted))
-        .child(label)
+    status_pill(label, Some(Icon::Check), tone, palette)
         .with_animation(
             SharedString::from(format!("{id_prefix}-{seq}")),
             Animation::new(Duration::from_millis(2200)),

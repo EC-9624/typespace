@@ -1,8 +1,9 @@
 import { Data } from "effect"
+import { DESIGN_TOKENS } from "../design/tokens.ts"
 
 export const SVG_NS = "http://www.w3.org/2000/svg"
-const DEFAULT_SIZE = 14
-const DEFAULT_STROKE_WIDTH = 1.8
+const DEFAULT_SIZE = DESIGN_TOKENS.layout.iconSize
+const DEFAULT_STROKE_WIDTH = DESIGN_TOKENS.layout.iconStrokeWidth
 
 export type SvgPrimitive = Data.TaggedEnum<{
   Path: { readonly d: string }

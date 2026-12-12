@@ -1,11 +1,11 @@
-use std::time::Duration;
-
 use gpui::{prelude::*, *};
 
 use crate::icons::{Icon, icon};
 use crate::schema::plain_text_from_doc;
 use crate::shell::AppShell;
 use crate::theme::ThemePalette;
+use crate::theme_tokens::RADIUS_MD;
+use crate::ui::modal_shell;
 
 #[derive(Clone, Debug)]
 pub enum PaletteRow {
@@ -116,7 +116,7 @@ pub fn render_search_palette(
                         .cursor_pointer()
                         .px_3()
                         .py_2()
-                        .rounded_lg()
+                        .rounded(px(RADIUS_MD))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -177,7 +177,7 @@ pub fn render_search_palette(
                         .cursor_pointer()
                         .px_3()
                         .py_2()
-                        .rounded_lg()
+                        .rounded(px(RADIUS_MD))
                         .flex()
                         .items_center()
                         .gap_2()
@@ -204,53 +204,33 @@ pub fn render_search_palette(
         }
     }
 
-    div()
-        .id("search-palette-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(palette.scrim)
+    let content = div()
         .flex()
-        .items_start()
-        .justify_center()
-        .pt(px(88.))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.close_search_palette(window, cx);
-            }),
-        )
+        .flex_col()
         .child(
             div()
-                .id("search-palette-card")
-                .w(px(520.))
-                .rounded_2xl()
-                .bg(palette.elevated)
-                .border_1()
-                .border_color(palette.border_strong)
-                .shadow_xl()
+                .px_3p5()
+                .py_2p5()
+                .border_b_1()
+                .border_color(palette.border)
                 .flex()
-                .flex_col()
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .px_3p5()
-                        .py_2p5()
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(Icon::Search, px(15.), palette.ink_muted))
-                        .child(div().flex_1().child(search_input.clone())),
-                )
-                .child(list)
-                .with_animation(
-                    "search-palette-enter",
-                    Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-                    |el, delta| el.opacity(delta).mt(px(-8. * (1.0 - delta))),
-                ),
+                .items_center()
+                .gap_2()
+                .child(icon(Icon::Search, px(15.), palette.ink_muted))
+                .child(div().flex_1().child(search_input.clone())),
         )
+        .child(list);
+
+    modal_shell(
+        "search-palette-backdrop",
+        "search-palette-card",
+        px(520.),
+        palette,
+        cx.listener(|this, _, window, cx| {
+            this.close_search_palette(window, cx);
+        }),
+        content,
+    )
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

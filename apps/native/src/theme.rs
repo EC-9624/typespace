@@ -1,5 +1,7 @@
-use gpui::{Hsla, rgb, rgba};
+use gpui::Hsla;
 use serde::{Deserialize, Serialize};
+
+use crate::theme_tokens::{ThemeColors, dark_colors, light_colors};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -24,7 +26,7 @@ impl ThemeMode {
     }
 }
 
-/// Exact Typespace semantic color tokens mirroring `packages/shared/src/styles/tokens.css`.
+/// Exact Typespace semantic color tokens generated from `packages/shared/src/design/tokens.ts`.
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
     pub mode: ThemeMode,
@@ -39,6 +41,8 @@ pub struct ThemePalette {
     pub ink_2: Hsla,
     pub ink_muted: Hsla,
     pub accent: Hsla,
+    #[allow(dead_code)]
+    pub accent_soft: Hsla,
     pub highlight: Hsla,
     pub code_bg: Hsla,
     pub code_block_bg: Hsla,
@@ -52,58 +56,40 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    pub fn light() -> Self {
+    fn from_colors(mode: ThemeMode, colors: ThemeColors) -> Self {
         Self {
-            mode: ThemeMode::Light,
-            canvas: rgb(0xFAF9F6).into(),
-            sidebar: rgb(0xF5F3EE).into(),
-            elevated: rgb(0xFFFFFF).into(),
-            subtle: rgb(0xF1EFEA).into(),
-            subtle_hover: rgb(0xE9E6DF).into(),
-            border: rgb(0xE8E5DE).into(),
-            border_strong: rgb(0xD5D1C7).into(),
-            ink: rgb(0x1A1917).into(),
-            ink_2: rgb(0x625F58).into(),
-            ink_muted: rgb(0x9D9990).into(),
-            accent: rgb(0xC85A32).into(),
-            highlight: rgb(0xF3E6C8).into(),
-            code_bg: rgb(0xEFECE6).into(),
-            code_block_bg: rgb(0xF4F2EC).into(),
-            bubble_bg: rgb(0x1A1917).into(),
-            bubble_ink: rgb(0xFAF9F6).into(),
-            bubble_hover: rgba(0xFFFFFF1F).into(),
-            bubble_border: rgba(0xFFFFFF17).into(),
-            scrim: rgba(0x1A191724).into(),
-            selection: rgba(0xC85A3230).into(),
-            danger: rgb(0xC85A32).into(),
+            mode,
+            canvas: colors.canvas,
+            sidebar: colors.sidebar,
+            elevated: colors.elevated,
+            subtle: colors.subtle,
+            subtle_hover: colors.subtle_hover,
+            border: colors.border,
+            border_strong: colors.border_strong,
+            ink: colors.ink,
+            ink_2: colors.ink_2,
+            ink_muted: colors.ink_muted,
+            accent: colors.accent,
+            accent_soft: colors.accent_soft,
+            highlight: colors.highlight,
+            code_bg: colors.code_bg,
+            code_block_bg: colors.code_block_bg,
+            bubble_bg: colors.bubble_bg,
+            bubble_ink: colors.bubble_ink,
+            bubble_hover: colors.bubble_hover,
+            bubble_border: colors.bubble_border,
+            scrim: colors.scrim,
+            selection: colors.selection,
+            danger: colors.danger,
         }
     }
 
+    pub fn light() -> Self {
+        Self::from_colors(ThemeMode::Light, light_colors())
+    }
+
     pub fn dark() -> Self {
-        Self {
-            mode: ThemeMode::Dark,
-            canvas: rgb(0x111215).into(),
-            sidebar: rgb(0x141519).into(),
-            elevated: rgb(0x1A1C22).into(),
-            subtle: rgb(0x171920).into(),
-            subtle_hover: rgb(0x21242E).into(),
-            border: rgb(0x22252E).into(),
-            border_strong: rgb(0x323745).into(),
-            ink: rgb(0xEDEDEF).into(),
-            ink_2: rgb(0x989CA8).into(),
-            ink_muted: rgb(0x5C606E).into(),
-            accent: rgb(0xE07A5F).into(),
-            highlight: rgba(0xD99B4C3D).into(),
-            code_bg: rgb(0x20232D).into(),
-            code_block_bg: rgb(0x15171E).into(),
-            bubble_bg: rgb(0x20232C).into(),
-            bubble_ink: rgb(0xF3F4F6).into(),
-            bubble_hover: rgba(0xFFFFFF1C).into(),
-            bubble_border: rgba(0xFFFFFF1A).into(),
-            scrim: rgba(0x00000080).into(),
-            selection: rgba(0xE07A5F3D).into(),
-            danger: rgb(0xE07A5F).into(),
-        }
+        Self::from_colors(ThemeMode::Dark, dark_colors())
     }
 
     pub fn ui_font(&self) -> &'static str {
@@ -112,5 +98,31 @@ impl ThemePalette {
 
     pub fn mono_font(&self) -> &'static str {
         "Menlo"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ThemeMode, ThemePalette};
+    use crate::theme_tokens::{CANVAS_MAX_WIDTH, HEADER_HEIGHT, SIDEBAR_WIDTH};
+
+    #[test]
+    fn palettes_preserve_mode_and_distinct_surfaces() {
+        let light = ThemePalette::light();
+        let dark = ThemePalette::dark();
+
+        assert_eq!(light.mode, ThemeMode::Light);
+        assert_eq!(dark.mode, ThemeMode::Dark);
+        assert_ne!(light.canvas, dark.canvas);
+        assert_ne!(light.accent_soft, dark.accent_soft);
+        assert_eq!(ThemeMode::Light.toggle(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
+    }
+
+    #[test]
+    fn generated_layout_constants_match_design_system() {
+        assert_eq!(SIDEBAR_WIDTH, 248.0);
+        assert_eq!(HEADER_HEIGHT, 44.0);
+        assert_eq!(CANVAS_MAX_WIDTH, 680.0);
     }
 }

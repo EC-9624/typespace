@@ -8,7 +8,13 @@ import { Folder, Page, PageId, extractPlainText } from "@typespace/shared/domain
 
 import { renderIcon } from "../../icons.ts"
 
-import { MountModalTrap, MountScrollActiveOption } from "../../mount/a11y-mount.ts"
+import { MountScrollActiveOption } from "../../mount/a11y-mount.ts"
+
+import { uiButton } from "../../primitives/button.ts"
+
+import { iconButton } from "../../primitives/icon-button.ts"
+
+import { modalShell } from "../../primitives/modal-shell.ts"
 
 export interface SearchHit {
   readonly page: Page
@@ -102,198 +108,184 @@ export const SearchPalette = Html.component({
         ? "typespace-search-opt-create"
         : undefined
 
-    return h.div
-      .attr("data-testid", "search-palette-backdrop")
-      .class(
-        "typespace-fade fixed inset-0 z-[60] flex items-start justify-center pt-[14vh] px-4 bg-[var(--ed-scrim)] overscroll-contain",
-      )
-      .on("click", () => SearchPaletteMessage.ClickedClose())
-      .children(
+    return modalShell(h, {
+      label: "Search workspace",
+      backdropTestId: "search-palette-backdrop",
+      onBackdropClick: () => SearchPaletteMessage.ClickedClose(),
+      children: [
         h.div
-          .attr("role", "dialog")
-          .attr("aria-modal", "true")
-          .attr("aria-label", "Search workspace")
-          .attr("tabindex", "-1")
-          .class(
-            "typespace-pop w-full max-w-[520px] rounded-xl border border-[var(--ed-border)] bg-[var(--ed-elevated)] shadow-[var(--ed-shadow-pop)] overflow-hidden overscroll-contain",
-          )
-          .onMount(MountModalTrap({ label: "Search workspace" }))
-          .on("click", () => undefined)
+          .class("flex items-center gap-2.5 h-12 px-3.5 border-b border-[var(--ed-border)]")
           .children(
-            h.div
-              .class("flex items-center gap-2.5 h-12 px-3.5 border-b border-[var(--ed-border)]")
-              .children(
-                h.span
-                  .class("text-[var(--ed-ink-muted)] shrink-0 inline-flex items-center")
-                  .children(renderIcon(h, "search", { size: 15 })),
-                h.input
-                  .attr("type", "text")
-                  .attr("role", "combobox")
-                  .attr("aria-autocomplete", "list")
-                  .attr("aria-expanded", "true")
-                  .attr("aria-controls", "typespace-search-results")
-                  .attr("aria-activedescendant", activeOptionId)
-                  .attr("placeholder", "Search notes…")
-                  .attr("aria-label", "Search pages")
-                  .attr("data-autofocus", "true")
-                  .class(
-                    "flex-1 min-w-0 bg-transparent text-[14px] text-[var(--ed-ink)] placeholder:text-[var(--ed-ink-muted)] caret-[var(--ed-accent)] focus:outline-none",
-                  )
-                  .value(model.query)
-                  .on("input", (payload) => SearchPaletteMessage.ChangedQuery({ query: payload.value }))
-                  .on(
-                    "keydown",
-                    (payload) => {
-                      if (payload.composing) return undefined
+            h.span
+              .class("text-[var(--ed-ink-muted)] shrink-0 inline-flex items-center")
+              .children(renderIcon(h, "search", { size: 15 })),
+            h.input
+              .attr("type", "text")
+              .attr("role", "combobox")
+              .attr("aria-autocomplete", "list")
+              .attr("aria-expanded", "true")
+              .attr("aria-controls", "typespace-search-results")
+              .attr("aria-activedescendant", activeOptionId)
+              .attr("placeholder", "Search notes…")
+              .attr("aria-label", "Search pages")
+              .attr("data-autofocus", "true")
+              .class(
+                "flex-1 min-w-0 bg-transparent text-[14px] text-[var(--ed-ink)] placeholder:text-[var(--ed-ink-muted)] caret-[var(--ed-accent)] focus:outline-none",
+              )
+              .value(model.query)
+              .on("input", (payload) => SearchPaletteMessage.ChangedQuery({ query: payload.value }))
+              .on(
+                "keydown",
+                (payload) => {
+                  if (payload.composing) return undefined
 
-                      if (payload.key === "ArrowUp") return SearchPaletteMessage.MovedSelection({ delta: -1 })
+                  if (payload.key === "ArrowUp") return SearchPaletteMessage.MovedSelection({ delta: -1 })
 
-                      if (payload.key === "ArrowDown") return SearchPaletteMessage.MovedSelection({ delta: 1 })
+                  if (payload.key === "ArrowDown") return SearchPaletteMessage.MovedSelection({ delta: 1 })
 
-                      if (payload.key === "Enter") return SearchPaletteMessage.ConfirmedSelection()
+                  if (payload.key === "Enter") return SearchPaletteMessage.ConfirmedSelection()
 
-                      if (payload.key === "Escape") return SearchPaletteMessage.ClickedClose()
+                  if (payload.key === "Escape") return SearchPaletteMessage.ClickedClose()
 
-                      return undefined
-                    },
-                    { preventDefault: true },
-                  ),
-                hasQuery &&
-                  h.button
-                    .attr("type", "button")
-                    .attr("aria-label", "Clear search")
-                    .class(
-                      "h-6 px-1.5 rounded-md text-[11px] font-medium text-[var(--ed-ink-muted)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] shrink-0 cursor-pointer transition-colors",
-                    )
-                    .on("mousedown", () => SearchPaletteMessage.PreservedFocus(), { preventDefault: true })
-                    .on("click", () => SearchPaletteMessage.ClearedQuery())
-                    .children("Clear"),
-                h.button
-                  .attr("type", "button")
-                  .attr("aria-label", "Close search")
-                  .attr("title", "Close (Esc)")
-                  .class(
-                    "w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--ed-ink-muted)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] shrink-0 cursor-pointer transition-colors",
-                  )
-                  .on("click", () => SearchPaletteMessage.ClickedClose())
-                  .children(renderIcon(h, "close")),
+                  return undefined
+                },
+                { preventDefault: true },
               ),
-            h.div
-              .attr("aria-live", "polite")
-              .attr("aria-atomic", "true")
-              .class("sr-only")
-              .children(hasQuery ? formatMatchAnnouncement(hits.length) : ""),
-            h.div
-              .attr("id", "typespace-search-results")
-              .attr("role", "listbox")
-              .attr("aria-label", "Search results")
-              .class("max-h-[340px] overflow-y-auto typespace-scroll p-1.5 space-y-0.5")
-              .onMount(MountScrollActiveOption({ activeIndex: clampedIndex }))
-              .children(
-                hits.length === 0
-                  ? h.div
-                      .class("px-2 py-4 space-y-2 text-center")
-                      .children(
-                        h.div
-                          .class("text-xs text-[var(--ed-ink-muted)]")
-                          .children("No matching pages"),
-                        hasQuery &&
-                          h.button
-                            .key("create-from-query")
-                            .attr("id", "typespace-search-opt-create")
-                            .attr("type", "button")
-                            .attr("role", "option")
-                            .attr("tabindex", "-1")
-                            .attr("aria-selected", "true")
-                            .class(
-                              "w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 text-left bg-[var(--ed-subtle-hover)]/75 text-[var(--ed-ink)] transition-colors cursor-pointer",
-                            )
-                            .on("click", () =>
-                              SearchPaletteMessage.ClickedCreatePage({ title: trimmedQuery }),
-                            )
-                            .children(
-                              h.span
-                                .class("inline-flex items-center gap-2 min-w-0 text-xs font-medium")
-                                .children(
-                                  h.span
-                                    .class("text-[var(--ed-accent)] shrink-0")
-                                    .children(renderIcon(h, "plus")),
-                                  h.span
-                                    .class("truncate")
-                                    .children(`Create "${trimmedQuery}"`),
-                                ),
-                              h.span
-                                .attr("aria-hidden", "true")
-                                .class("text-[11px] text-[var(--ed-ink-muted)] shrink-0")
-                                .children("↵"),
-                            ),
-                      )
-                  : false,
-                ...hits.map((hit, idx) => {
-                  const selected = idx === clampedIndex
-                  const isCurrent = hit.page.id === h.props.activePageId
-                  const displayTitle = hit.page.title.trim().length > 0 ? hit.page.title : "Untitled"
-
-                  return h.button
-                    .key(hit.page.id)
-                    .attr("id", `typespace-search-opt-${hit.page.id}`)
-                    .attr("type", "button")
-                    .attr("role", "option")
-                    .attr("tabindex", "-1")
-                    .attr("aria-selected", selected ? "true" : "false")
-                    .class(
-                      "w-full px-2.5 py-2 rounded-lg flex items-start gap-2.5 text-left transition-colors cursor-pointer",
-                      selected ? "bg-[var(--ed-subtle-hover)]/75 text-[var(--ed-ink)]" : "text-[var(--ed-ink-2)]",
-                    )
-                    .on("pointerenter", () => SearchPaletteMessage.HoveredSelection({ index: idx }))
-                    .on("click", () => SearchPaletteMessage.ClickedPage({ pageId: hit.page.id }))
-                    .children(
-                      h.span
+            hasQuery &&
+              uiButton(h, {
+                variant: "ghost",
+                size: "xs",
+                label: "Clear search",
+                className: "shrink-0",
+                onClick: () => SearchPaletteMessage.ClearedQuery(),
+              })
+                .on("mousedown", () => SearchPaletteMessage.PreservedFocus(), { preventDefault: true })
+                .children("Clear"),
+            iconButton(h, {
+              icon: "close",
+              label: "Close search",
+              title: "Close (Esc)",
+              size: "sm",
+              tone: "muted",
+              onClick: () => SearchPaletteMessage.ClickedClose(),
+            }),
+          ),
+        h.div
+          .attr("aria-live", "polite")
+          .attr("aria-atomic", "true")
+          .class("sr-only")
+          .children(hasQuery ? formatMatchAnnouncement(hits.length) : ""),
+        h.div
+          .attr("id", "typespace-search-results")
+          .attr("role", "listbox")
+          .attr("aria-label", "Search results")
+          .class("max-h-[340px] overflow-y-auto typespace-scroll p-1.5 space-y-0.5")
+          .onMount(MountScrollActiveOption({ activeIndex: clampedIndex }))
+          .children(
+            hits.length === 0
+              ? h.div
+                  .class("px-2 py-4 space-y-2 text-center")
+                  .children(
+                    h.div
+                      .class("text-xs text-[var(--ed-ink-muted)]")
+                      .children("No matching pages"),
+                    hasQuery &&
+                      h.button
+                        .key("create-from-query")
+                        .attr("id", "typespace-search-opt-create")
+                        .attr("type", "button")
+                        .attr("role", "option")
+                        .attr("tabindex", "-1")
+                        .attr("aria-selected", "true")
                         .class(
-                          "mt-[2px] shrink-0 transition-colors",
-                          selected ? "text-[var(--ed-ink-2)]" : "text-[var(--ed-ink-muted)]",
+                          "w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 text-left bg-[var(--ed-subtle-hover)]/75 text-[var(--ed-ink)] transition-colors cursor-pointer",
                         )
-                        .children(renderIcon(h, "file")),
-                      h.div
-                        .class("min-w-0 flex-1 space-y-0.5")
+                        .on("click", () =>
+                          SearchPaletteMessage.ClickedCreatePage({ title: trimmedQuery }),
+                        )
                         .children(
-                          h.div
-                            .class("flex items-center gap-1.5 min-w-0")
+                          h.span
+                            .class("inline-flex items-center gap-2 min-w-0 text-xs font-medium")
                             .children(
                               h.span
-                                .class("text-[13px] font-medium leading-snug text-[var(--ed-ink)] truncate")
-                                .children(renderMatchSegments(h, displayTitle, trimmedQuery, false)),
-                              isCurrent &&
-                                h.span
-                                  .attr("aria-label", "Current note")
-                                  .attr("title", "Current note")
-                                  .class("w-1.5 h-1.5 rounded-full bg-[var(--ed-accent)]/75 shrink-0"),
+                                .class("text-[var(--ed-accent)] shrink-0")
+                                .children(renderIcon(h, "plus")),
+                              h.span
+                                .class("truncate")
+                                .children(`Create "${trimmedQuery}"`),
                             ),
-                          hit.snippet.length > 0 &&
-                            h.div
-                              .class("text-[11.5px] leading-snug text-[var(--ed-ink-muted)] truncate")
-                              .children(renderMatchSegments(h, hit.snippet, trimmedQuery, true)),
-                        ),
-                      h.div
-                        .class("flex items-center gap-2 shrink-0 self-center pl-2")
-                        .children(
-                          hit.folderName !== null &&
-                            h.span
-                              .class("text-[11px] text-[var(--ed-ink-muted)] truncate max-w-[110px]")
-                              .children(hit.folderName),
                           h.span
                             .attr("aria-hidden", "true")
-                            .class(
-                              "text-[11px] text-[var(--ed-ink-muted)] transition-opacity",
-                              selected ? "opacity-100" : "opacity-0",
-                            )
+                            .class("text-[11px] text-[var(--ed-ink-muted)] shrink-0")
                             .children("↵"),
                         ),
+                  )
+              : false,
+            ...hits.map((hit, idx) => {
+              const selected = idx === clampedIndex
+              const isCurrent = hit.page.id === h.props.activePageId
+              const displayTitle = hit.page.title.trim().length > 0 ? hit.page.title : "Untitled"
+
+              return h.button
+                .key(hit.page.id)
+                .attr("id", `typespace-search-opt-${hit.page.id}`)
+                .attr("type", "button")
+                .attr("role", "option")
+                .attr("tabindex", "-1")
+                .attr("aria-selected", selected ? "true" : "false")
+                .class(
+                  "w-full px-2.5 py-2 rounded-lg flex items-start gap-2.5 text-left transition-colors cursor-pointer",
+                  selected ? "bg-[var(--ed-subtle-hover)]/75 text-[var(--ed-ink)]" : "text-[var(--ed-ink-2)]",
+                )
+                .on("pointerenter", () => SearchPaletteMessage.HoveredSelection({ index: idx }))
+                .on("click", () => SearchPaletteMessage.ClickedPage({ pageId: hit.page.id }))
+                .children(
+                  h.span
+                    .class(
+                      "mt-[2px] shrink-0 transition-colors",
+                      selected ? "text-[var(--ed-ink-2)]" : "text-[var(--ed-ink-muted)]",
                     )
-                }),
-              ),
+                    .children(renderIcon(h, "file")),
+                  h.div
+                    .class("min-w-0 flex-1 space-y-0.5")
+                    .children(
+                      h.div
+                        .class("flex items-center gap-1.5 min-w-0")
+                        .children(
+                          h.span
+                            .class("text-[13px] font-medium leading-snug text-[var(--ed-ink)] truncate")
+                            .children(renderMatchSegments(h, displayTitle, trimmedQuery, false)),
+                          isCurrent &&
+                            h.span
+                              .attr("aria-label", "Current note")
+                              .attr("title", "Current note")
+                              .class("w-1.5 h-1.5 rounded-full bg-[var(--ed-accent)]/75 shrink-0"),
+                        ),
+                      hit.snippet.length > 0 &&
+                        h.div
+                          .class("text-[11.5px] leading-snug text-[var(--ed-ink-muted)] truncate")
+                          .children(renderMatchSegments(h, hit.snippet, trimmedQuery, true)),
+                    ),
+                  h.div
+                    .class("flex items-center gap-2 shrink-0 self-center pl-2")
+                    .children(
+                      hit.folderName !== null &&
+                        h.span
+                          .class("text-[11px] text-[var(--ed-ink-muted)] truncate max-w-[110px]")
+                          .children(hit.folderName),
+                      h.span
+                        .attr("aria-hidden", "true")
+                        .class(
+                          "text-[11px] text-[var(--ed-ink-muted)] transition-opacity",
+                          selected ? "opacity-100" : "opacity-0",
+                        )
+                        .children("↵"),
+                    ),
+                )
+            }),
           ),
-      )
+      ],
+    })
   },
 })
 

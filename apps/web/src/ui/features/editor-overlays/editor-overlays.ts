@@ -25,6 +25,14 @@ import {
   MountToolbarFocus,
 } from "../../mount/a11y-mount.ts"
 
+import { uiButton } from "../../primitives/button.ts"
+
+import { floatingPill } from "../../primitives/floating-pill.ts"
+
+import { iconButton } from "../../primitives/icon-button.ts"
+
+import { menuRow, menuSectionLabel, popoverSurface } from "../../primitives/popover.ts"
+
 const SlashGroup = Schema.Literals(["Text", "Modular"])
 
 type SlashGroup = typeof SlashGroup.Type
@@ -533,55 +541,53 @@ function renderInlineLinkForm(
   linkDraft: string,
   hasLink: boolean,
 ) {
-  return h.div
-    .class(
-      "typespace-pop flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-[var(--ed-bubble-bg)] text-[var(--ed-bubble-ink)] border border-[var(--ed-bubble-border)] shadow-[var(--ed-shadow-pop)]",
-    )
-    .children(
-      h.input
-        .attr("type", "url")
-        .attr("placeholder", "https://...")
-        .attr("aria-label", "Link URL")
-        .class(
-          "w-48 h-6 px-2 rounded bg-white/10 text-xs text-[var(--ed-bubble-ink)] placeholder:text-white/40 border border-white/10 focus:outline-none focus:border-[var(--ed-accent)]",
-        )
-        .onMount(MountAutoFocus({ selectText: true, restoreOnUnmount: true }))
-        .value(linkDraft)
-        .on("input", (payload) => EditorOverlaysMessage.ChangedLinkDraft({ value: payload.value }))
-        .on(
-          "keydown",
-          (payload) => {
-            if (payload.composing) return undefined
+  return floatingPill(h, { className: "gap-1.5 px-2 py-1.5" }).children(
+    h.input
+      .attr("type", "url")
+      .attr("placeholder", "https://...")
+      .attr("aria-label", "Link URL")
+      .class(
+        "w-48 h-6 px-2 rounded bg-white/10 text-xs text-[var(--ed-bubble-ink)] placeholder:text-white/40 border border-white/10 focus:outline-none focus:border-[var(--ed-accent)]",
+      )
+      .onMount(MountAutoFocus({ selectText: true, restoreOnUnmount: true }))
+      .value(linkDraft)
+      .on("input", (payload) => EditorOverlaysMessage.ChangedLinkDraft({ value: payload.value }))
+      .on(
+        "keydown",
+        (payload) => {
+          if (payload.composing) return undefined
 
-            if (payload.key === "Enter") return EditorOverlaysMessage.SubmittedLink({ href: linkDraft })
+          if (payload.key === "Enter") return EditorOverlaysMessage.SubmittedLink({ href: linkDraft })
 
-            if (payload.key === "Escape") return EditorOverlaysMessage.ClosedLinkEditor()
+          if (payload.key === "Escape") return EditorOverlaysMessage.ClosedLinkEditor()
 
-            return undefined
-          },
-          { preventDefault: true },
-        ),
+          return undefined
+        },
+        { preventDefault: true },
+      ),
+    uiButton(h, {
+      variant: "accent",
+      size: "xs",
+      onClick: EditorOverlaysMessage.SubmittedLink({ href: linkDraft }),
+    })
+      .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
+      .children("Apply"),
+    hasLink &&
       h.button
         .attr("type", "button")
-        .class("h-6 px-2 rounded text-xs font-medium bg-[var(--ed-accent)] text-white hover:opacity-90 cursor-pointer")
+        .class("h-6 px-2 rounded text-xs text-white/75 hover:bg-[var(--ed-bubble-hover)] cursor-pointer")
         .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-        .on("click", EditorOverlaysMessage.SubmittedLink({ href: linkDraft }))
-        .children("Apply"),
-      hasLink &&
-        h.button
-          .attr("type", "button")
-          .class("h-6 px-2 rounded text-xs text-white/75 hover:bg-[var(--ed-bubble-hover)] cursor-pointer")
-          .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-          .on("click", EditorOverlaysMessage.RemovedLink())
-          .children("Unlink"),
-      h.button
-        .attr("type", "button")
-        .attr("aria-label", "Close link editor")
-        .class("h-6 w-6 rounded text-xs text-white/60 hover:bg-[var(--ed-bubble-hover)] cursor-pointer")
-        .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-        .on("click", EditorOverlaysMessage.ClosedLinkEditor())
-        .children("×"),
-    )
+        .on("click", EditorOverlaysMessage.RemovedLink())
+        .children("Unlink"),
+    iconButton(h, {
+      icon: "close",
+      iconOptions: { size: 12 },
+      label: "Close link editor",
+      size: "sm",
+      tone: "bubble",
+      onClick: EditorOverlaysMessage.ClosedLinkEditor(),
+    }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+  )
 }
 
 function renderSelectionBubble(
@@ -619,10 +625,7 @@ function renderSelectionBubble(
       transform: placeBelow ? "translate(-50%, 0)" : "translate(-50%, -100%)",
     })
     .children(
-      h.div
-        .class(
-          "typespace-pop flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-[var(--ed-bubble-bg)] text-[var(--ed-bubble-ink)] border border-[var(--ed-bubble-border)] shadow-[var(--ed-shadow-pop)]",
-        )
+      floatingPill(h, { className: "gap-0.5 px-1.5 py-1" })
         .onMount(MountToolbarFocus({}))
         .children(
           renderMarkButton("bold", "B", "font-bold"),
@@ -645,21 +648,21 @@ function renderSelectionBubble(
                 .attr("aria-hidden", "true")
                 .class("w-2.5 h-2.5 rounded-full bg-[var(--ed-highlight)] border border-white/30"),
             ),
-          h.button
+          iconButton(h, {
+            icon: "link",
+            iconOptions: { size: 13 },
+            label: "Link",
+            title: hasLink ? "Edit link" : "Add link",
+            size: "sm",
+            tone: "bubble",
+            active: hasLink || linkEditorOpen,
+            pressed: hasLink || linkEditorOpen,
+            onClick: linkEditorOpen
+              ? EditorOverlaysMessage.ClosedLinkEditor()
+              : EditorOverlaysMessage.OpenedLinkEditor(),
+          })
             .key("link")
-            .attr("type", "button")
-            .attr("aria-label", "Link")
-            .attr("title", hasLink ? "Edit link" : "Add link")
-            .attr("aria-pressed", hasLink || linkEditorOpen ? "true" : "false")
-            .class(markButtonClass(hasLink || linkEditorOpen), "w-6 px-0")
-            .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-            .on(
-              "click",
-              linkEditorOpen
-                ? EditorOverlaysMessage.ClosedLinkEditor()
-                : EditorOverlaysMessage.OpenedLinkEditor(),
-            )
-            .children(renderIcon(h, "link", { size: 13 })),
+            .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
         ),
       linkEditorOpen && renderInlineLinkForm(h, linkDraft, hasLink),
     )
@@ -686,49 +689,43 @@ function renderActiveLinkPill(
     .children(
       editing
         ? renderInlineLinkForm(h, linkDraft, true)
-        : h.div
-            .class(
-              "typespace-pop flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-lg bg-[var(--ed-bubble-bg)] text-[var(--ed-bubble-ink)] border border-[var(--ed-bubble-border)] shadow-[var(--ed-shadow-pop)] text-xs",
-            )
-            .children(
-              safeHref
-                ? h.a
-                    .attr("href", activeLink.href)
-                    .attr("target", "_blank")
-                    .attr("rel", "noopener noreferrer")
-                    .attr("title", `Open ${activeLink.href}`)
-                    .class(
-                      "inline-flex items-center gap-1.5 max-w-[200px] text-[11.5px] text-[var(--ed-bubble-ink)] hover:text-[var(--ed-accent)] transition-colors",
-                    )
-                    .children(
-                      h.span.class("truncate").children(formatDisplayHref(activeLink.href)),
-                      renderIcon(h, "externalLink", { size: 11 }),
-                    )
-                : h.span
-                    .class("max-w-[200px] truncate text-[11.5px] text-[var(--ed-bubble-ink)]/70")
-                    .children(formatDisplayHref(activeLink.href)),
-              h.span.attr("aria-hidden", "true").class("w-px h-3.5 bg-[var(--ed-bubble-border)] mx-0.5"),
-              h.button
-                .attr("type", "button")
-                .attr("aria-label", "Edit link")
-                .attr("title", "Edit link")
-                .class(
-                  "w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--ed-bubble-ink)]/80 hover:text-[var(--ed-bubble-ink)] hover:bg-[var(--ed-bubble-hover)] cursor-pointer transition-colors",
-                )
-                .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-                .on("click", EditorOverlaysMessage.OpenedActiveLinkEditor())
-                .children(renderIcon(h, "edit", { size: 12 })),
-              h.button
-                .attr("type", "button")
-                .attr("aria-label", "Remove link")
-                .attr("title", "Remove link")
-                .class(
-                  "w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--ed-bubble-ink)]/80 hover:text-[var(--ed-accent)] hover:bg-[var(--ed-bubble-hover)] cursor-pointer transition-colors",
-                )
-                .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-                .on("click", EditorOverlaysMessage.RemovedLink())
-                .children(renderIcon(h, "unlink", { size: 12 })),
-            ),
+        : floatingPill(h, { className: "gap-1 pl-2.5 pr-1 py-1 text-xs" }).children(
+            safeHref
+              ? h.a
+                  .attr("href", activeLink.href)
+                  .attr("target", "_blank")
+                  .attr("rel", "noopener noreferrer")
+                  .attr("title", `Open ${activeLink.href}`)
+                  .class(
+                    "inline-flex items-center gap-1.5 max-w-[200px] text-[11.5px] text-[var(--ed-bubble-ink)] hover:text-[var(--ed-accent)] transition-colors",
+                  )
+                  .children(
+                    h.span.class("truncate").children(formatDisplayHref(activeLink.href)),
+                    renderIcon(h, "externalLink", { size: 11 }),
+                  )
+              : h.span
+                  .class("max-w-[200px] truncate text-[11.5px] text-[var(--ed-bubble-ink)]/70")
+                  .children(formatDisplayHref(activeLink.href)),
+            h.span.attr("aria-hidden", "true").class("w-px h-3.5 bg-[var(--ed-bubble-border)] mx-0.5"),
+            iconButton(h, {
+              icon: "edit",
+              iconOptions: { size: 12 },
+              label: "Edit link",
+              title: "Edit link",
+              size: "sm",
+              tone: "bubble",
+              onClick: EditorOverlaysMessage.OpenedActiveLinkEditor(),
+            }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+            iconButton(h, {
+              icon: "unlink",
+              iconOptions: { size: 12 },
+              label: "Remove link",
+              title: "Remove link",
+              size: "sm",
+              tone: "bubbleDanger",
+              onClick: EditorOverlaysMessage.RemovedLink(),
+            }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+          ),
     )
 }
 
@@ -743,43 +740,20 @@ function renderSlashPicker(
   const modularEntries = indexed.flatMap((entry) => (entry.item.group === "Modular" ? [entry] : []))
   const placeAbove = slash.placement === "above"
 
-  const renderItemRow = (entry: { readonly item: SlashItem; readonly idx: number }) => {
-    const active = entry.idx === activeIndex
-
-    return h.button
+  const renderItemRow = (entry: { readonly item: SlashItem; readonly idx: number }) =>
+    menuRow(h, {
+      label: entry.item.label,
+      description: entry.item.description,
+      icon: BLOCK_ICONS[entry.item.kind],
+      iconBox: true,
+      role: "option",
+      active: entry.idx === activeIndex,
+      hint: entry.item.shortcut,
+      onClick: EditorOverlaysMessage.SelectedSlashItem({ kind: entry.item.kind }),
+      onPointerEnter: EditorOverlaysMessage.HoveredSlashItem({ index: entry.idx }),
+    })
       .key(entry.item.kind)
-      .attr("type", "button")
-      .attr("role", "option")
-      .attr("tabindex", "-1")
-      .attr("aria-selected", active ? "true" : "false")
-      .class(
-        active
-          ? "w-full px-2 py-1.5 rounded-lg flex items-center gap-2.5 text-left bg-[var(--ed-subtle-hover)]/75 text-[var(--ed-ink)] cursor-pointer transition-colors"
-          : "w-full px-2 py-1.5 rounded-lg flex items-center gap-2.5 text-left text-[var(--ed-ink-2)] cursor-pointer transition-colors",
-      )
       .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-      .on("click", EditorOverlaysMessage.SelectedSlashItem({ kind: entry.item.kind }))
-      .on("pointerenter", EditorOverlaysMessage.HoveredSlashItem({ index: entry.idx }))
-      .children(
-        h.span
-          .class(
-            "w-6 h-6 rounded-md shrink-0 flex items-center justify-center border border-[var(--ed-border)] transition-colors",
-            active
-              ? "bg-[var(--ed-elevated)] text-[var(--ed-ink)]"
-              : "bg-[var(--ed-subtle)]/50 text-[var(--ed-ink-2)]",
-          )
-          .children(renderIcon(h, BLOCK_ICONS[entry.item.kind])),
-        h.div
-          .class("flex-1 min-w-0")
-          .children(
-            h.div.class("text-xs font-medium leading-tight text-[var(--ed-ink)] truncate").children(entry.item.label),
-            h.div.class("text-[11px] leading-tight text-[var(--ed-ink-muted)] truncate").children(entry.item.description),
-          ),
-        h.span
-          .class("text-[11px] font-mono text-[var(--ed-ink-muted)] shrink-0 pr-0.5")
-          .children(entry.item.shortcut),
-      )
-  }
 
   const renderGroupSection = (
     title: string,
@@ -790,19 +764,14 @@ function renderSlashPicker(
     return h.div
       .key(title)
       .class("py-1")
-      .children(
-        h.div
-          .class("px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--ed-ink-muted)]")
-          .children(title),
-        ...entries.map(renderItemRow),
-      )
+      .children(menuSectionLabel(h, title, "px-2.5 py-1"), ...entries.map(renderItemRow))
   }
 
-  return h.div
-    .class(
-      "typespace-pop absolute z-40 w-64 rounded-xl bg-[var(--ed-elevated)] border border-[var(--ed-border)] shadow-[var(--ed-shadow-pop)] overflow-hidden",
-      placeAbove ? "origin-bottom-left" : "origin-top-left",
-    )
+  return popoverSurface(h, {
+    className: placeAbove
+      ? "absolute z-40 w-64 overflow-hidden origin-bottom-left"
+      : "absolute z-40 w-64 overflow-hidden origin-top-left",
+  })
     .style({
       left: `${slash.x}px`,
       top: `${slash.y}px`,
@@ -815,17 +784,17 @@ function renderSlashPicker(
           h.span
             .class("text-[11px] font-mono text-[var(--ed-ink-2)]")
             .children(`/${slash.query}`),
-          h.button
-            .attr("type", "button")
+          iconButton(h, {
+            icon: "close",
+            iconOptions: { size: 12 },
+            label: "Close slash picker",
+            title: "Close (Esc)",
+            size: "xs",
+            tone: "muted",
+            onClick: EditorOverlaysMessage.ClosedSlashPicker(),
+          })
             .attr("tabindex", "-1")
-            .attr("aria-label", "Close slash picker")
-            .attr("title", "Close (Esc)")
-            .class(
-              "w-5 h-5 rounded-md inline-flex items-center justify-center text-[var(--ed-ink-muted)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] cursor-pointer transition-colors",
-            )
-            .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-            .on("click", EditorOverlaysMessage.ClosedSlashPicker())
-            .children(renderIcon(h, "close", { size: 12 })),
+            .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
         ),
       h.div
         .attr("aria-live", "polite")
@@ -871,29 +840,27 @@ function renderBlockGutter(
       left: `${activeBlock.left - 48}px`,
     })
     .children(
-      h.button
-        .attr("type", "button")
-        .attr("aria-label", "Add block")
-        .attr("title", "Add text block below")
-        .class(
-          "w-6 h-6 rounded-md flex items-center justify-center text-[var(--ed-ink-muted)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] cursor-pointer transition-colors",
-        )
-        .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-        .on("click", EditorOverlaysMessage.ClickedAddBlock({ blockIndex }))
-        .children(renderIcon(h, "plus")),
-      h.button
-        .attr("type", "button")
-        .attr("aria-label", "Block options")
+      iconButton(h, {
+        icon: "plus",
+        label: "Add block",
+        title: "Add text block below",
+        size: "sm",
+        tone: "muted",
+        onClick: EditorOverlaysMessage.ClickedAddBlock({ blockIndex }),
+      }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+      iconButton(h, {
+        icon: "grip",
+        label: "Block options",
+        title: "Drag to reorder · Click for options",
+        size: "sm",
+        tone: "muted",
+        active: menuOpen,
+        cursor: "grab",
+        onClick: EditorOverlaysMessage.ToggledBlockMenu({ blockIndex }),
+      })
         .attr("aria-haspopup", "menu")
         .attr("aria-expanded", menuOpen ? "true" : "false")
-        .attr("title", "Drag to reorder · Click for options")
-        .class(
-          menuOpen
-            ? "w-6 h-6 rounded-md flex items-center justify-center text-[var(--ed-ink)] bg-[var(--ed-subtle-hover)] cursor-grab active:cursor-grabbing transition-colors"
-            : "w-6 h-6 rounded-md flex items-center justify-center text-[var(--ed-ink-muted)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] cursor-grab active:cursor-grabbing transition-colors",
-        )
         .draggable({ [BLOCK_DRAG_MIME]: String(blockIndex) }, { effectAllowed: "move" })
-        .on("click", EditorOverlaysMessage.ToggledBlockMenu({ blockIndex }))
         .on(
           "keydown",
           (payload) =>
@@ -901,15 +868,14 @@ function renderBlockGutter(
               ? EditorOverlaysMessage.ToggledBlockMenu({ blockIndex })
               : undefined,
           { preventDefault: true },
-        )
-        .children(renderIcon(h, "grip")),
+        ),
       menuOpen &&
-        h.div
-          .attr("role", "menu")
-          .attr("aria-label", "Block actions")
-          .class(
-            "typespace-pop origin-top-left absolute left-0 top-7 w-52 max-h-[70vh] overflow-y-auto typespace-scroll overscroll-contain rounded-xl bg-[var(--ed-elevated)] border border-[var(--ed-border)] shadow-[var(--ed-shadow-pop)] p-1.5 z-50",
-          )
+        popoverSurface(h, {
+          role: "menu",
+          label: "Block actions",
+          className:
+            "origin-top-left absolute left-0 top-7 w-52 max-h-[70vh] overflow-y-auto typespace-scroll overscroll-contain p-1.5 z-50",
+        })
           .onMount(MountMenuFocus({}))
           .on("keydown", (payload) =>
             payload.key === "Tab" ? EditorOverlaysMessage.PressedEscape() : undefined,
@@ -921,100 +887,62 @@ function renderBlockGutter(
                 .attr("aria-label", "Turn into")
                 .class("pb-1.5 mb-1.5 border-b border-[var(--ed-border)]")
                 .children(
-                  h.div
-                    .class("px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--ed-ink-muted)]")
-                    .children("Turn into"),
+                  menuSectionLabel(h, "Turn into"),
                   h.div
                     .class("space-y-0.5")
                     .children(
-                      ...TURN_INTO_ITEMS.map((item) => {
-                        const active = item.kind === activeBlock.kind
-
-                        return h.button
+                      ...TURN_INTO_ITEMS.map((item) =>
+                        menuRow(h, {
+                          label: item.label,
+                          icon: BLOCK_ICONS[item.kind],
+                          iconOptions: { size: 13 },
+                          role: "menuitemradio",
+                          checked: item.kind === activeBlock.kind,
+                          onClick: EditorOverlaysMessage.ConvertedBlock({ blockIndex, kind: item.kind }),
+                        })
                           .key(item.kind)
-                          .attr("type", "button")
-                          .attr("role", "menuitemradio")
-                          .attr("aria-checked", active ? "true" : "false")
-                          .class(
-                            "w-full px-2 py-1.5 rounded-md flex items-center justify-between gap-2 text-left text-xs hover:bg-[var(--ed-subtle-hover)] cursor-pointer transition-colors",
-                            active
-                              ? "text-[var(--ed-ink)] font-medium"
-                              : "text-[var(--ed-ink-2)] hover:text-[var(--ed-ink)]",
-                          )
-                          .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-                          .on("click", EditorOverlaysMessage.ConvertedBlock({ blockIndex, kind: item.kind }))
-                          .children(
-                            h.span
-                              .class("flex items-center gap-2 min-w-0")
-                              .children(
-                                renderIcon(h, BLOCK_ICONS[item.kind], { size: 13 }),
-                                h.span.class("truncate").children(item.label),
-                              ),
-                            active &&
-                              h.span
-                                .class("text-[var(--ed-accent)] shrink-0")
-                                .children(renderIcon(h, "check", { size: 12 })),
-                          )
-                      }),
+                          .on("mousedown", EditorOverlaysMessage.PreservedSelection(), {
+                            preventDefault: true,
+                          }),
+                      ),
                     ),
                 ),
             h.div
               .class("space-y-0.5")
               .children(
-                h.button
-                  .attr("type", "button")
-                  .attr("role", "menuitem")
-                  .disabled(!canMoveUp)
-                  .class(
-                    canMoveUp
-                      ? "w-full px-2 py-1.5 rounded-md flex items-center gap-2 text-xs text-[var(--ed-ink-2)] hover:bg-[var(--ed-subtle-hover)] hover:text-[var(--ed-ink)] cursor-pointer"
-                      : "w-full px-2 py-1.5 rounded-md flex items-center gap-2 text-xs text-[var(--ed-ink-muted)] opacity-45 cursor-not-allowed",
-                  )
-                  .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-                  .on("click", () =>
+                menuRow(h, {
+                  label: "Move up",
+                  icon: "arrowUp",
+                  disabled: !canMoveUp,
+                  onClick: () =>
                     canMoveUp
                       ? EditorOverlaysMessage.MovedBlock({ blockIndex, direction: "up" })
                       : undefined,
-                  )
-                  .children(renderIcon(h, "arrowUp"), "Move up"),
-                h.button
-                  .attr("type", "button")
-                  .attr("role", "menuitem")
-                  .disabled(!canMoveDown)
-                  .class(
-                    canMoveDown
-                      ? "w-full px-2 py-1.5 rounded-md flex items-center gap-2 text-xs text-[var(--ed-ink-2)] hover:bg-[var(--ed-subtle-hover)] hover:text-[var(--ed-ink)] cursor-pointer"
-                      : "w-full px-2 py-1.5 rounded-md flex items-center gap-2 text-xs text-[var(--ed-ink-muted)] opacity-45 cursor-not-allowed",
-                  )
-                  .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-                  .on("click", () =>
+                }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+                menuRow(h, {
+                  label: "Move down",
+                  icon: "arrowDown",
+                  disabled: !canMoveDown,
+                  onClick: () =>
                     canMoveDown
                       ? EditorOverlaysMessage.MovedBlock({ blockIndex, direction: "down" })
                       : undefined,
-                  )
-                  .children(renderIcon(h, "arrowDown"), "Move down"),
-                h.button
-                  .attr("type", "button")
-                  .attr("role", "menuitem")
-                  .class(
-                    "w-full px-2 py-1.5 rounded-md flex items-center gap-2 text-xs text-[var(--ed-ink-2)] hover:bg-[var(--ed-subtle-hover)] hover:text-[var(--ed-ink)] cursor-pointer",
-                  )
-                  .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-                  .on("click", EditorOverlaysMessage.DuplicatedBlock({ blockIndex }))
-                  .children(renderIcon(h, "duplicate"), "Duplicate"),
+                }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+                menuRow(h, {
+                  label: "Duplicate",
+                  icon: "duplicate",
+                  onClick: EditorOverlaysMessage.DuplicatedBlock({ blockIndex }),
+                }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
               ),
             h.div
               .class("mt-1.5 pt-1.5 border-t border-[var(--ed-border)]")
               .children(
-                h.button
-                  .attr("type", "button")
-                  .attr("role", "menuitem")
-                  .class(
-                    "w-full px-2 py-1.5 rounded-md flex items-center gap-2 text-xs text-[var(--ed-accent)] hover:bg-[var(--ed-accent-soft)] cursor-pointer",
-                  )
-                  .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-                  .on("click", EditorOverlaysMessage.DeletedBlock({ blockIndex }))
-                  .children(renderIcon(h, "trash"), "Delete"),
+                menuRow(h, {
+                  label: "Delete",
+                  icon: "trash",
+                  destructive: true,
+                  onClick: EditorOverlaysMessage.DeletedBlock({ blockIndex }),
+                }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
               ),
           ),
     )

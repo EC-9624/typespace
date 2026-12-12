@@ -10,6 +10,8 @@ import { MountProseMirror } from "../mount/editor-mount.ts"
 
 import { MountThemeSync } from "../mount/theme-mount.ts"
 
+import { uiButton } from "../primitives/button.ts"
+
 import { AppMessage, type AppModel, findActivePage } from "./app-model.ts"
 
 type AppViewSlot = View.Child<typeof AppMessage.Type> | false | null | undefined
@@ -166,20 +168,16 @@ function renderConflictBanner(h: Html.H<typeof AppMessage.Type>) {
       h.div
         .class("flex items-center gap-1.5")
         .children(
-          h.button
-            .attr("type", "button")
-            .class(
-              "h-6 px-2.5 rounded-md border border-[var(--ed-border)] bg-[var(--ed-subtle)] text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] cursor-pointer",
-            )
-            .on("click", () => AppMessage.ResolvedConflictReload())
-            .children("Reload latest"),
-          h.button
-            .attr("type", "button")
-            .class(
-              "h-6 px-2.5 rounded-md bg-[var(--ed-accent)] text-white hover:opacity-90 cursor-pointer",
-            )
-            .on("click", () => AppMessage.ResolvedConflictKeepLocal())
-            .children("Keep local copy"),
+          uiButton(h, {
+            variant: "subtle",
+            size: "xs",
+            onClick: () => AppMessage.ResolvedConflictReload(),
+          }).children("Reload latest"),
+          uiButton(h, {
+            variant: "accent",
+            size: "xs",
+            onClick: () => AppMessage.ResolvedConflictKeepLocal(),
+          }).children("Keep local copy"),
         ),
     )
 }

@@ -8,9 +8,15 @@ import { Folder, FolderId, Page, PageId, Theme } from "@typespace/shared/domain/
 
 import { exportPageToMarkdown } from "@typespace/shared/domain/export"
 
-import { type IconName, renderIcon } from "../../icons.ts"
+import { renderIcon } from "../../icons.ts"
 
 import { MountAutoFocus, MountMenuFocus } from "../../mount/a11y-mount.ts"
+
+import { uiButton } from "../../primitives/button.ts"
+
+import { iconButton } from "../../primitives/icon-button.ts"
+
+import { menuRow, menuSectionLabel, popoverSurface } from "../../primitives/popover.ts"
 
 export const DropPosition = Schema.Literals(["before", "after"])
 
@@ -257,41 +263,43 @@ function renderSidebarHeader(h: Html.H<typeof SidebarMessage.Type>) {
       h.div
         .class("flex items-center gap-0.5 shrink-0")
         .children(
-          h.button
-            .attr("type", "button")
-            .attr("aria-label", "New folder")
-            .attr("title", "New folder")
-            .class(
-              "w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--ed-ink-2)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] active:scale-[0.97] transition-colors cursor-pointer",
-            )
-            .on("click", () => SidebarMessage.ClickedCreateFolder())
-            .children(renderIcon(h, "folderPlus")),
-          h.button
-            .attr("type", "button")
-            .attr("aria-label", "New page")
-            .attr("title", "New page")
-            .class(
-              "w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--ed-ink-2)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] active:scale-[0.97] transition-colors cursor-pointer",
-            )
-            .on("click", () => SidebarMessage.ClickedCreatePage({ folderId: null }))
-            .children(renderIcon(h, "plus")),
+          iconButton(h, {
+            icon: "folderPlus",
+            label: "New folder",
+            title: "New folder",
+            size: "sm",
+            className: "active:scale-[0.97]",
+            onClick: () => SidebarMessage.ClickedCreateFolder(),
+          }),
+          iconButton(h, {
+            icon: "plus",
+            label: "New page",
+            title: "New page",
+            size: "sm",
+            className: "active:scale-[0.97]",
+            onClick: () => SidebarMessage.ClickedCreatePage({ folderId: null }),
+          }),
         ),
     )
 }
 
 function renderSidebarSearch(h: Html.H<typeof SidebarMessage.Type>) {
-  return h.button
+  return uiButton(h, {
+    variant: "subtle",
+    size: "md",
+    align: "between",
+    rounded: "lg",
+    label: "Search pages",
+    title: "Search pages (Cmd+K)",
+    className: "group w-full mb-2.5 gap-2 active:scale-[0.99] shrink-0",
+    onClick: () => SidebarMessage.ClickedOpenSearch(),
+  })
     .key("sidebar-search")
-    .attr("type", "button")
-    .attr("aria-label", "Search pages")
-    .attr("title", "Search pages (Cmd+K)")
-    .class(
-      "w-full h-8 px-2 mb-2.5 rounded-lg flex items-center justify-between gap-2 text-left text-xs text-[var(--ed-ink-muted)] hover:text-[var(--ed-ink)] bg-[var(--ed-subtle)] hover:bg-[var(--ed-subtle-hover)] border border-[var(--ed-border)] active:scale-[0.99] transition-colors cursor-pointer shrink-0",
-    )
-    .on("click", () => SidebarMessage.ClickedOpenSearch())
     .children(
       h.span
-        .class("inline-flex items-center gap-2 min-w-0")
+        .class(
+          "inline-flex items-center gap-2 min-w-0 font-normal text-[var(--ed-ink-muted)] group-hover:text-[var(--ed-ink)]",
+        )
         .children(renderIcon(h, "search", { size: 13 }), h.span.class("truncate").children("Search")),
       h.span
         .attr("aria-hidden", "true")
@@ -305,17 +313,18 @@ function renderSidebarFooter(h: Html.H<typeof SidebarMessage.Type>, theme: Theme
     .key("sidebar-footer")
     .class("pt-2.5 mt-2 border-t border-[var(--ed-border)] shrink-0")
     .children(
-      h.button
-        .attr("type", "button")
-        .attr("aria-label", theme === "light" ? "Switch to dark mode" : "Switch to light mode")
-        .class(
-          "w-full h-8 px-2 rounded-lg flex items-center gap-2 text-left text-xs font-medium text-[var(--ed-ink-2)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] active:scale-[0.99] transition-colors cursor-pointer",
-        )
-        .on("click", () => SidebarMessage.ClickedToggleTheme())
-        .children(
-          renderIcon(h, theme === "light" ? "moon" : "sun"),
-          h.span.children(theme === "light" ? "Dark mode" : "Light mode"),
-        ),
+      uiButton(h, {
+        variant: "ghost",
+        size: "md",
+        align: "start",
+        rounded: "lg",
+        label: theme === "light" ? "Switch to dark mode" : "Switch to light mode",
+        className: "w-full gap-2 active:scale-[0.99]",
+        onClick: () => SidebarMessage.ClickedToggleTheme(),
+      }).children(
+        renderIcon(h, theme === "light" ? "moon" : "sun"),
+        h.span.children(theme === "light" ? "Dark mode" : "Light mode"),
+      ),
     )
 }
 
@@ -378,26 +387,6 @@ function renderRenameInput(
       { preventDefault: true },
     )
     .on("blur", () => SidebarMessage.CommittedRename())
-}
-
-function renderMenuButton(
-  h: Html.H<typeof SidebarMessage.Type>,
-  label: string,
-  icon: IconName,
-  onClick: () => typeof SidebarMessage.Type,
-  destructive?: boolean,
-) {
-  return h.button
-    .attr("type", "button")
-    .attr("role", "menuitem")
-    .class(
-      "w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-left text-xs transition-colors cursor-pointer",
-      destructive
-        ? "text-[var(--ed-accent)] hover:bg-[var(--ed-accent-soft)]"
-        : "text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)]",
-    )
-    .on("click", onClick)
-    .children(renderIcon(h, icon), h.span.class("truncate").children(label))
 }
 
 function renderPageRow(
@@ -489,22 +478,22 @@ function renderPageRow(
           h.span.class("text-[var(--ed-ink-muted)] shrink-0").children(renderIcon(h, "file")),
           h.span.class("truncate").children(displayTitle),
         ),
-      h.button
-        .attr("type", "button")
-        .attr("aria-label", `Page actions for ${displayTitle}`)
+      iconButton(h, {
+        icon: "more",
+        label: `Page actions for ${displayTitle}`,
+        size: "sm",
+        tone: "muted",
+        className:
+          menuOpen
+            ? "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-100"
+            : active
+              ? "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-65 group-hover:opacity-100 focus:opacity-100"
+              : "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-0 group-hover:opacity-100 focus:opacity-100",
+        onClick: () =>
+          SidebarMessage.ToggledMenu({ target: menuOpen ? null : { kind: "page", id: page.id } }),
+      })
         .attr("aria-haspopup", "menu")
         .attr("aria-expanded", menuOpen ? "true" : "false")
-        .class(
-          "shrink-0 w-6 h-6 mr-0.5 rounded-md flex items-center justify-center text-[var(--ed-ink-muted)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)] transition-opacity cursor-pointer [@media(hover:none)]:opacity-100",
-          menuOpen
-            ? "opacity-100"
-            : active
-              ? "opacity-65 group-hover:opacity-100 focus:opacity-100"
-              : "opacity-0 group-hover:opacity-100 focus:opacity-100",
-        )
-        .on("click", () =>
-          SidebarMessage.ToggledMenu({ target: menuOpen ? null : { kind: "page", id: page.id } }),
-        )
         .on(
           "keydown",
           (payload) =>
@@ -512,128 +501,109 @@ function renderPageRow(
               ? SidebarMessage.ToggledMenu({ target: { kind: "page", id: page.id } })
               : undefined,
           { preventDefault: true },
-        )
-        .children(renderIcon(h, "more")),
+        ),
       menuOpen &&
-        h.div
-          .attr("role", "menu")
-          .attr("aria-label", `Actions for ${displayTitle}`)
-          .class(
-            "typespace-pop absolute right-1 z-40 w-44 rounded-xl border border-[var(--ed-border)] bg-[var(--ed-elevated)] p-1 shadow-[var(--ed-shadow-pop)]",
-            openUpward ? "origin-bottom-right bottom-full mb-1" : "origin-top-right top-full mt-1",
-          )
+        popoverSurface(h, {
+          role: "menu",
+          label: `Actions for ${displayTitle}`,
+          className: openUpward
+            ? "absolute right-1 z-40 w-44 p-1 origin-bottom-right bottom-full mb-1"
+            : "absolute right-1 z-40 w-44 p-1 origin-top-right top-full mt-1",
+        })
           .onMount(MountMenuFocus({}))
           .on("keydown", (payload) =>
             payload.key === "Tab" ? SidebarMessage.ToggledMenu({ target: null }) : undefined,
           )
           .children(
             prevSibling !== undefined &&
-              renderMenuButton(h, "Move up", "arrowUp", () =>
-                SidebarMessage.ClickedReorderPage({
-                  pageId: page.id,
-                  targetPageId: prevSibling.id,
-                  position: "before",
-                }),
-              ),
+              menuRow(h, {
+                label: "Move up",
+                icon: "arrowUp",
+                onClick: () =>
+                  SidebarMessage.ClickedReorderPage({
+                    pageId: page.id,
+                    targetPageId: prevSibling.id,
+                    position: "before",
+                  }),
+              }),
             nextSibling !== undefined &&
-              renderMenuButton(h, "Move down", "arrowDown", () =>
-                SidebarMessage.ClickedReorderPage({
-                  pageId: page.id,
-                  targetPageId: nextSibling.id,
-                  position: "after",
+              menuRow(h, {
+                label: "Move down",
+                icon: "arrowDown",
+                onClick: () =>
+                  SidebarMessage.ClickedReorderPage({
+                    pageId: page.id,
+                    targetPageId: nextSibling.id,
+                    position: "after",
+                  }),
+              }),
+            menuRow(h, {
+              label: "Rename",
+              icon: "edit",
+              onClick: () =>
+                SidebarMessage.StartedRename({
+                  target: { kind: "page", id: page.id },
+                  currentName: page.title,
                 }),
-              ),
-            renderMenuButton(h, "Rename", "edit", () =>
-              SidebarMessage.StartedRename({
-                target: { kind: "page", id: page.id },
-                currentName: page.title,
-              }),
-            ),
-            renderMenuButton(h, copied ? "Copied" : "Copy Markdown", copied ? "check" : "copy", () =>
-              SidebarMessage.ClickedCopyMarkdown({
-                pageId: page.id,
-                content: exportPageToMarkdown(page),
-              }),
-            ),
-            renderMenuButton(h, "Duplicate", "duplicate", () =>
-              SidebarMessage.ClickedDuplicatePage({ pageId: page.id }),
-            ),
+            }),
+            menuRow(h, {
+              label: copied ? "Copied" : "Copy Markdown",
+              icon: copied ? "check" : "copy",
+              onClick: () =>
+                SidebarMessage.ClickedCopyMarkdown({
+                  pageId: page.id,
+                  content: exportPageToMarkdown(page),
+                }),
+            }),
+            menuRow(h, {
+              label: "Duplicate",
+              icon: "duplicate",
+              onClick: () => SidebarMessage.ClickedDuplicatePage({ pageId: page.id }),
+            }),
             folders.length > 0 &&
               h.div
                 .attr("role", "group")
                 .attr("aria-label", "Move to folder")
                 .class("mt-1 pt-1 border-t border-[var(--ed-border)] space-y-0.5")
                 .children(
-                  h.div
-                    .class("px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--ed-ink-muted)]")
-                    .children("Move to"),
+                  menuSectionLabel(h, "Move to", "px-2 py-0.5"),
                   h.div
                     .class("max-h-28 overflow-y-auto typespace-scroll space-y-0.5")
                     .children(
-                      h.button
-                        .key("move-root")
-                        .attr("type", "button")
-                        .attr("role", "menuitemradio")
-                        .attr("aria-checked", page.folderId === null ? "true" : "false")
-                        .class(
-                          "w-full flex items-center justify-between gap-2 px-2 py-1 rounded-md text-left text-xs hover:bg-[var(--ed-subtle-hover)] cursor-pointer",
-                          page.folderId === null
-                            ? "text-[var(--ed-ink)] font-medium"
-                            : "text-[var(--ed-ink-2)]",
-                        )
-                        .on("click", () =>
+                      menuRow(h, {
+                        label: "No folder",
+                        role: "menuitemradio",
+                        checked: page.folderId === null,
+                        compact: true,
+                        onClick: () =>
                           SidebarMessage.ClickedMovePageToFolder({ pageId: page.id, folderId: null }),
-                        )
-                        .children(
-                          h.span.class("truncate").children("No folder"),
-                          page.folderId === null &&
-                            h.span
-                              .class("text-[var(--ed-accent)] shrink-0")
-                              .children(renderIcon(h, "check", { size: 12 })),
-                        ),
-                      ...folders.map((targetFolder) => {
-                        const inFolder = page.folderId === targetFolder.id
-
-                        return h.button
-                          .key(targetFolder.id)
-                          .attr("type", "button")
-                          .attr("role", "menuitemradio")
-                          .attr("aria-checked", inFolder ? "true" : "false")
-                          .class(
-                            "w-full flex items-center justify-between gap-2 px-2 py-1 rounded-md text-left text-xs hover:bg-[var(--ed-subtle-hover)] cursor-pointer",
-                            inFolder ? "text-[var(--ed-ink)] font-medium" : "text-[var(--ed-ink-2)]",
-                          )
-                          .on("click", () =>
+                      }).key("move-root"),
+                      ...folders.map((targetFolder) =>
+                        menuRow(h, {
+                          label: targetFolder.name,
+                          icon: "folder",
+                          iconOptions: { size: 12 },
+                          role: "menuitemradio",
+                          checked: page.folderId === targetFolder.id,
+                          compact: true,
+                          onClick: () =>
                             SidebarMessage.ClickedMovePageToFolder({
                               pageId: page.id,
                               folderId: targetFolder.id,
                             }),
-                          )
-                          .children(
-                            h.span
-                              .class("flex items-center gap-1.5 min-w-0")
-                              .children(
-                                renderIcon(h, "folder", { size: 12 }),
-                                h.span.class("truncate").children(targetFolder.name),
-                              ),
-                            inFolder &&
-                              h.span
-                                .class("text-[var(--ed-accent)] shrink-0")
-                                .children(renderIcon(h, "check", { size: 12 })),
-                          )
-                      }),
+                        }).key(targetFolder.id),
+                      ),
                     ),
                 ),
             h.div
               .class("mt-1 pt-1 border-t border-[var(--ed-border)]")
               .children(
-                renderMenuButton(
-                  h,
-                  "Delete",
-                  "trash",
-                  () => SidebarMessage.ClickedDeletePage({ pageId: page.id }),
-                  true,
-                ),
+                menuRow(h, {
+                  label: "Delete",
+                  icon: "trash",
+                  destructive: true,
+                  onClick: () => SidebarMessage.ClickedDeletePage({ pageId: page.id }),
+                }),
               ),
           ),
     )
@@ -768,18 +738,19 @@ function renderFolderSection(
                   ),
                   h.span.class("truncate").children(folder.name),
                 ),
-              h.button
-                .attr("type", "button")
-                .attr("aria-label", `Folder actions for ${folder.name}`)
+              iconButton(h, {
+                icon: "more",
+                label: `Folder actions for ${folder.name}`,
+                size: "sm",
+                tone: "muted",
+                className: menuOpen
+                  ? "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-100"
+                  : "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-0 group-hover:opacity-100 focus:opacity-100",
+                onClick: () =>
+                  SidebarMessage.ToggledMenu({ target: menuOpen ? null : { kind: "folder", id: folder.id } }),
+              })
                 .attr("aria-haspopup", "menu")
                 .attr("aria-expanded", menuOpen ? "true" : "false")
-                .class(
-                  "shrink-0 w-6 h-6 mr-0.5 rounded-md flex items-center justify-center text-[var(--ed-ink-muted)] hover:text-[var(--ed-ink)] transition-opacity cursor-pointer [@media(hover:none)]:opacity-100",
-                  menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus:opacity-100",
-                )
-                .on("click", () =>
-                  SidebarMessage.ToggledMenu({ target: menuOpen ? null : { kind: "folder", id: folder.id } }),
-                )
                 .on(
                   "keydown",
                   (payload) =>
@@ -787,36 +758,38 @@ function renderFolderSection(
                       ? SidebarMessage.ToggledMenu({ target: { kind: "folder", id: folder.id } })
                       : undefined,
                   { preventDefault: true },
-                )
-                .children(renderIcon(h, "more")),
+                ),
               menuOpen &&
-                h.div
-                  .attr("role", "menu")
-                  .attr("aria-label", `Actions for ${folder.name}`)
-                  .class(
-                    "typespace-pop origin-top-right absolute right-1 top-full mt-1 z-40 w-40 rounded-xl border border-[var(--ed-border)] bg-[var(--ed-elevated)] p-1 shadow-[var(--ed-shadow-pop)]",
-                  )
+                popoverSurface(h, {
+                  role: "menu",
+                  label: `Actions for ${folder.name}`,
+                  className: "origin-top-right absolute right-1 top-full mt-1 z-40 w-40 p-1",
+                })
                   .onMount(MountMenuFocus({}))
                   .on("keydown", (payload) =>
                     payload.key === "Tab" ? SidebarMessage.ToggledMenu({ target: null }) : undefined,
                   )
                   .children(
-                    renderMenuButton(h, "Rename", "edit", () =>
-                      SidebarMessage.StartedRename({
-                        target: { kind: "folder", id: folder.id },
-                        currentName: folder.name,
-                      }),
-                    ),
-                    renderMenuButton(h, "New page", "plus", () =>
-                      SidebarMessage.ClickedCreatePage({ folderId: folder.id }),
-                    ),
-                    renderMenuButton(
-                      h,
-                      "Delete folder",
-                      "trash",
-                      () => SidebarMessage.ClickedDeleteFolder({ folderId: folder.id }),
-                      true,
-                    ),
+                    menuRow(h, {
+                      label: "Rename",
+                      icon: "edit",
+                      onClick: () =>
+                        SidebarMessage.StartedRename({
+                          target: { kind: "folder", id: folder.id },
+                          currentName: folder.name,
+                        }),
+                    }),
+                    menuRow(h, {
+                      label: "New page",
+                      icon: "plus",
+                      onClick: () => SidebarMessage.ClickedCreatePage({ folderId: folder.id }),
+                    }),
+                    menuRow(h, {
+                      label: "Delete folder",
+                      icon: "trash",
+                      destructive: true,
+                      onClick: () => SidebarMessage.ClickedDeleteFolder({ folderId: folder.id }),
+                    }),
                   ),
             ),
       h.div

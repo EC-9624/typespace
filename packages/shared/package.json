@@ -5,6 +5,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./design/tokens": "./src/design/tokens.ts",
     "./domain/document": "./src/domain/document.ts",
     "./domain/export": "./src/domain/export.ts",
     "./domain/prosemirror-spec": "./src/domain/prosemirror-spec.ts",

@@ -41,7 +41,6 @@ pub struct ThemePalette {
     pub ink_2: Hsla,
     pub ink_muted: Hsla,
     pub accent: Hsla,
-    #[allow(dead_code)]
     pub accent_soft: Hsla,
     pub highlight: Hsla,
     pub code_bg: Hsla,

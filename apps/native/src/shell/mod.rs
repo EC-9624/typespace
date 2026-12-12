@@ -21,7 +21,7 @@ use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::ThemePalette;
 use crate::theme_tokens::{MOTION_SIDEBAR_MS, RADIUS_XL, SIDEBAR_WIDTH};
 use crate::ui::{ButtonVariant, button, floating_pill};
-use crate::workspace::{Page, WorkspaceData, media_cache_dir, now_millis};
+use crate::workspace::{DropPosition, Page, WorkspaceData, media_cache_dir, now_millis};
 
 actions!(
     typespace,
@@ -673,7 +673,32 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = None;
+        self.cancel_rename(cx);
         if self.data.move_page(page_id, folder_id) {
+            self.persist_now(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn reorder_page(
+        &mut self,
+        page_id: &str,
+        target_page_id: &str,
+        position: DropPosition,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        self.cancel_rename(cx);
+        if self.data.reorder_page(page_id, target_page_id, position) {
+            self.persist_now(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn drop_page_to_root(&mut self, page_id: &str, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.cancel_rename(cx);
+        if self.data.move_page_to_root_end(page_id) {
             self.persist_now(cx);
             cx.notify();
         }

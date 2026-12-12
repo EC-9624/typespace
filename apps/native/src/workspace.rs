@@ -51,6 +51,14 @@ impl From<std::io::Error> for SaveError {
     }
 }
 
+const PAGE_SORT_ORDER_STEP: i64 = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropPosition {
+    Before,
+    After,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Folder {
     pub id: String,
@@ -256,13 +264,143 @@ impl WorkspaceData {
         Some(new_id)
     }
 
-    pub fn move_page(&mut self, page_id: &str, folder_id: Option<String>) -> bool {
-        if let Some(page) = self.pages.iter_mut().find(|p| p.id == page_id) {
-            page.folder_id = folder_id;
-            page.updated_at = now_millis();
-            return true;
+    fn reindex_page_sort_orders(&mut self) {
+        for (idx, page) in self.pages.iter_mut().enumerate() {
+            page.sort_order = (idx as i64) * PAGE_SORT_ORDER_STEP;
         }
-        false
+    }
+
+    pub fn move_page(&mut self, page_id: &str, folder_id: Option<String>) -> bool {
+        let Some(from_idx) = self.pages.iter().position(|p| p.id == page_id) else {
+            return false;
+        };
+
+        let mut folder_opened = false;
+        if let Some(fid) = &folder_id {
+            let Some(folder) = self.folders.iter_mut().find(|f| &f.id == fid) else {
+                return false;
+            };
+            if !folder.is_open {
+                folder.is_open = true;
+                folder_opened = true;
+            }
+        }
+
+        if self.pages[from_idx].folder_id == folder_id {
+            return folder_opened;
+        }
+
+        let mut moved = self.pages.remove(from_idx);
+        moved.folder_id = folder_id.clone();
+        moved.updated_at = now_millis();
+
+        let insert_idx = self
+            .pages
+            .iter()
+            .rposition(|p| p.folder_id == folder_id)
+            .map_or(self.pages.len(), |idx| idx + 1);
+        self.pages.insert(insert_idx, moved);
+        self.reindex_page_sort_orders();
+        true
+    }
+
+    /// Reorder `page_id` immediately before or after `target_page_id`, adopting the target
+    /// page's `folder_id` (and opening that folder if collapsed). Returns `false` if no
+    /// visible change occurred.
+    pub fn reorder_page(
+        &mut self,
+        page_id: &str,
+        target_page_id: &str,
+        position: DropPosition,
+    ) -> bool {
+        if page_id == target_page_id {
+            return false;
+        }
+        let Some(source_idx) = self.pages.iter().position(|p| p.id == page_id) else {
+            return false;
+        };
+        let Some(target_folder_id) = self
+            .pages
+            .iter()
+            .find(|p| p.id == target_page_id)
+            .map(|p| p.folder_id.clone())
+        else {
+            return false;
+        };
+
+        let same_folder = self.pages[source_idx].folder_id == target_folder_id;
+        let siblings_before: Vec<String> = self
+            .pages
+            .iter()
+            .filter(|p| p.folder_id == target_folder_id)
+            .map(|p| p.id.clone())
+            .collect();
+
+        let mut moved = self.pages.remove(source_idx);
+        let Some(target_idx) = self.pages.iter().position(|p| p.id == target_page_id) else {
+            self.pages.insert(source_idx, moved);
+            return false;
+        };
+
+        let insert_idx = match position {
+            DropPosition::Before => target_idx,
+            DropPosition::After => target_idx + 1,
+        };
+
+        let mut folder_opened = false;
+        if let Some(fid) = &target_folder_id
+            && let Some(folder) = self.folders.iter_mut().find(|f| &f.id == fid)
+            && !folder.is_open
+        {
+            folder.is_open = true;
+            folder_opened = true;
+        }
+
+        let prev_folder = moved.folder_id.clone();
+        moved.folder_id = target_folder_id.clone();
+        self.pages.insert(insert_idx, moved);
+
+        let siblings_after: Vec<String> = self
+            .pages
+            .iter()
+            .filter(|p| p.folder_id == target_folder_id)
+            .map(|p| p.id.clone())
+            .collect();
+
+        if same_folder && siblings_before == siblings_after && !folder_opened {
+            let mut restored = self.pages.remove(insert_idx);
+            restored.folder_id = prev_folder;
+            self.pages.insert(source_idx, restored);
+            return false;
+        }
+
+        self.pages[insert_idx].updated_at = now_millis();
+        self.reindex_page_sort_orders();
+        true
+    }
+
+    /// Move `page_id` out of any folder to the end of the root notes section (or move an
+    /// existing root page to the end of root if it is not already last).
+    pub fn move_page_to_root_end(&mut self, page_id: &str) -> bool {
+        let Some(page) = self.pages.iter().find(|p| p.id == page_id) else {
+            return false;
+        };
+        if page.folder_id.is_some() {
+            return self.move_page(page_id, None);
+        }
+        let Some(last_root_id) = self
+            .pages
+            .iter()
+            .rev()
+            .find(|p| p.folder_id.is_none())
+            .map(|p| p.id.clone())
+        else {
+            return false;
+        };
+        if last_root_id == page_id {
+            return false;
+        }
+        self.reorder_page(page_id, &last_root_id, DropPosition::After)
     }
 
     /// Remove `page_id` while guaranteeing at least one page remains active.
@@ -647,5 +785,193 @@ mod tests {
         assert_eq!(data.workspace_id, default_workspace_id());
         assert_eq!(data.pages[0].draft_version, 1);
         assert_eq!(data.folders[0].sort_order, 0);
+    }
+
+    fn assert_strict_sort_orders(data: &WorkspaceData) {
+        for (idx, page) in data.pages.iter().enumerate() {
+            assert_eq!(
+                page.sort_order,
+                (idx as i64) * PAGE_SORT_ORDER_STEP,
+                "page {} at index {idx} had unexpected sort_order {}",
+                page.id,
+                page.sort_order
+            );
+        }
+    }
+
+    fn page_ids_in(data: &WorkspaceData, folder_id: Option<&str>) -> Vec<String> {
+        data.pages
+            .iter()
+            .filter(|p| p.folder_id.as_deref() == folder_id)
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn reorder_page_within_root_handles_before_after_and_noops() {
+        let mut data = WorkspaceData::seed();
+        let r2 = data.create_page(None, "Root 2".into()).id.clone();
+        let r3 = data.create_page(None, "Root 3".into()).id.clone();
+        assert_eq!(
+            page_ids_in(&data, None),
+            vec!["page-3".to_owned(), r2.clone(), r3.clone()]
+        );
+
+        // Move last root page before first root page
+        assert!(data.reorder_page(&r3, "page-3", DropPosition::Before));
+        assert_eq!(
+            page_ids_in(&data, None),
+            vec![r3.clone(), "page-3".to_owned(), r2.clone()]
+        );
+        assert_strict_sort_orders(&data);
+
+        // Move first root page after second root page
+        assert!(data.reorder_page(&r3, "page-3", DropPosition::After));
+        assert_eq!(
+            page_ids_in(&data, None),
+            vec!["page-3".to_owned(), r3.clone(), r2.clone()]
+        );
+        assert_strict_sort_orders(&data);
+
+        // No-ops: self-drop, already immediately before/after, unknown IDs
+        assert!(!data.reorder_page(&r3, &r3, DropPosition::Before));
+        assert!(!data.reorder_page("page-3", &r3, DropPosition::Before));
+        assert!(!data.reorder_page(&r3, "page-3", DropPosition::After));
+        assert!(!data.reorder_page("missing", "page-3", DropPosition::Before));
+        assert!(!data.reorder_page("page-3", "missing", DropPosition::After));
+        assert_strict_sort_orders(&data);
+    }
+
+    #[test]
+    fn reorder_page_within_folder_handles_interleaved_storage_and_preserves_other_groups() {
+        let mut data = WorkspaceData::seed();
+        let n2 = data
+            .create_page(Some("fld-notes".into()), "Notes 2".into())
+            .id
+            .clone();
+        let n3 = data
+            .create_page(Some("fld-notes".into()), "Notes 3".into())
+            .id
+            .clone();
+        assert_eq!(
+            page_ids_in(&data, Some("fld-notes")),
+            vec!["page-1".to_owned(), n2.clone(), n3.clone()]
+        );
+
+        // Dropping page-1 before n2 is visually a no-op even though page-2/page-3 sit between them
+        assert!(!data.reorder_page("page-1", &n2, DropPosition::Before));
+
+        // Move n3 before page-1 inside fld-notes
+        assert!(data.reorder_page(&n3, "page-1", DropPosition::Before));
+        assert_eq!(
+            page_ids_in(&data, Some("fld-notes")),
+            vec![n3.clone(), "page-1".to_owned(), n2.clone()]
+        );
+        assert_eq!(
+            page_ids_in(&data, Some("fld-projects")),
+            vec!["page-2".to_owned()]
+        );
+        assert_eq!(page_ids_in(&data, None), vec!["page-3".to_owned()]);
+        assert_strict_sort_orders(&data);
+
+        // Move n3 after n2 inside fld-notes
+        assert!(data.reorder_page(&n3, &n2, DropPosition::After));
+        assert_eq!(
+            page_ids_in(&data, Some("fld-notes")),
+            vec!["page-1".to_owned(), n2.clone(), n3.clone()]
+        );
+        assert_strict_sort_orders(&data);
+    }
+
+    #[test]
+    fn reorder_page_moves_across_folders_and_back_to_root_at_specific_index() {
+        let mut data = WorkspaceData::seed();
+        let p2_extra = data
+            .create_page(Some("fld-projects".into()), "Projects 2".into())
+            .id
+            .clone();
+        let r2 = data.create_page(None, "Root 2".into()).id.clone();
+
+        // Collapse fld-projects before dropping page-1 into it at a specific position
+        assert!(data.toggle_folder("fld-projects"));
+        assert!(!data.folders.iter().find(|f| f.id == "fld-projects").unwrap().is_open);
+
+        // Drop page-1 (from fld-notes) right between page-2 and p2_extra in fld-projects
+        assert!(data.reorder_page("page-1", &p2_extra, DropPosition::Before));
+        assert_eq!(
+            data.pages.iter().find(|p| p.id == "page-1").unwrap().folder_id,
+            Some("fld-projects".to_owned())
+        );
+        assert!(data.folders.iter().find(|f| f.id == "fld-projects").unwrap().is_open);
+        assert_eq!(
+            page_ids_in(&data, Some("fld-projects")),
+            vec!["page-2".to_owned(), "page-1".to_owned(), p2_extra.clone()]
+        );
+        assert!(page_ids_in(&data, Some("fld-notes")).is_empty());
+        assert_strict_sort_orders(&data);
+
+        // Move page-1 back to root specifically before r2 (index 1 in root)
+        assert!(data.reorder_page("page-1", &r2, DropPosition::Before));
+        assert_eq!(
+            data.pages.iter().find(|p| p.id == "page-1").unwrap().folder_id,
+            None
+        );
+        assert_eq!(
+            page_ids_in(&data, None),
+            vec!["page-3".to_owned(), "page-1".to_owned(), r2.clone()]
+        );
+        assert_strict_sort_orders(&data);
+
+        // Move page-2 back to root specifically before page-3 (index 0 in root)
+        assert!(data.reorder_page("page-2", "page-3", DropPosition::Before));
+        assert_eq!(
+            page_ids_in(&data, None),
+            vec![
+                "page-2".to_owned(),
+                "page-3".to_owned(),
+                "page-1".to_owned(),
+                r2
+            ]
+        );
+        assert_strict_sort_orders(&data);
+    }
+
+    #[test]
+    fn move_page_opens_collapsed_folder_and_root_drop_moves_to_end() {
+        let mut data = WorkspaceData::seed();
+        let r2 = data.create_page(None, "Root 2".into()).id.clone();
+
+        // Collapse fld-projects, then drop root page-3 onto fld-projects header
+        assert!(data.toggle_folder("fld-projects"));
+        assert!(data.move_page("page-3", Some("fld-projects".into())));
+        assert!(data.folders.iter().find(|f| f.id == "fld-projects").unwrap().is_open);
+        assert_eq!(
+            page_ids_in(&data, Some("fld-projects")),
+            vec!["page-2".to_owned(), "page-3".to_owned()]
+        );
+        assert_strict_sort_orders(&data);
+
+        // Re-dropping into the same already-open folder or nonexistent folder is a no-op
+        assert!(!data.move_page("page-3", Some("fld-projects".into())));
+        assert!(!data.move_page("page-3", Some("fld-missing".into())));
+
+        // Dropping folder page onto root area moves it to the end of root
+        assert!(data.move_page_to_root_end("page-3"));
+        assert_eq!(
+            page_ids_in(&data, None),
+            vec![r2.clone(), "page-3".to_owned()]
+        );
+        assert_strict_sort_orders(&data);
+
+        // Dropping a non-last root page onto root drop zone moves it to the end of root
+        assert!(data.move_page_to_root_end(&r2));
+        assert_eq!(
+            page_ids_in(&data, None),
+            vec!["page-3".to_owned(), r2.clone()]
+        );
+        assert_strict_sort_orders(&data);
+
+        // Dropping the last root page onto root drop zone is a no-op
+        assert!(!data.move_page_to_root_end(&r2));
     }
 }

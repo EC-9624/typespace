@@ -7,7 +7,7 @@ const DEFAULT_KEEPALIVE_INTERVAL: Duration.Input = "25 seconds"
 const encoder = new TextEncoder()
 const KEEPALIVE_CHUNK = encoder.encode(": keepalive\n\n")
 
-export interface WorkspaceEventsRouteOptions {
+interface WorkspaceEventsRouteOptions {
   readonly keepaliveInterval?: Duration.Input | undefined
 }
 
@@ -62,8 +62,6 @@ export function createWorkspaceEventsRoutes(options: WorkspaceEventsRouteOptions
     }),
   )
 }
-
-export const WorkspaceEventsRoutes = createWorkspaceEventsRoutes()
 
 function encodeSseFrame(eventName: string, data: string): Uint8Array {
   return encoder.encode(`event: ${eventName}\ndata: ${data}\n\n`)

@@ -79,7 +79,7 @@ afterEach(() => {
   }
 })
 
-function setupDragDropHarness(editable = true) {
+function setupDragDropHarness() {
   const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document")
   const prevHtmlElement = Object.getOwnPropertyDescriptor(globalThis, "HTMLElement")
   const prevNode = Object.getOwnPropertyDescriptor(globalThis, "Node")
@@ -147,7 +147,6 @@ function setupDragDropHarness(editable = true) {
   const dispose = attachBlockDragDrop({
     container,
     view: fakeView,
-    isEditable: () => editable,
     onReordered: (next) => {
       reorderedStates.push(next)
     },
@@ -192,7 +191,7 @@ function makeDragEvent(
 
 describe("attachBlockDragDrop", () => {
   it("positions the drop guide on dragover and hides it when dragleave exits container", () => {
-    const harness = setupDragDropHarness(true)
+    const harness = setupDragDropHarness()
     const dragOverEvent = makeDragEvent("dragover", { clientY: 110, includeMimeType: true })
 
     harness.container.dispatchEvent(dragOverEvent)
@@ -204,7 +203,7 @@ describe("attachBlockDragDrop", () => {
   })
 
   it("reorders top-level blocks on drop and notifies onReordered", () => {
-    const harness = setupDragDropHarness(true)
+    const harness = setupDragDropHarness()
     const dropEvent = makeDragEvent("drop", { clientY: 190, mimeValue: "0" })
 
     harness.container.dispatchEvent(dropEvent)
@@ -214,13 +213,13 @@ describe("attachBlockDragDrop", () => {
     expect(harness.currentState().doc.child(1).textContent).toBe("First")
   })
 
-  it("ignores drops when read-only and removes the drop guide on dispose", () => {
-    const harness = setupDragDropHarness(false)
-
-    harness.container.dispatchEvent(makeDragEvent("drop", { clientY: 190, mimeValue: "0" }))
-    expect(harness.reorderedStates.length).toBe(0)
+  it("removes the drop guide and stops handling drops after dispose", () => {
+    const harness = setupDragDropHarness()
 
     harness.dispose()
+    harness.container.dispatchEvent(makeDragEvent("drop", { clientY: 190, mimeValue: "0" }))
+
     expect(harness.guide.removed).toBe(true)
+    expect(harness.reorderedStates.length).toBe(0)
   })
 })

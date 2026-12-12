@@ -197,22 +197,18 @@ fn render_loaded_image(props: ImageBlockProps<'_>, cx: &mut Context<ProseEditor>
                 .gap(px(2.))
                 .stop_propagation()
                 .child(
-                    div()
-                        .id(SharedString::from(format!("img-replace-{row_index}")))
-                        .cursor_pointer()
-                        .h(px(20.))
-                        .px_2()
-                        .rounded(px(RADIUS_PILL))
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.bubble_ink)
-                        .hover(move |s| s.bg(palette.bubble_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.clear_image_src(node_pos, cx);
-                        }))
-                        .child("Replace"),
+                    button(
+                        SharedString::from(format!("img-replace-{row_index}")),
+                        ButtonVariant::Bubble,
+                        palette,
+                    )
+                    .py(px(2.))
+                    .rounded(px(RADIUS_PILL))
+                    .text_size(px(11.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.clear_image_src(node_pos, cx);
+                    }))
+                    .child("Replace"),
                 )
                 .child(
                     icon_button(
@@ -332,6 +328,22 @@ fn render_loaded_image(props: ImageBlockProps<'_>, cx: &mut Context<ProseEditor>
         .into_any_element()
 }
 
+fn render_img(
+    row_index: usize,
+    source: impl Into<ImageSource>,
+    inner_w: Pixels,
+    fallback_msg: &'static str,
+    palette: ThemePalette,
+) -> AnyElement {
+    img(source)
+        .id(SharedString::from(format!("img-media-{row_index}")))
+        .w(inner_w)
+        .rounded_xl()
+        .object_fit(ObjectFit::Contain)
+        .with_fallback(move || image_fallback(inner_w, fallback_msg, palette))
+        .into_any_element()
+}
+
 fn render_image_media(
     row_index: usize,
     src: &SharedString,
@@ -344,23 +356,17 @@ fn render_image_media(
     if let Some(cached) = cached_path
         && cached.exists()
     {
-        return img(cached.clone())
-            .id(SharedString::from(format!("img-media-{row_index}")))
-            .w(inner_w)
-            .rounded_xl()
-            .object_fit(ObjectFit::Contain)
-            .with_fallback(move || image_fallback(inner_w, "Unable to display image", palette))
-            .into_any_element();
+        return render_img(
+            row_index,
+            cached.clone(),
+            inner_w,
+            "Unable to display image",
+            palette,
+        );
     }
     let path = PathBuf::from(src.as_ref());
     if path.exists() {
-        return img(path)
-            .id(SharedString::from(format!("img-media-{row_index}")))
-            .w(inner_w)
-            .rounded_xl()
-            .object_fit(ObjectFit::Contain)
-            .with_fallback(move || image_fallback(inner_w, "Unable to display image", palette))
-            .into_any_element();
+        return render_img(row_index, path, inner_w, "Unable to display image", palette);
     }
     if is_loading {
         return image_fallback(inner_w, "Loading image…", palette);
@@ -369,15 +375,13 @@ fn render_image_media(
         return image_fallback(inner_w, "Unable to load remote image", palette);
     }
     if src.starts_with("http://") || src.starts_with("https://") {
-        return img(src.clone())
-            .id(SharedString::from(format!("img-media-{row_index}")))
-            .w(inner_w)
-            .rounded_xl()
-            .object_fit(ObjectFit::Contain)
-            .with_fallback(move || {
-                image_fallback(inner_w, "Unable to load remote image URL", palette)
-            })
-            .into_any_element();
+        return render_img(
+            row_index,
+            src.clone(),
+            inner_w,
+            "Unable to load remote image URL",
+            palette,
+        );
     }
     image_fallback(inner_w, format!("Image not found: {src}"), palette)
 }

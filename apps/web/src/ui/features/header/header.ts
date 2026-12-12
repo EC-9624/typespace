@@ -24,7 +24,7 @@ const HeaderProps = Schema.Struct({
 
 const HeaderModel = Schema.Struct({})
 
-export const HeaderMessage = UiSchema.TaggedEnum({
+const HeaderMessage = UiSchema.TaggedEnum({
   ClickedToggleSidebar: {},
   ClickedOpenSearch: {},
   ClickedRetrySave: {},

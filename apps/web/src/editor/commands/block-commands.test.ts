@@ -16,6 +16,7 @@ import {
   nextHeadingId,
   reorderTopLevelBlock,
   setBlockType,
+  topLevelBlockAt,
 } from "./block-commands.ts"
 
 function makeState(content: ReadonlyArray<BlockNode>): EditorState {
@@ -297,5 +298,28 @@ describe("focusDocumentEnd", () => {
 
     expect(focused.doc.childCount).toBe(1)
     expect(focused.selection.from).toBe(5)
+  })
+})
+
+describe("topLevelBlockAt", () => {
+  it("returns the block node and document offset for valid indices and null out of bounds", () => {
+    const base = makeState([
+      { type: "paragraph", content: [{ type: "text", text: "One" }] },
+      { type: "paragraph", content: [{ type: "text", text: "Two" }] },
+    ])
+
+    const second = topLevelBlockAt(base.doc, 1)
+
+    expect({
+      pos: second?.pos,
+      text: second?.node.textContent,
+      negative: topLevelBlockAt(base.doc, -1),
+      pastEnd: topLevelBlockAt(base.doc, 2),
+    }).toEqual({
+      pos: 5,
+      text: "Two",
+      negative: null,
+      pastEnd: null,
+    })
   })
 })

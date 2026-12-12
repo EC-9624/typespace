@@ -4,11 +4,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+use crate::ClickHandler;
 use crate::icons::{Icon, icon};
 use crate::theme::ThemePalette;
 use crate::theme_tokens::{RADIUS_SM, RADIUS_XL};
 
-type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 type MouseMoveHandler = Box<dyn Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +51,6 @@ pub struct Popover {
     mx: Option<Pixels>,
     mt: Option<Pixels>,
     mb: Option<Pixels>,
-    stop_propagation: bool,
     children: Vec<AnyElement>,
 }
 
@@ -69,7 +68,6 @@ impl Popover {
             mx: None,
             mt: None,
             mb: None,
-            stop_propagation: true,
             children: Vec::new(),
         }
     }
@@ -93,11 +91,6 @@ impl Popover {
         self.mb = Some(value);
         self
     }
-
-    pub fn stop_propagation(mut self, stop: bool) -> Self {
-        self.stop_propagation = stop;
-        self
-    }
 }
 
 impl ParentElement for Popover {
@@ -118,7 +111,8 @@ impl RenderOnce for Popover {
             .shadow_lg()
             .flex()
             .flex_col()
-            .gap_0p5();
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         if let Some(width) = self.width {
             el = el.w(width);
@@ -131,9 +125,6 @@ impl RenderOnce for Popover {
         }
         if let Some(mb) = self.mb {
             el = el.mb(mb);
-        }
-        if self.stop_propagation {
-            el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         }
 
         el.children(self.children)

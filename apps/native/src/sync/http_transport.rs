@@ -122,14 +122,28 @@ impl HttpClient {
         self.request("GET", url, &[], None)
     }
 
-    pub fn post_json<T: Serialize>(
+    fn send_json<T: Serialize>(
         &self,
+        method: &str,
         url: &str,
         payload: &T,
     ) -> Result<HttpResponse, TransportError> {
         let bytes = serde_json::to_vec(payload)
             .map_err(|err| TransportError::Protocol(format!("JSON encode failed: {err}")))?;
-        self.request("POST", url, &[("Content-Type", "application/json")], Some(&bytes))
+        self.request(
+            method,
+            url,
+            &[("Content-Type", "application/json")],
+            Some(&bytes),
+        )
+    }
+
+    pub fn post_json<T: Serialize>(
+        &self,
+        url: &str,
+        payload: &T,
+    ) -> Result<HttpResponse, TransportError> {
+        self.send_json("POST", url, payload)
     }
 
     pub fn post_empty(&self, url: &str) -> Result<HttpResponse, TransportError> {
@@ -141,9 +155,7 @@ impl HttpClient {
         url: &str,
         payload: &T,
     ) -> Result<HttpResponse, TransportError> {
-        let bytes = serde_json::to_vec(payload)
-            .map_err(|err| TransportError::Protocol(format!("JSON encode failed: {err}")))?;
-        self.request("PATCH", url, &[("Content-Type", "application/json")], Some(&bytes))
+        self.send_json("PATCH", url, payload)
     }
 
     pub fn delete(&self, url: &str) -> Result<HttpResponse, TransportError> {
@@ -185,13 +197,13 @@ impl HttpClient {
         headers
     }
 
-    fn send_http1(
+    fn open_http1_response(
         &self,
         method: &str,
         url: &ParsedUrl,
         headers: &[(String, String)],
         body: Option<&[u8]>,
-    ) -> Result<HttpResponse, TransportError> {
+    ) -> Result<(u16, Vec<(String, String)>, BufReader<TcpStream>), TransportError> {
         validate_header_list(headers)?;
         let mut stream = connect_tcp(&url.socket_addr_string(), self.connect_timeout)?;
         stream.set_read_timeout(Some(self.read_timeout))?;
@@ -201,6 +213,35 @@ impl HttpClient {
 
         let mut reader = BufReader::new(stream);
         let (status, resp_headers) = read_response_head(&mut reader)?;
+        Ok((status, resp_headers, reader))
+    }
+
+    fn curl_command(
+        &self,
+        extra_args: &[&str],
+        headers: &[(String, String)],
+    ) -> Result<Command, TransportError> {
+        validate_header_list(headers)?;
+        let mut cmd = Command::new("curl");
+        cmd.arg("-sS")
+            .args(extra_args)
+            .arg("--connect-timeout")
+            .arg(self.connect_timeout.as_secs().max(1).to_string());
+        for (k, v) in headers {
+            cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        Ok(cmd)
+    }
+
+    fn send_http1(
+        &self,
+        method: &str,
+        url: &ParsedUrl,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, TransportError> {
+        let (status, resp_headers, mut reader) =
+            self.open_http1_response(method, url, headers, body)?;
 
         let body_bytes = if matches!(status, 100..=199 | 204 | 304) || method == "HEAD" {
             Vec::new()
@@ -230,21 +271,11 @@ impl HttpClient {
         headers: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, TransportError> {
-        validate_header_list(headers)?;
-        let mut cmd = Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-i")
-            .arg("--http1.1")
-            .arg("-X")
-            .arg(method)
-            .arg("--connect-timeout")
-            .arg(self.connect_timeout.as_secs().max(1).to_string())
-            .arg("--max-time")
-            .arg(self.read_timeout.as_secs().max(1).to_string());
-
-        for (k, v) in headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
+        let max_time = self.read_timeout.as_secs().max(1).to_string();
+        let mut cmd = self.curl_command(
+            &["-i", "--http1.1", "-X", method, "--max-time", &max_time],
+            headers,
+        )?;
 
         if body.is_some() {
             cmd.arg("--data-binary").arg("@-").stdin(Stdio::piped());
@@ -285,15 +316,8 @@ impl HttpClient {
         url: &ParsedUrl,
         headers: &[(String, String)],
     ) -> Result<SseStream, TransportError> {
-        validate_header_list(headers)?;
-        let mut stream = connect_tcp(&url.socket_addr_string(), self.connect_timeout)?;
-        stream.set_read_timeout(Some(self.read_timeout))?;
-        stream.set_write_timeout(Some(self.read_timeout))?;
-
-        write_http1_request(&mut stream, "GET", url, headers, None)?;
-
-        let mut reader = BufReader::new(stream);
-        let (status, resp_headers) = read_response_head(&mut reader)?;
+        let (status, resp_headers, reader) =
+            self.open_http1_response("GET", url, headers, None)?;
         if status != 200 {
             return Err(TransportError::Protocol(format!(
                 "SSE endpoint returned HTTP {status}"
@@ -322,19 +346,7 @@ impl HttpClient {
         url: &str,
         headers: &[(String, String)],
     ) -> Result<SseStream, TransportError> {
-        validate_header_list(headers)?;
-        let mut cmd = Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-N")
-            .arg("--no-buffer")
-            .arg("--fail")
-            .arg("--connect-timeout")
-            .arg(self.connect_timeout.as_secs().max(1).to_string());
-
-        for (k, v) in headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-
+        let mut cmd = self.curl_command(&["-N", "--no-buffer", "--fail"], headers)?;
         cmd.arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -435,6 +447,11 @@ enum LineRead {
     Stopped,
 }
 
+fn bytes_to_line(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    trim_crlf(&text).to_owned()
+}
+
 fn read_buffered_line<R: BufRead>(
     reader: &mut R,
     pending: &mut Vec<u8>,
@@ -450,16 +467,14 @@ fn read_buffered_line<R: BufRead>(
                     return Ok(LineRead::Eof);
                 }
                 let raw = std::mem::take(pending);
-                let text = String::from_utf8_lossy(&raw);
-                return Ok(LineRead::Line(trim_crlf(&text).to_owned()));
+                return Ok(LineRead::Line(bytes_to_line(&raw)));
             }
             Ok(available) => {
                 if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
                     pending.extend_from_slice(&available[..=nl_pos]);
                     reader.consume(nl_pos + 1);
                     let raw = std::mem::take(pending);
-                    let text = String::from_utf8_lossy(&raw);
-                    return Ok(LineRead::Line(trim_crlf(&text).to_owned()));
+                    return Ok(LineRead::Line(bytes_to_line(&raw)));
                 }
                 pending.extend_from_slice(available);
                 let len = available.len();
@@ -501,8 +516,7 @@ impl<R: BufRead> ChunkedLineReader<R> {
         loop {
             if let Some(nl_pos) = self.line_buf.iter().position(|&b| b == b'\n') {
                 let raw: Vec<u8> = self.line_buf.drain(..=nl_pos).collect();
-                let text = String::from_utf8_lossy(&raw);
-                return Ok(LineRead::Line(trim_crlf(&text).to_owned()));
+                return Ok(LineRead::Line(bytes_to_line(&raw)));
             }
 
             if self.eof {
@@ -510,8 +524,7 @@ impl<R: BufRead> ChunkedLineReader<R> {
                     return Ok(LineRead::Eof);
                 }
                 let raw = std::mem::take(&mut self.line_buf);
-                let text = String::from_utf8_lossy(&raw);
-                return Ok(LineRead::Line(trim_crlf(&text).to_owned()));
+                return Ok(LineRead::Line(bytes_to_line(&raw)));
             }
 
             if stop.load(Ordering::Relaxed) {
@@ -924,6 +937,8 @@ mod tests {
 
     use serde_json::{Value, json};
 
+    use crate::sync::test_util::read_http_request;
+
     fn spawn_single_response_server(
         handler: impl FnOnce(String, Vec<u8>) -> Vec<u8> + Send + 'static,
     ) -> (String, thread::JoinHandle<()>) {
@@ -931,30 +946,8 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-            let mut head = String::new();
-            let mut content_len = 0usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).expect("read req line") == 0 {
-                    break;
-                }
-                if line.to_ascii_lowercase().starts_with("content-length:") {
-                    content_len = line
-                        .split_once(':')
-                        .map(|(_, v)| v.trim().parse().unwrap_or(0))
-                        .unwrap_or(0);
-                }
-                head.push_str(&line);
-                if line == "\r\n" || line == "\n" {
-                    break;
-                }
-            }
-            let mut body = vec![0u8; content_len];
-            if content_len > 0 {
-                reader.read_exact(&mut body).expect("read req body");
-            }
-            let resp = handler(head, body);
+            let req = read_http_request(&stream).expect("read mock request");
+            let resp = handler(req.head, req.body);
             stream.write_all(&resp).expect("write response");
             stream.flush().expect("flush");
         });

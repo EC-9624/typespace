@@ -1,59 +1,38 @@
 import { and, asc, desc, eq, isNull } from "drizzle-orm"
-
-import { Effect, Option, Schema } from "effect"
-
+import { Effect, Schema } from "effect"
 import { FolderId, WorkspaceId } from "@typespace/shared/domain/document"
-
 import {
   type CreateFolderInput,
   FolderRecord,
-  SoftDeleteResult,
   type UpdateFolderInput,
   WorkspaceTree,
 } from "@typespace/shared/api/contracts"
-
-import { FolderNotFoundError } from "@typespace/shared/domain/workspace"
-
+import { FolderNotFoundError, WorkspaceStorageError } from "@typespace/shared/domain/workspace"
 import { type TypespaceDb } from "../db/client.ts"
-
 import { folders, pages } from "../db/schema.ts"
-
-import { type RepoSoftDeleteResult } from "../services.ts"
-
 import { pageMetaColumns, toPageMeta } from "./drizzle-pages.ts"
-
-import { toStorageError } from "./repo-helpers.ts"
-
-interface FolderUpdatePatch {
-  name?: string
-  is_open?: boolean
-  sort_order?: number
-  updated_at: Date
-}
+import { tryStorage } from "./repo-helpers.ts"
 
 export function createDrizzleFoldersRepo(db: TypespaceDb) {
   const getWorkspaceTree = Effect.fn("DrizzleServerRepo.getWorkspaceTree")(function* (
     workspaceId: WorkspaceId,
   ) {
-    const result = yield* Effect.try({
-      try: () => {
-        const folderRows = db
-          .select()
-          .from(folders)
-          .where(and(eq(folders.workspace_id, workspaceId), isNull(folders.deleted_at)))
-          .orderBy(asc(folders.sort_order), asc(folders.updated_at))
-          .all()
+    const result = yield* tryStorage("getWorkspaceTree", () => {
+      const folderRows = db
+        .select()
+        .from(folders)
+        .where(and(eq(folders.workspace_id, workspaceId), isNull(folders.deleted_at)))
+        .orderBy(asc(folders.sort_order), asc(folders.updated_at))
+        .all()
 
-        const pageRows = db
-          .select(pageMetaColumns)
-          .from(pages)
-          .where(and(eq(pages.workspace_id, workspaceId), isNull(pages.deleted_at)))
-          .orderBy(asc(pages.sort_order), desc(pages.updated_at))
-          .all()
+      const pageRows = db
+        .select(pageMetaColumns)
+        .from(pages)
+        .where(and(eq(pages.workspace_id, workspaceId), isNull(pages.deleted_at)))
+        .orderBy(asc(pages.sort_order), desc(pages.updated_at))
+        .all()
 
-        return { folderRows, pageRows }
-      },
-      catch: (cause) => toStorageError("getWorkspaceTree", cause),
+      return { folderRows, pageRows }
     })
 
     return WorkspaceTree.make({
@@ -68,67 +47,61 @@ export function createDrizzleFoldersRepo(db: TypespaceDb) {
     const id = input.id ?? FolderId.make(crypto.randomUUID())
     const now = new Date()
 
-    const inserted = yield* Effect.try({
-      try: () =>
-        db.transaction((tx) => {
-          const existingById = tx
-            .select()
-            .from(folders)
-            .where(eq(folders.id, id))
-            .limit(1)
-            .get()
+    const inserted = yield* tryStorage("createFolder", () =>
+      db.transaction((tx) => {
+        const existingById = tx
+          .select()
+          .from(folders)
+          .where(eq(folders.id, id))
+          .limit(1)
+          .get()
 
-          if (existingById && existingById.deleted_at === null) {
-            return existingById
-          }
+        if (existingById && existingById.deleted_at === null) {
+          return existingById
+        }
 
-          const latest = tx
-            .select({ sort_order: folders.sort_order })
-            .from(folders)
-            .where(and(eq(folders.workspace_id, input.workspaceId), isNull(folders.deleted_at)))
-            .orderBy(desc(folders.sort_order))
-            .limit(1)
-            .get()
+        const latest = tx
+          .select({ sort_order: folders.sort_order })
+          .from(folders)
+          .where(and(eq(folders.workspace_id, input.workspaceId), isNull(folders.deleted_at)))
+          .orderBy(desc(folders.sort_order))
+          .limit(1)
+          .get()
 
-          const sortOrder = latest ? latest.sort_order + 1 : 0
+        const sortOrder = latest ? latest.sort_order + 1 : 0
 
-          if (existingById) {
-            return tx
-              .update(folders)
-              .set({
-                workspace_id: input.workspaceId,
-                parent_id: input.parentId ?? null,
-                name: input.name,
-                sort_order: sortOrder,
-                is_open: true,
-                deleted_at: null,
-                updated_at: now,
-              })
-              .where(eq(folders.id, id))
-              .returning()
-              .get()
-          }
+        const rowValues = {
+          workspace_id: input.workspaceId,
+          parent_id: input.parentId ?? null,
+          name: input.name,
+          sort_order: sortOrder,
+          is_open: true,
+          deleted_at: null,
+          updated_at: now,
+        }
 
+        if (existingById) {
           return tx
-            .insert(folders)
-            .values({
-              id,
-              workspace_id: input.workspaceId,
-              parent_id: input.parentId ?? null,
-              name: input.name,
-              sort_order: sortOrder,
-              is_open: true,
-              deleted_at: null,
-              updated_at: now,
-            })
+            .update(folders)
+            .set(rowValues)
+            .where(eq(folders.id, id))
             .returning()
             .get()
-        }),
-      catch: (cause) => toStorageError("createFolder", cause),
-    })
+        }
+
+        return tx
+          .insert(folders)
+          .values({ id, ...rowValues })
+          .returning()
+          .get()
+      }),
+    )
 
     if (!inserted) {
-      return yield* toStorageError("createFolder", new Error("Failed to insert folder row"))
+      return yield* new WorkspaceStorageError({
+        operation: "createFolder",
+        cause: new Error("Failed to insert folder row"),
+      })
     }
 
     return toFolderRecord(inserted)
@@ -138,30 +111,21 @@ export function createDrizzleFoldersRepo(db: TypespaceDb) {
     id: FolderId,
     input: UpdateFolderInput,
   ) {
-    const patch: FolderUpdatePatch = { updated_at: new Date() }
-
-    if (input.name !== undefined) {
-      patch.name = input.name
+    const patch = {
+      updated_at: new Date(),
+      ...(input.name !== undefined && { name: input.name }),
+      ...(input.isOpen !== undefined && { is_open: input.isOpen }),
+      ...(input.sortOrder !== undefined && { sort_order: input.sortOrder }),
     }
 
-    if (input.isOpen !== undefined) {
-      patch.is_open = input.isOpen
-    }
-
-    if (input.sortOrder !== undefined) {
-      patch.sort_order = input.sortOrder
-    }
-
-    const updated = yield* Effect.try({
-      try: () =>
-        db
-          .update(folders)
-          .set(patch)
-          .where(and(eq(folders.id, id), isNull(folders.deleted_at)))
-          .returning()
-          .get(),
-      catch: (cause) => toStorageError("updateFolder", cause),
-    })
+    const updated = yield* tryStorage("updateFolder", () =>
+      db
+        .update(folders)
+        .set(patch)
+        .where(and(eq(folders.id, id), isNull(folders.deleted_at)))
+        .returning()
+        .get(),
+    )
 
     if (!updated) {
       return yield* new FolderNotFoundError({ folderId: id })
@@ -173,45 +137,41 @@ export function createDrizzleFoldersRepo(db: TypespaceDb) {
   const deleteFolder = Effect.fn("DrizzleServerRepo.deleteFolder")(function* (id: FolderId) {
     const now = new Date()
 
-    const deletedOption = yield* Effect.try({
-      try: () =>
-        db.transaction((tx) => {
-          const deleted = tx
-            .update(folders)
-            .set({ deleted_at: now, updated_at: now })
-            .where(and(eq(folders.id, id), isNull(folders.deleted_at)))
-            .returning({
-              id: folders.id,
-              workspace_id: folders.workspace_id,
-              deleted_at: folders.deleted_at,
-            })
-            .get()
-
-          if (!deleted) {
-            return Option.none<RepoSoftDeleteResult>()
-          }
-
-          tx.update(pages)
-            .set({ folder_id: null, updated_at: now })
-            .where(and(eq(pages.folder_id, id), isNull(pages.deleted_at)))
-            .run()
-
-          return Option.some({
-            ...SoftDeleteResult.make({
-              id: deleted.id,
-              deletedAt: (deleted.deleted_at ?? now).toISOString(),
-            }),
-            workspaceId: WorkspaceId.make(deleted.workspace_id),
+    const deleted = yield* tryStorage("deleteFolder", () =>
+      db.transaction((tx) => {
+        const row = tx
+          .update(folders)
+          .set({ deleted_at: now, updated_at: now })
+          .where(and(eq(folders.id, id), isNull(folders.deleted_at)))
+          .returning({
+            id: folders.id,
+            workspace_id: folders.workspace_id,
+            deleted_at: folders.deleted_at,
           })
-        }),
-      catch: (cause) => toStorageError("deleteFolder", cause),
-    })
+          .get()
 
-    if (Option.isNone(deletedOption)) {
+        if (!row) {
+          return null
+        }
+
+        tx.update(pages)
+          .set({ folder_id: null, updated_at: now })
+          .where(and(eq(pages.folder_id, id), isNull(pages.deleted_at)))
+          .run()
+
+        return {
+          id: row.id,
+          deletedAt: (row.deleted_at ?? now).toISOString(),
+          workspaceId: WorkspaceId.make(row.workspace_id),
+        }
+      }),
+    )
+
+    if (deleted === null) {
       return yield* new FolderNotFoundError({ folderId: id })
     }
 
-    return deletedOption.value
+    return deleted
   })
 
   return {

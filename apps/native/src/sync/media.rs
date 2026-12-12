@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::SyncConfig;
-use crate::sync::SyncError;
 use crate::sync::http_transport::HttpClient;
+use crate::sync::{SyncError, decode_json, ensure_2xx};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,8 +21,6 @@ struct PresignMediaRequest {
 #[serde(rename_all = "camelCase")]
 struct PresignMediaResponse {
     asset_id: String,
-    #[allow(dead_code)]
-    storage_key: String,
     upload_url: String,
     public_url: String,
 }
@@ -103,15 +101,8 @@ impl MediaClient {
                 byte_size: bytes.len(),
             },
         )?;
-        if presign_resp.status != 201 && presign_resp.status != 200 {
-            return Err(SyncError::HttpStatus {
-                status: presign_resp.status,
-                body: presign_resp.body_text(),
-            });
-        }
-        let presigned: PresignMediaResponse = presign_resp
-            .json()
-            .map_err(|err| SyncError::Decode(format!("invalid presign response: {err}")))?;
+        let presigned: PresignMediaResponse =
+            decode_json(&presign_resp, &[200, 201], "invalid presign response")?;
 
         let upload_url = self
             .config
@@ -119,22 +110,12 @@ impl MediaClient {
             .ok_or_else(|| SyncError::Decode(format!("invalid uploadUrl: {}", presigned.upload_url)))?;
 
         let put_resp = self.http.put_bytes(&upload_url, mime_type, bytes)?;
-        if !(200..300).contains(&put_resp.status) {
-            return Err(SyncError::HttpStatus {
-                status: put_resp.status,
-                body: put_resp.body_text(),
-            });
-        }
+        ensure_2xx(&put_resp)?;
 
         let confirm_resp = self
             .http
             .post_empty(&format!("{base_url}/api/media/{}/confirm", presigned.asset_id))?;
-        if !(200..300).contains(&confirm_resp.status) {
-            return Err(SyncError::HttpStatus {
-                status: confirm_resp.status,
-                body: confirm_resp.body_text(),
-            });
-        }
+        ensure_2xx(&confirm_resp)?;
 
         let cached_path = self
             .cache_bytes(&presigned.public_url, bytes)
@@ -152,12 +133,7 @@ impl MediaClient {
             .resolve_media_url(src)
             .ok_or_else(|| SyncError::Decode(format!("cannot resolve media URL: {src}")))?;
         let resp = self.http.get(&target_url)?;
-        if !(200..300).contains(&resp.status) {
-            return Err(SyncError::HttpStatus {
-                status: resp.status,
-                body: resp.body_text(),
-            });
-        }
+        ensure_2xx(&resp)?;
         if resp.body.is_empty() {
             return Err(SyncError::Decode("empty media response body".into()));
         }
@@ -245,22 +221,14 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::{Arc, Mutex};
 
     use serde_json::json;
 
-    fn temp_cache_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!("typespace-media-cache-{tag}-{nanos}"))
-    }
+    use crate::sync::test_util::{
+        format_http_response, json_http_response, spawn_mock_http_server, temp_test_dir,
+    };
 
     #[test]
     fn detects_magic_bytes_and_builds_safe_cache_paths() {
@@ -270,7 +238,7 @@ mod tests {
         let jpg = [0xFF, 0xD8, 0xFF, 0xE0];
         assert_eq!(detect_mime_and_ext(&jpg, "png"), ("image/jpeg", "jpg"));
 
-        let cache_dir = temp_cache_dir("paths");
+        let cache_dir = temp_test_dir("media-cache-paths");
         let client = MediaClient::new(
             SyncConfig {
                 api_url: Some("http://127.0.0.1:3001".into()),
@@ -291,112 +259,54 @@ mod tests {
 
     #[test]
     fn presign_upload_confirm_and_fetch_cache_roundtrip() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind media server");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let port = listener.local_addr().expect("addr").port();
-        let stop = Arc::new(AtomicBool::new(false));
         let uploaded_bytes: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let confirmed = Arc::new(AtomicBool::new(false));
-
-        let stop_flag = Arc::clone(&stop);
         let uploaded_clone = Arc::clone(&uploaded_bytes);
         let confirmed_clone = Arc::clone(&confirmed);
 
-        thread::spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut req_line = String::new();
-                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                            continue;
-                        }
-                        let mut parts = req_line.split_whitespace();
-                        let method = parts.next().unwrap_or("").to_owned();
-                        let path = parts.next().unwrap_or("").to_owned();
-                        let mut content_len = 0usize;
-                        loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0
-                                || line == "\r\n"
-                                || line == "\n"
-                            {
-                                break;
-                            }
-                            if line.to_ascii_lowercase().starts_with("content-length:") {
-                                content_len = line
-                                    .split_once(':')
-                                    .map(|(_, v)| v.trim().parse().unwrap_or(0))
-                                    .unwrap_or(0);
-                            }
-                        }
-                        let mut body = vec![0u8; content_len];
-                        if content_len > 0 {
-                            let _ = reader.read_exact(&mut body);
-                        }
-
-                        if method == "POST" && path == "/api/media/presign" {
-                            let payload = serde_json::to_vec(&json!({
-                                "assetId": "asset-99",
-                                "storageKey": "ws-1/asset-99.png",
-                                "uploadUrl": "/api/media/upload/asset-99",
-                                "publicUrl": "/media/ws-1/asset-99.png"
-                            }))
-                            .unwrap();
-                            let resp = format!(
-                                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                                payload.len()
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.write_all(&payload);
-                        } else if method == "PUT" && path == "/api/media/upload/asset-99" {
-                            *uploaded_clone.lock().unwrap() = body;
-                            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
-                        } else if method == "POST" && path == "/api/media/asset-99/confirm" {
-                            confirmed_clone.store(true, Ordering::Relaxed);
-                            let payload = serde_json::to_vec(&json!({
-                                "id": "asset-99",
-                                "workspaceId": "ws-1",
-                                "pageId": null,
-                                "storageKey": "ws-1/asset-99.png",
-                                "publicUrl": "/media/ws-1/asset-99.png",
-                                "mimeType": "image/png",
-                                "byteSize": uploaded_clone.lock().unwrap().len(),
-                                "width": null,
-                                "height": null,
-                                "status": "ready",
-                                "createdAt": "2026-01-01T00:00:00Z"
-                            }))
-                            .unwrap();
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                                payload.len()
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.write_all(&payload);
-                        } else if method == "GET" && path == "/media/ws-1/asset-99.png" {
-                            let bytes = uploaded_clone.lock().unwrap().clone();
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
-                                bytes.len()
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.write_all(&bytes);
-                        }
-                        let _ = stream.flush();
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
+        let server = spawn_mock_http_server(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/media/presign") => json_http_response(
+                201,
+                &json!({
+                    "assetId": "asset-99",
+                    "storageKey": "ws-1/asset-99.png",
+                    "uploadUrl": "/api/media/upload/asset-99",
+                    "publicUrl": "/media/ws-1/asset-99.png"
+                }),
+            ),
+            ("PUT", "/api/media/upload/asset-99") => {
+                *uploaded_clone.lock().unwrap() = req.body;
+                b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()
             }
+            ("POST", "/api/media/asset-99/confirm") => {
+                confirmed_clone.store(true, Ordering::Relaxed);
+                json_http_response(
+                    200,
+                    &json!({
+                        "id": "asset-99",
+                        "workspaceId": "ws-1",
+                        "pageId": null,
+                        "storageKey": "ws-1/asset-99.png",
+                        "publicUrl": "/media/ws-1/asset-99.png",
+                        "mimeType": "image/png",
+                        "byteSize": uploaded_clone.lock().unwrap().len(),
+                        "width": null,
+                        "height": null,
+                        "status": "ready",
+                        "createdAt": "2026-01-01T00:00:00Z"
+                    }),
+                )
+            }
+            ("GET", "/media/ws-1/asset-99.png") => {
+                let bytes = uploaded_clone.lock().unwrap().clone();
+                format_http_response(200, "image/png", &bytes)
+            }
+            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
         });
 
-        let cache_dir = temp_cache_dir("upload");
+        let cache_dir = temp_test_dir("media-cache-upload");
         let cfg = SyncConfig {
-            api_url: Some(format!("http://127.0.0.1:{port}")),
+            api_url: Some(server.base_url.clone()),
             api_token: None,
             workspace_id: "ws-1".into(),
         };
@@ -410,12 +320,12 @@ mod tests {
         assert_eq!(fs::read(&cached_path).unwrap(), png);
 
         // Second client with fresh cache downloads from GET /media/...
-        let cache_dir2 = temp_cache_dir("download");
+        let cache_dir2 = temp_test_dir("media-cache-download");
         let client2 = MediaClient::new(cfg, Some("native-2".into()), cache_dir2.clone());
         let downloaded = client2.fetch_and_cache(&public_url).unwrap();
         assert_eq!(fs::read(&downloaded).unwrap(), png);
 
-        stop.store(true, Ordering::Relaxed);
+        drop(server);
         let _ = fs::remove_dir_all(&cache_dir);
         let _ = fs::remove_dir_all(&cache_dir2);
     }

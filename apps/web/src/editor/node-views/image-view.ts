@@ -2,7 +2,7 @@ import { Predicate } from "effect"
 import { Node } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { type NodeView } from "prosemirror-view"
-import { MAX_MEDIA_BYTE_SIZE } from "@typespace/shared/api/contracts"
+import { AllowedMediaMime, MAX_MEDIA_BYTE_SIZE } from "@typespace/shared/api/contracts"
 import { clampImageWidth } from "../commands/media-commands.ts"
 import { proseMirrorSchema } from "../schema.ts"
 import { createSvgIcon } from "./dom-icons.ts"
@@ -15,15 +15,20 @@ import {
   readFileAsDataUrl,
 } from "./shared.ts"
 
-const ALLOWED_IMAGE_MIMES: ReadonlyArray<string> = [
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/avif",
-  "image/gif",
-]
+const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set(AllowedMediaMime.literals)
 
-const ALLOWED_IMAGE_ACCEPT = ALLOWED_IMAGE_MIMES.join(",")
+const ALLOWED_IMAGE_ACCEPT = AllowedMediaMime.literals.join(",")
+
+const RESIZE_KEY_TRANSFORMS = new Map<string, (width: number) => number>([
+  ["ArrowLeft", (width) => width - 5],
+  ["ArrowDown", (width) => width - 5],
+  ["ArrowRight", (width) => width + 5],
+  ["ArrowUp", (width) => width + 5],
+  ["Home", () => 42],
+  ["End", () => 114],
+  ["0", () => 100],
+  ["Enter", () => 100],
+])
 
 interface ImageAttrPatch {
   readonly src?: string
@@ -37,6 +42,7 @@ interface ImageDragState {
   startX: number
   startWidth: number
   currentWidth: number
+  abort: AbortController | null
 }
 
 export function createImageNodeView(
@@ -53,6 +59,7 @@ export function createImageNodeView(
     startX: 0,
     startWidth: 100,
     currentWidth: 100,
+    abort: null,
   }
 
   const uiState = { urlMode: false }
@@ -178,39 +185,8 @@ export function createImageNodeView(
   imageActions.appendChild(replaceBtn)
   imageActions.appendChild(removeBtn)
 
-  const leftHandle = document.createElement("div")
-  leftHandle.setAttribute("data-resize-handle", "left")
-  leftHandle.setAttribute("role", "slider")
-  leftHandle.setAttribute("tabindex", "0")
-  leftHandle.setAttribute("aria-label", "Resize image width from left edge")
-  leftHandle.setAttribute("aria-valuemin", "42")
-  leftHandle.setAttribute("aria-valuemax", "114")
-  leftHandle.setAttribute("aria-valuenow", "100")
-  leftHandle.className =
-    "absolute left-0 top-1/2 -translate-y-1/2 w-4 h-16 flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 cursor-ew-resize transition-opacity"
-
-  const leftHandleBar = document.createElement("span")
-  leftHandleBar.setAttribute("aria-hidden", "true")
-  leftHandleBar.className =
-    "w-[4px] h-[44px] rounded-full bg-[var(--ed-bubble-bg)]/85 border border-[var(--ed-bubble-border)]"
-  leftHandle.appendChild(leftHandleBar)
-
-  const rightHandle = document.createElement("div")
-  rightHandle.setAttribute("data-resize-handle", "right")
-  rightHandle.setAttribute("role", "slider")
-  rightHandle.setAttribute("tabindex", "0")
-  rightHandle.setAttribute("aria-label", "Resize image width from right edge")
-  rightHandle.setAttribute("aria-valuemin", "42")
-  rightHandle.setAttribute("aria-valuemax", "114")
-  rightHandle.setAttribute("aria-valuenow", "100")
-  rightHandle.className =
-    "absolute right-0 top-1/2 -translate-y-1/2 w-4 h-16 flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 cursor-ew-resize transition-opacity"
-
-  const rightHandleBar = document.createElement("span")
-  rightHandleBar.setAttribute("aria-hidden", "true")
-  rightHandleBar.className =
-    "w-[4px] h-[44px] rounded-full bg-[var(--ed-bubble-bg)]/85 border border-[var(--ed-bubble-border)]"
-  rightHandle.appendChild(rightHandleBar)
+  const leftHandle = createResizeHandle("left")
+  const rightHandle = createResizeHandle("right")
 
   const sizePill = document.createElement("div")
   sizePill.className =
@@ -270,25 +246,29 @@ export function createImageNodeView(
     urlRow.style.display = uiState.urlMode ? "flex" : "none"
   }
 
+  const exitUrlMode = () => {
+    uiState.urlMode = false
+    urlInput.value = ""
+    setImageStatus(null)
+    syncEmptyMode()
+  }
+
   const syncFromNode = (node: Node) => {
-    const rawWidth = Predicate.isNumber(node.attrs.widthPct) ? node.attrs.widthPct : 100
-    const widthPct = clampImageWidth(rawWidth)
-    const src = Predicate.isString(node.attrs.src) ? node.attrs.src : ""
-    const caption = Predicate.isString(node.attrs.caption) ? node.attrs.caption : ""
+    const attrs = readImageAttrs(node)
 
     if (!dragState.active) {
-      dom.style.width = `${widthPct}%`
-      dom.setAttribute("data-width-pct", String(widthPct))
-      leftHandle.setAttribute("aria-valuenow", String(widthPct))
-      rightHandle.setAttribute("aria-valuenow", String(widthPct))
+      dom.style.width = `${attrs.widthPct}%`
+      dom.setAttribute("data-width-pct", String(attrs.widthPct))
+      leftHandle.setAttribute("aria-valuenow", String(attrs.widthPct))
+      rightHandle.setAttribute("aria-valuenow", String(attrs.widthPct))
     }
 
-    if (src.length > 0) {
+    if (attrs.src.length > 0) {
       uiState.urlMode = false
       frame.className =
         "relative rounded-xl overflow-hidden border border-[var(--ed-border)] bg-[var(--ed-subtle)]"
-      img.src = src
-      img.alt = caption
+      img.src = attrs.src
+      img.alt = attrs.caption
       img.style.display = "block"
       emptyPanel.style.display = "none"
       imageActions.style.display = ""
@@ -297,12 +277,12 @@ export function createImageNodeView(
       rightHandle.style.display = "flex"
       captionInput.style.display = "block"
       captionInput.className =
-        caption.length > 0
+        attrs.caption.length > 0
           ? "mt-2 w-full bg-transparent text-center text-xs text-[var(--ed-ink-2)] placeholder:text-[var(--ed-ink-muted)] rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ed-accent)]/50"
           : "mt-2 w-full bg-transparent text-center text-xs text-[var(--ed-ink-2)] placeholder:text-[var(--ed-ink-muted)] rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ed-accent)]/50 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
 
       if (document.activeElement !== captionInput) {
-        captionInput.value = caption
+        captionInput.value = attrs.caption
       }
 
       return
@@ -325,7 +305,7 @@ export function createImageNodeView(
   syncFromNode(initialNode)
 
   const handleSelectedFile = (file: File) => {
-    if (!ALLOWED_IMAGE_MIMES.includes(file.type)) {
+    if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
       setImageStatus("Unsupported image type. Use JPEG, PNG, WebP, AVIF, or GIF.")
 
       return
@@ -393,10 +373,7 @@ export function createImageNodeView(
   const onCancelUrlClick = (event: MouseEvent) => {
     event.preventDefault()
     event.stopPropagation()
-    uiState.urlMode = false
-    urlInput.value = ""
-    setImageStatus(null)
-    syncEmptyMode()
+    exitUrlMode()
   }
 
   const onEmbedClick = (event: MouseEvent) => {
@@ -420,19 +397,14 @@ export function createImageNodeView(
     if (event.key === "Escape") {
       event.preventDefault()
       event.stopPropagation()
-      uiState.urlMode = false
-      urlInput.value = ""
-      setImageStatus(null)
-      syncEmptyMode()
+      exitUrlMode()
     }
   }
 
   const onReplaceClick = (event: MouseEvent) => {
     event.preventDefault()
     event.stopPropagation()
-    uiState.urlMode = false
-    urlInput.value = ""
-    setImageStatus(null)
+    exitUrlMode()
     updateNodeAttrs({ src: "" })
   }
 
@@ -465,11 +437,7 @@ export function createImageNodeView(
   const commitCaption = () => {
     const nextCaption = captionInput.value
 
-    const currentCaption = Predicate.isString(nodeState.node.attrs.caption)
-      ? nodeState.node.attrs.caption
-      : ""
-
-    if (nextCaption !== currentCaption) {
+    if (nextCaption !== readImageAttrs(nodeState.node).caption) {
       updateNodeAttrs({ caption: nextCaption })
     }
   }
@@ -522,9 +490,8 @@ export function createImageNodeView(
     if (!dragState.active) return
 
     dragState.active = false
-    window.removeEventListener("pointermove", onPointerMove)
-    window.removeEventListener("pointerup", finishDrag)
-    window.removeEventListener("pointercancel", finishDrag)
+    dragState.abort?.abort()
+    dragState.abort = null
     sizePill.classList.add("hidden")
 
     const committedWidth = clampImageWidth(dragState.currentWidth)
@@ -538,20 +505,23 @@ export function createImageNodeView(
     event.preventDefault()
     event.stopPropagation()
 
-    const currentWidth = Predicate.isNumber(nodeState.node.attrs.widthPct) ? nodeState.node.attrs.widthPct : 100
+    dragState.abort?.abort()
+    const dragAbort = new AbortController()
+    const dragSignal = dragAbort.signal
 
     dragState.active = true
     dragState.side = side
     dragState.startX = event.clientX
-    dragState.startWidth = clampImageWidth(currentWidth)
+    dragState.startWidth = readImageAttrs(nodeState.node).widthPct
     dragState.currentWidth = dragState.startWidth
+    dragState.abort = dragAbort
 
     sizePill.textContent = `${dragState.currentWidth}%`
     sizePill.classList.remove("hidden")
 
-    window.addEventListener("pointermove", onPointerMove)
-    window.addEventListener("pointerup", finishDrag)
-    window.addEventListener("pointercancel", finishDrag)
+    window.addEventListener("pointermove", onPointerMove, { signal: dragSignal })
+    window.addEventListener("pointerup", finishDrag, { signal: dragSignal })
+    window.addEventListener("pointercancel", finishDrag, { signal: dragSignal })
   }
 
   const resetWidth = (event: MouseEvent) => {
@@ -561,71 +531,37 @@ export function createImageNodeView(
   }
 
   const onResizeKeydown = (event: KeyboardEvent) => {
-    const currentWidth = Predicate.isNumber(nodeState.node.attrs.widthPct)
-      ? clampImageWidth(nodeState.node.attrs.widthPct)
-      : 100
+    const transform = RESIZE_KEY_TRANSFORMS.get(event.key)
 
-    if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
-      event.preventDefault()
-      event.stopPropagation()
-      updateNodeAttrs({ widthPct: clampImageWidth(currentWidth - 5) })
+    if (!transform) return
 
-      return
-    }
-
-    if (event.key === "ArrowRight" || event.key === "ArrowUp") {
-      event.preventDefault()
-      event.stopPropagation()
-      updateNodeAttrs({ widthPct: clampImageWidth(currentWidth + 5) })
-
-      return
-    }
-
-    if (event.key === "Home") {
-      event.preventDefault()
-      event.stopPropagation()
-      updateNodeAttrs({ widthPct: clampImageWidth(42) })
-
-      return
-    }
-
-    if (event.key === "End") {
-      event.preventDefault()
-      event.stopPropagation()
-      updateNodeAttrs({ widthPct: clampImageWidth(114) })
-
-      return
-    }
-
-    if (event.key === "0" || event.key === "Enter") {
-      event.preventDefault()
-      event.stopPropagation()
-      updateNodeAttrs({ widthPct: 100 })
-    }
+    event.preventDefault()
+    event.stopPropagation()
+    updateNodeAttrs({ widthPct: clampImageWidth(transform(readImageAttrs(nodeState.node).widthPct)) })
   }
 
-  const onLeftDown = startDrag("left")
-  const onRightDown = startDrag("right")
+  const listeners = new AbortController()
+  const signal = listeners.signal
 
-  uploadBtn.addEventListener("click", onUploadClick)
-  fileInput.addEventListener("change", onFileChange)
-  pasteLinkBtn.addEventListener("click", onPasteLinkClick)
-  cancelUrlBtn.addEventListener("click", onCancelUrlClick)
-  embedBtn.addEventListener("click", onEmbedClick)
-  urlInput.addEventListener("keydown", onUrlKeydown)
-  replaceBtn.addEventListener("click", onReplaceClick)
-  removeBtn.addEventListener("click", onRemoveClick)
-  captionInput.addEventListener("change", commitCaption)
-  captionInput.addEventListener("blur", commitCaption)
-  captionInput.addEventListener("keydown", onCaptionKeydown)
-  frame.addEventListener("dragover", onFrameDragOver)
-  frame.addEventListener("drop", onFrameDrop)
-  leftHandle.addEventListener("pointerdown", onLeftDown)
-  rightHandle.addEventListener("pointerdown", onRightDown)
-  leftHandle.addEventListener("keydown", onResizeKeydown)
-  rightHandle.addEventListener("keydown", onResizeKeydown)
-  leftHandle.addEventListener("dblclick", resetWidth)
-  rightHandle.addEventListener("dblclick", resetWidth)
+  uploadBtn.addEventListener("click", onUploadClick, { signal })
+  fileInput.addEventListener("change", onFileChange, { signal })
+  pasteLinkBtn.addEventListener("click", onPasteLinkClick, { signal })
+  cancelUrlBtn.addEventListener("click", onCancelUrlClick, { signal })
+  embedBtn.addEventListener("click", onEmbedClick, { signal })
+  urlInput.addEventListener("keydown", onUrlKeydown, { signal })
+  replaceBtn.addEventListener("click", onReplaceClick, { signal })
+  removeBtn.addEventListener("click", onRemoveClick, { signal })
+  captionInput.addEventListener("change", commitCaption, { signal })
+  captionInput.addEventListener("blur", commitCaption, { signal })
+  captionInput.addEventListener("keydown", onCaptionKeydown, { signal })
+  frame.addEventListener("dragover", onFrameDragOver, { signal })
+  frame.addEventListener("drop", onFrameDrop, { signal })
+  leftHandle.addEventListener("pointerdown", startDrag("left"), { signal })
+  rightHandle.addEventListener("pointerdown", startDrag("right"), { signal })
+  leftHandle.addEventListener("keydown", onResizeKeydown, { signal })
+  rightHandle.addEventListener("keydown", onResizeKeydown, { signal })
+  leftHandle.addEventListener("dblclick", resetWidth, { signal })
+  rightHandle.addEventListener("dblclick", resetWidth, { signal })
 
   return {
     dom,
@@ -652,28 +588,36 @@ export function createImageNodeView(
       return true
     },
     destroy() {
-      window.removeEventListener("pointermove", onPointerMove)
-      window.removeEventListener("pointerup", finishDrag)
-      window.removeEventListener("pointercancel", finishDrag)
-      uploadBtn.removeEventListener("click", onUploadClick)
-      fileInput.removeEventListener("change", onFileChange)
-      pasteLinkBtn.removeEventListener("click", onPasteLinkClick)
-      cancelUrlBtn.removeEventListener("click", onCancelUrlClick)
-      embedBtn.removeEventListener("click", onEmbedClick)
-      urlInput.removeEventListener("keydown", onUrlKeydown)
-      replaceBtn.removeEventListener("click", onReplaceClick)
-      removeBtn.removeEventListener("click", onRemoveClick)
-      captionInput.removeEventListener("change", commitCaption)
-      captionInput.removeEventListener("blur", commitCaption)
-      captionInput.removeEventListener("keydown", onCaptionKeydown)
-      frame.removeEventListener("dragover", onFrameDragOver)
-      frame.removeEventListener("drop", onFrameDrop)
-      leftHandle.removeEventListener("pointerdown", onLeftDown)
-      rightHandle.removeEventListener("pointerdown", onRightDown)
-      leftHandle.removeEventListener("keydown", onResizeKeydown)
-      rightHandle.removeEventListener("keydown", onResizeKeydown)
-      leftHandle.removeEventListener("dblclick", resetWidth)
-      rightHandle.removeEventListener("dblclick", resetWidth)
+      dragState.abort?.abort()
+      listeners.abort()
     },
+  }
+}
+
+function createResizeHandle(side: "left" | "right"): HTMLDivElement {
+  const handle = document.createElement("div")
+  handle.setAttribute("data-resize-handle", side)
+  handle.setAttribute("role", "slider")
+  handle.setAttribute("tabindex", "0")
+  handle.setAttribute("aria-label", `Resize image width from ${side} edge`)
+  handle.setAttribute("aria-valuemin", "42")
+  handle.setAttribute("aria-valuemax", "114")
+  handle.setAttribute("aria-valuenow", "100")
+  handle.className = `absolute ${side}-0 top-1/2 -translate-y-1/2 w-4 h-16 flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 cursor-ew-resize transition-opacity`
+
+  const bar = document.createElement("span")
+  bar.setAttribute("aria-hidden", "true")
+  bar.className =
+    "w-[4px] h-[44px] rounded-full bg-[var(--ed-bubble-bg)]/85 border border-[var(--ed-bubble-border)]"
+  handle.appendChild(bar)
+
+  return handle
+}
+
+function readImageAttrs(node: Node) {
+  return {
+    widthPct: clampImageWidth(Predicate.isNumber(node.attrs.widthPct) ? node.attrs.widthPct : 100),
+    src: Predicate.isString(node.attrs.src) ? node.attrs.src : "",
+    caption: Predicate.isString(node.attrs.caption) ? node.attrs.caption : "",
   }
 }

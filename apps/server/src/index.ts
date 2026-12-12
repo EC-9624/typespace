@@ -42,23 +42,14 @@ function buildServerLayer() {
     staticDir,
   })
 
-  if (!databasePath || databasePath.length === 0) {
-    const persistenceLayer = Layer.mergeAll(
-      InMemoryServerRepoLayer,
-      InMemoryMediaServiceLayer,
-      WorkspaceEventsLayer,
-    )
+  const storageLayer =
+    databasePath && databasePath.length > 0
+      ? Layer.mergeAll(DrizzleServerRepoLayer, sqliteMediaServiceLayer(mediaDir)).pipe(
+          Layer.provide(sqliteDbLayer(databasePath)),
+        )
+      : Layer.mergeAll(InMemoryServerRepoLayer, InMemoryMediaServiceLayer)
 
-    return Layer.mergeAll(routesLayer, orphanCleanupLayer).pipe(Layer.provide(persistenceLayer))
-  }
-
-  const dbLayer = sqliteDbLayer(databasePath)
-
-  const persistenceLayer = Layer.mergeAll(
-    DrizzleServerRepoLayer,
-    sqliteMediaServiceLayer(mediaDir),
-    WorkspaceEventsLayer,
-  ).pipe(Layer.provide(dbLayer))
+  const persistenceLayer = Layer.mergeAll(storageLayer, WorkspaceEventsLayer)
 
   return Layer.mergeAll(routesLayer, orphanCleanupLayer).pipe(Layer.provide(persistenceLayer))
 }

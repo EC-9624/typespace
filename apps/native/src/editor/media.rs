@@ -11,8 +11,7 @@ use crate::editor::commands::{
 };
 use crate::editor::{InlineInput, ProseEditor};
 use crate::sync::media::{MediaClient, is_supported_image_extension};
-use typespace_ui::{TextInput, TextInputEvent};
-use crate::workspace::{import_media_file, save_media_bytes};
+use crate::workspace::save_media_bytes;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ResizeSide {
@@ -32,13 +31,11 @@ pub(super) struct ImageResizeState {
 
 impl ProseEditor {
     pub fn set_image_width(&mut self, node_pos: usize, width_pct: u8, cx: &mut Context<Self>) {
-        let changed = apply_set_image_width(&mut self.state, &mut self.history, node_pos, width_pct);
-        self.finish_edit(changed, cx);
+        self.apply_edit(|s, h| apply_set_image_width(s, h, node_pos, width_pct), cx);
     }
 
     pub fn clear_image_src(&mut self, node_pos: usize, cx: &mut Context<Self>) {
-        let changed = apply_set_image_src(&mut self.state, &mut self.history, node_pos, "");
-        self.finish_edit(changed, cx);
+        self.apply_edit(|s, h| apply_set_image_src(s, h, node_pos, ""), cx);
     }
 
     pub(super) fn start_image_resize(
@@ -85,13 +82,7 @@ impl ProseEditor {
             return;
         };
         if resize.current_width != resize.start_width {
-            let changed = apply_set_image_width(
-                &mut self.state,
-                &mut self.history,
-                resize.node_pos,
-                resize.current_width,
-            );
-            self.finish_edit(changed, cx);
+            self.set_image_width(resize.node_pos, resize.current_width, cx);
         } else {
             cx.notify();
         }
@@ -202,31 +193,20 @@ impl ProseEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let palette = self.palette;
-        let input = cx.new(|cx| {
-            TextInput::new(
-                "image-url-input",
-                "Paste image link and press Enter…",
-                String::new(),
-                px(12.5),
-                FontWeight::NORMAL,
-                palette,
-                cx,
-            )
-        });
-        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-            TextInputEvent::Submit => this.submit_image_url_input(window, cx),
-            TextInputEvent::Escape => this.cancel_inline_input(window, cx),
-            _ => {}
-        });
-        let handle = input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-        self.inline_input = Some(InlineInput::ImageUrl {
-            node_pos,
-            input,
-            _sub: sub,
-        });
-        cx.notify();
+        self.open_inline_input(
+            "image-url-input",
+            "Paste image link and press Enter…",
+            String::new(),
+            px(12.5),
+            window,
+            cx,
+            |this, _, window, cx| this.submit_image_url_input(window, cx),
+            |input, sub| InlineInput::ImageUrl {
+                node_pos,
+                input,
+                _sub: sub,
+            },
+        );
     }
 
     pub fn submit_image_url_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -238,8 +218,7 @@ impl ProseEditor {
         };
         let url = input.read(cx).text().trim().to_owned();
         if url.starts_with("http://") || url.starts_with("https://") || url.starts_with('/') {
-            let changed = apply_set_image_src(&mut self.state, &mut self.history, node_pos, &url);
-            self.finish_edit(changed, cx);
+            self.apply_edit(|s, h| apply_set_image_src(s, h, node_pos, &url), cx);
         } else {
             cx.notify();
         }
@@ -253,40 +232,62 @@ impl ProseEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let palette = self.palette;
-        let input = cx.new(|cx| {
-            TextInput::new(
-                "image-caption-input",
-                "Add a caption…",
-                initial.to_owned(),
-                px(12.),
-                FontWeight::NORMAL,
-                palette,
-                cx,
-            )
-        });
-        let sub = cx.subscribe_in(&input, window, move |this, input, event, window, cx| {
-            match event {
-                TextInputEvent::Submit => {
-                    let cap = input.read(cx).text().trim().to_owned();
-                    this.inline_input = None;
-                    let changed =
-                        apply_set_image_caption(&mut this.state, &mut this.history, node_pos, &cap);
-                    this.finish_edit(changed, cx);
-                    window.focus(&this.focus, cx);
-                }
-                TextInputEvent::Escape => this.cancel_inline_input(window, cx),
-                _ => {}
+        self.open_inline_input(
+            "image-caption-input",
+            "Add a caption…",
+            initial.to_owned(),
+            px(12.),
+            window,
+            cx,
+            move |this, text, window, cx| {
+                let cap = text.trim().to_owned();
+                this.inline_input = None;
+                this.apply_edit(|s, h| apply_set_image_caption(s, h, node_pos, &cap), cx);
+                window.focus(&this.focus, cx);
+            },
+            |input, sub| InlineInput::ImageCaption {
+                node_pos,
+                input,
+                _sub: sub,
+            },
+        );
+    }
+
+    fn spawn_media_import<T: Send + 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(Option<Arc<MediaClient>>, Option<String>) -> Option<T> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let media_client = self.media_client.clone();
+        let page_id = self.active_page_id.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = bg.spawn(async move { work(media_client, page_id) }).await;
+            if let Some(value) = result {
+                let _ = this.update(cx, |editor, cx| apply(editor, value, cx));
             }
-        });
-        let handle = input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-        self.inline_input = Some(InlineInput::ImageCaption {
-            node_pos,
-            input,
-            _sub: sub,
-        });
-        cx.notify();
+        })
+        .detach();
+    }
+
+    fn set_image_src_and_caption(
+        &mut self,
+        node_pos: usize,
+        src: &str,
+        caption: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_edit(
+            |state, history| {
+                let mut changed = apply_set_image_src(state, history, node_pos, src);
+                if !caption.is_empty() {
+                    changed |= apply_set_image_caption(state, history, node_pos, caption);
+                }
+                changed
+            },
+            cx,
+        );
     }
 
     pub fn replace_image_from_drop(
@@ -295,63 +296,23 @@ impl ProseEditor {
         paths: &ExternalPaths,
         cx: &mut Context<Self>,
     ) {
-        if let Some(client) = self.media_client.clone().filter(|c| c.is_remote()) {
-            let candidates: Vec<PathBuf> = paths.paths().to_vec();
-            let page_id = self.active_page_id.clone();
-            let bg = cx.background_executor().clone();
-            cx.spawn(async move |this, cx| {
-                let uploaded = bg
-                    .spawn(async move {
-                        for path in candidates {
-                            if let Ok(Some(res)) =
-                                import_or_upload_file(&path, Some(&client), page_id.as_deref())
-                            {
-                                return Some(res);
-                            }
-                        }
-                        None
-                    })
-                    .await;
-                if let Some((src, cached_path, caption)) = uploaded {
-                    let _ = this.update(cx, |editor, cx| {
-                        if let Some(cache) = cached_path {
-                            editor.media_resolved.insert(src.clone(), cache);
-                        }
-                        let mut changed =
-                            apply_set_image_src(&mut editor.state, &mut editor.history, node_pos, &src);
-                        if !caption.is_empty() {
-                            changed |= apply_set_image_caption(
-                                &mut editor.state,
-                                &mut editor.history,
-                                node_pos,
-                                &caption,
-                            );
-                        }
-                        editor.finish_edit(changed, cx);
-                    });
+        let candidates: Vec<PathBuf> = paths.paths().to_vec();
+        self.spawn_media_import(
+            cx,
+            move |client, page_id| {
+                candidates.into_iter().find_map(|path| {
+                    import_or_upload_file(&path, client.as_deref(), page_id.as_deref())
+                        .ok()
+                        .flatten()
+                })
+            },
+            move |editor, (src, cached_path, caption), cx| {
+                if let Some(cache) = cached_path {
+                    editor.media_resolved.insert(src.clone(), cache);
                 }
-            })
-            .detach();
-            return;
-        }
-
-        for path in paths.paths() {
-            if let Ok(Some((saved, caption))) = import_media_file(path) {
-                let src = saved.to_string_lossy().into_owned();
-                let mut changed =
-                    apply_set_image_src(&mut self.state, &mut self.history, node_pos, &src);
-                if !caption.is_empty() {
-                    changed |= apply_set_image_caption(
-                        &mut self.state,
-                        &mut self.history,
-                        node_pos,
-                        &caption,
-                    );
-                }
-                self.finish_edit(changed, cx);
-                return;
-            }
-        }
+                editor.set_image_src_and_caption(node_pos, &src, &caption, cx);
+            },
+        );
     }
 
     pub(super) fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
@@ -367,48 +328,21 @@ impl ProseEditor {
                         ImageFormat::Gif => "gif",
                         _ => "png",
                     };
-                    if let Some(client) = self.media_client.clone().filter(|c| c.is_remote()) {
-                        let bytes = image.bytes().to_vec();
-                        let ext_owned = ext.to_owned();
-                        let page_id = self.active_page_id.clone();
-                        let bg = cx.background_executor().clone();
-                        cx.spawn(async move |this, cx| {
-                            let uploaded = bg
-                                .spawn(async move {
-                                    import_or_upload_bytes(
-                                        &bytes,
-                                        &ext_owned,
-                                        Some(&client),
-                                        page_id.as_deref(),
-                                    )
-                                })
-                                .await;
-                            if let Ok((src, cached_path)) = uploaded {
-                                let _ = this.update(cx, |editor, cx| {
-                                    if let Some(cache) = cached_path {
-                                        editor.media_resolved.insert(src.clone(), cache);
-                                    }
-                                    let changed = apply_insert_image(
-                                        &mut editor.state,
-                                        &mut editor.history,
-                                        &src,
-                                        "",
-                                        None,
-                                    );
-                                    editor.finish_edit(changed, cx);
-                                });
+                    let bytes = image.bytes().to_vec();
+                    self.spawn_media_import(
+                        cx,
+                        move |client, page_id| {
+                            import_or_upload_bytes(&bytes, ext, client.as_deref(), page_id.as_deref())
+                                .ok()
+                        },
+                        |editor, (src, cached_path), cx| {
+                            if let Some(cache) = cached_path {
+                                editor.media_resolved.insert(src.clone(), cache);
                             }
-                        })
-                        .detach();
-                        return;
-                    }
-                    if let Ok(path) = save_media_bytes(image.bytes(), ext) {
-                        let src = path.to_string_lossy().into_owned();
-                        let changed =
-                            apply_insert_image(&mut self.state, &mut self.history, &src, "", None);
-                        self.finish_edit(changed, cx);
-                        return;
-                    }
+                            editor.apply_edit(|s, h| apply_insert_image(s, h, &src, "", None), cx);
+                        },
+                    );
+                    return;
                 }
                 ClipboardEntry::ExternalPaths(paths) => {
                     if self.insert_first_image_from_paths(paths, cx) {
@@ -419,61 +353,43 @@ impl ProseEditor {
             }
         }
         if let Some(text) = item.text() {
-            let changed = apply_insert_text(&mut self.state, &mut self.history, &text);
-            self.finish_edit(changed, cx);
+            self.apply_edit(|s, h| apply_insert_text(s, h, &text), cx);
         }
     }
 
     pub(super) fn handle_dropped_files(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
-        if let Some(client) = self.media_client.clone().filter(|c| c.is_remote()) {
-            let candidates: Vec<PathBuf> = paths.paths().to_vec();
-            let page_id = self.active_page_id.clone();
-            let bg = cx.background_executor().clone();
-            cx.spawn(async move |this, cx| {
-                let results = bg
-                    .spawn(async move {
-                        let mut out = Vec::new();
-                        for path in candidates {
-                            if let Ok(Some(res)) =
-                                import_or_upload_file(&path, Some(&client), page_id.as_deref())
-                            {
-                                out.push(res);
-                            }
-                        }
-                        out
+        let candidates: Vec<PathBuf> = paths.paths().to_vec();
+        self.spawn_media_import(
+            cx,
+            move |client, page_id| {
+                let out: Vec<_> = candidates
+                    .into_iter()
+                    .filter_map(|path| {
+                        import_or_upload_file(&path, client.as_deref(), page_id.as_deref())
+                            .ok()
+                            .flatten()
                     })
-                    .await;
-                if !results.is_empty() {
-                    let _ = this.update(cx, |editor, cx| {
-                        let mut changed = false;
-                        for (src, cached_path, caption) in results {
-                            if let Some(cache) = cached_path {
-                                editor.media_resolved.insert(src.clone(), cache);
-                            }
-                            changed |= apply_insert_image(
-                                &mut editor.state,
-                                &mut editor.history,
-                                &src,
-                                &caption,
-                                None,
-                            );
-                        }
-                        editor.finish_edit(changed, cx);
-                    });
+                    .collect();
+                (!out.is_empty()).then_some(out)
+            },
+            |editor, results, cx| {
+                for (src, cached_path, _) in &results {
+                    if let Some(cache) = cached_path {
+                        editor.media_resolved.insert(src.clone(), cache.clone());
+                    }
                 }
-            })
-            .detach();
-            return;
-        }
-
-        for path in paths.paths() {
-            if let Ok(Some((saved, caption))) = import_media_file(path) {
-                let src = saved.to_string_lossy().into_owned();
-                let changed =
-                    apply_insert_image(&mut self.state, &mut self.history, &src, &caption, None);
-                self.finish_edit(changed, cx);
-            }
-        }
+                editor.apply_edit(
+                    |state, history| {
+                        let mut changed = false;
+                        for (src, _, caption) in results {
+                            changed |= apply_insert_image(state, history, &src, &caption, None);
+                        }
+                        changed
+                    },
+                    cx,
+                );
+            },
+        );
     }
 
     fn insert_first_image_from_paths(
@@ -481,53 +397,29 @@ impl ProseEditor {
         paths: &ExternalPaths,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(client) = self.media_client.clone().filter(|c| c.is_remote()) {
-            let first_image = paths
-                .paths()
-                .iter()
-                .find(|p| is_supported_image_extension(p).is_some())
-                .cloned();
-            let Some(path) = first_image else {
-                return false;
-            };
-            let page_id = self.active_page_id.clone();
-            let bg = cx.background_executor().clone();
-            cx.spawn(async move |this, cx| {
-                let uploaded = bg
-                    .spawn(async move {
-                        import_or_upload_file(&path, Some(&client), page_id.as_deref())
-                    })
-                    .await;
-                if let Ok(Some((src, cached_path, caption))) = uploaded {
-                    let _ = this.update(cx, |editor, cx| {
-                        if let Some(cache) = cached_path {
-                            editor.media_resolved.insert(src.clone(), cache);
-                        }
-                        let changed = apply_insert_image(
-                            &mut editor.state,
-                            &mut editor.history,
-                            &src,
-                            &caption,
-                            None,
-                        );
-                        editor.finish_edit(changed, cx);
-                    });
+        let Some(path) = paths
+            .paths()
+            .iter()
+            .find(|p| is_supported_image_extension(p).is_some())
+            .cloned()
+        else {
+            return false;
+        };
+        self.spawn_media_import(
+            cx,
+            move |client, page_id| {
+                import_or_upload_file(&path, client.as_deref(), page_id.as_deref())
+                    .ok()
+                    .flatten()
+            },
+            |editor, (src, cached_path, caption), cx| {
+                if let Some(cache) = cached_path {
+                    editor.media_resolved.insert(src.clone(), cache);
                 }
-            })
-            .detach();
-            return true;
-        }
-
-        for path in paths.paths() {
-            if let Ok(Some((saved, caption))) = import_media_file(path) {
-                let src = saved.to_string_lossy().into_owned();
-                let changed =
-                    apply_insert_image(&mut self.state, &mut self.history, &src, &caption, None);
-                self.finish_edit(changed, cx);
-                return true;
-            }
-        }
-        false
+                editor.apply_edit(|s, h| apply_insert_image(s, h, &src, &caption, None), cx);
+            },
+        );
+        true
     }
 
     fn apply_imported_image(
@@ -538,13 +430,8 @@ impl ProseEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut changed = apply_set_image_src(&mut self.state, &mut self.history, node_pos, src);
-        if !caption.is_empty() {
-            changed |=
-                apply_set_image_caption(&mut self.state, &mut self.history, node_pos, caption);
-        }
         self.inline_input = None;
-        self.finish_edit(changed, cx);
+        self.set_image_src_and_caption(node_pos, src, caption, cx);
         window.focus(&self.focus, cx);
     }
 }

@@ -44,25 +44,15 @@ impl SyncConfig {
         F: FnMut(&str) -> Option<String>,
     {
         let mut config = Self::load_from_file(&dir.join("config.json")).unwrap_or_default();
-
-        if let Some(raw_url) = env_get("TYPESPACE_API_URL") {
-            config.api_url = normalize_optional_url(raw_url);
-        } else {
-            config.api_url = config.api_url.and_then(normalize_optional_url);
-        }
-
-        if let Some(raw_token) = env_get("TYPESPACE_API_TOKEN") {
-            config.api_token = normalize_optional_nonempty(raw_token);
-        } else {
-            config.api_token = config.api_token.and_then(normalize_optional_nonempty);
-        }
-
-        if let Some(raw_ws) = env_get("TYPESPACE_WORKSPACE_ID") {
-            config.workspace_id = normalize_workspace_id(raw_ws);
-        } else {
-            config.workspace_id = normalize_workspace_id(config.workspace_id);
-        }
-
+        config.api_url = env_get("TYPESPACE_API_URL")
+            .or(config.api_url)
+            .and_then(normalize_optional_url);
+        config.api_token = env_get("TYPESPACE_API_TOKEN")
+            .or(config.api_token)
+            .and_then(normalize_optional_nonempty);
+        config.workspace_id = normalize_workspace_id(
+            env_get("TYPESPACE_WORKSPACE_ID").unwrap_or(config.workspace_id),
+        );
         config
     }
 
@@ -95,50 +85,32 @@ impl SyncConfig {
 
 fn normalize_optional_nonempty(raw: String) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn normalize_optional_url(raw: String) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn normalize_workspace_id(raw: String) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        default_workspace_id()
-    } else {
-        trimmed.to_owned()
-    }
+    normalize_optional_nonempty(raw).unwrap_or_else(default_workspace_id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("typespace-config-{tag}-{nanos}"));
+    fn temp_config_dir(tag: &str) -> std::path::PathBuf {
+        let dir = crate::sync::test_util::temp_test_dir(&format!("config-{tag}"));
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
     }
 
     #[test]
     fn defaults_to_local_only_mode_with_default_workspace_id() {
-        let dir = temp_test_dir("defaults");
+        let dir = temp_config_dir("defaults");
         let cfg = SyncConfig::load_from_dir_and_env(&dir, |_| None);
         assert!(!cfg.is_remote());
         assert_eq!(cfg.api_url, None);
@@ -149,7 +121,7 @@ mod tests {
 
     #[test]
     fn loads_config_json_and_normalizes_trailing_slash() {
-        let dir = temp_test_dir("file");
+        let dir = temp_config_dir("file");
         fs::write(
             dir.join("config.json"),
             r#"{
@@ -174,7 +146,7 @@ mod tests {
 
     #[test]
     fn env_vars_override_config_file_and_empty_url_disables_remote() {
-        let dir = temp_test_dir("env-override");
+        let dir = temp_config_dir("env-override");
         fs::write(
             dir.join("config.json"),
             r#"{

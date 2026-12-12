@@ -491,9 +491,6 @@ describe("TypespaceHttpLayer", () => {
       }),
     ),
   )
-})
-
-describe("TypespaceHttpRoutes", () => {
   it.effect("serves OpenAPI spec at /api/openapi.json matching contracts/openapi.json", () =>
     withTestWebApp((app) =>
       Effect.gen(function* () {
@@ -510,6 +507,78 @@ describe("TypespaceHttpRoutes", () => {
         expect(res.status).toBe(200)
         expect(res.headers.get("content-type")).toContain("application/json")
         expect(served).toEqual(checkedIn)
+      }),
+    ),
+  )
+
+  it.effect("strips internal workspaceId from save and delete HTTP responses", () =>
+    withTestWebApp((app) =>
+      Effect.gen(function* () {
+        const pageRes = yield* Effect.promise(() =>
+          app.handler(
+            new Request("http://localhost/api/pages", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                workspaceId: defaultWorkspaceId,
+                folderId: null,
+                title: "Wire Shape Page",
+              }),
+            }),
+          ),
+        )
+
+        const createdPage = yield* Effect.promise(() => pageRes.json())
+
+        const savedRes = yield* Effect.promise(() =>
+          app.handler(
+            new Request(`http://localhost/api/pages/${createdPage.id}`, {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ expectedVersion: 1, title: "Saved Wire Shape" }),
+            }),
+          ),
+        )
+
+        const savedBody = yield* Effect.promise(() => savedRes.json())
+
+        const deletedPageRes = yield* Effect.promise(() =>
+          app.handler(
+            new Request(`http://localhost/api/pages/${createdPage.id}`, { method: "DELETE" }),
+          ),
+        )
+
+        const deletedPageBody = yield* Effect.promise(() => deletedPageRes.json())
+
+        const folderRes = yield* Effect.promise(() =>
+          app.handler(
+            new Request("http://localhost/api/folders", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ workspaceId: defaultWorkspaceId, name: "Wire Shape Folder" }),
+            }),
+          ),
+        )
+
+        const createdFolder = yield* Effect.promise(() => folderRes.json())
+
+        const deletedFolderRes = yield* Effect.promise(() =>
+          app.handler(
+            new Request(`http://localhost/api/folders/${createdFolder.id}`, { method: "DELETE" }),
+          ),
+        )
+
+        const deletedFolderBody = yield* Effect.promise(() => deletedFolderRes.json())
+
+        expect({
+          savedKeys: Object.keys(savedBody).toSorted(),
+          deletedPageKeys: Object.keys(deletedPageBody).toSorted(),
+          deletedFolderKeys: Object.keys(deletedFolderBody).toSorted(),
+        }).toEqual({
+          savedKeys: ["draftVersion", "id", "updatedAt"],
+          deletedPageKeys: ["deletedAt", "id"],
+          deletedFolderKeys: ["deletedAt", "id"],
+        })
       }),
     ),
   )

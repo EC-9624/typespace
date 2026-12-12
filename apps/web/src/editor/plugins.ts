@@ -10,13 +10,11 @@ import { keymap } from "prosemirror-keymap"
 
 import { Node, type ResolvedPos } from "prosemirror-model"
 
-import { type Command, EditorState, NodeSelection, Plugin, TextSelection } from "prosemirror-state"
+import { type Command, EditorState, NodeSelection, Plugin, TextSelection, type Transaction } from "prosemirror-state"
 
 import {
   BlockKind,
-  type SlashQueryRange,
   blockKindFromNode,
-  detectSlashQueryRange,
   nextHeadingId,
 } from "./commands/block-commands.ts"
 
@@ -119,18 +117,16 @@ export function applyHorizontalRuleTrigger(state: EditorState, start: number, en
   if (!hrNode) return null
 
   const nextNode = state.doc.maybeChild($start.index(0) + 1)
+  const needsParagraph = nextNode === null || !nextNode.isTextblock
+  const paragraphNode = needsParagraph ? proseMirrorSchema.nodes.paragraph.createAndFill() : null
 
-  if (nextNode !== null && nextNode.isTextblock) {
-    const tr = state.tr.replaceWith(blockStart, blockEnd, hrNode)
+  if (needsParagraph && !paragraphNode) return null
 
-    return tr.setSelection(TextSelection.create(tr.doc, blockStart + hrNode.nodeSize + 1))
-  }
-
-  const paragraphNode = proseMirrorSchema.nodes.paragraph.createAndFill()
-
-  if (!paragraphNode) return null
-
-  const tr = state.tr.replaceWith(blockStart, blockEnd, [hrNode, paragraphNode])
+  const tr = state.tr.replaceWith(
+    blockStart,
+    blockEnd,
+    paragraphNode ? [hrNode, paragraphNode] : hrNode,
+  )
 
   return tr.setSelection(TextSelection.create(tr.doc, blockStart + hrNode.nodeSize + 1))
 }
@@ -228,20 +224,12 @@ export const handleContainerEnter: Command = (state, dispatch) => {
     $cursor.parentOffset === $cursor.parent.content.size &&
     $cursor.nodeBefore?.type.name === "hard_break"
   ) {
-    const paragraph = proseMirrorSchema.nodes.paragraph.createAndFill()
+    const breakSize = $cursor.nodeBefore.nodeSize
 
-    if (!paragraph) return false
-
-    if (dispatch) {
-      const breakSize = $cursor.nodeBefore.nodeSize
-      const tr = state.tr.delete($cursor.pos - breakSize, $cursor.pos)
-      const insertPos = $cursor.after(1) - breakSize
-      tr.insert(insertPos, paragraph)
-      tr.setSelection(TextSelection.create(tr.doc, insertPos + 1))
-      dispatch(tr.scrollIntoView())
-    }
-
-    return true
+    return dispatchInsertParagraph(state, dispatch, $cursor.after(1) - breakSize, {
+      from: $cursor.pos - breakSize,
+      to: $cursor.pos,
+    })
   }
 
   if (dispatch) {
@@ -280,19 +268,10 @@ export const exitCodeBlockOnTrailingEnter: Command = (state, dispatch) => {
 
   if (!text.endsWith("\n\n")) return false
 
-  const paragraph = proseMirrorSchema.nodes.paragraph.createAndFill()
-
-  if (!paragraph) return false
-
-  if (dispatch) {
-    const tr = state.tr.delete($cursor.pos - 2, $cursor.pos)
-    const insertPos = $cursor.after(1) - 2
-    tr.insert(insertPos, paragraph)
-    tr.setSelection(TextSelection.create(tr.doc, insertPos + 1))
-    dispatch(tr.scrollIntoView())
-  }
-
-  return true
+  return dispatchInsertParagraph(state, dispatch, $cursor.after(1) - 2, {
+    from: $cursor.pos - 2,
+    to: $cursor.pos,
+  })
 }
 
 export const exitBlockBelow: Command = (state, dispatch) => {
@@ -306,18 +285,7 @@ export const exitBlockBelow: Command = (state, dispatch) => {
     return false
   }
 
-  const paragraph = proseMirrorSchema.nodes.paragraph.createAndFill()
-
-  if (!paragraph) return false
-
-  if (dispatch) {
-    const insertPos = $from.after(1)
-    const tr = state.tr.insert(insertPos, paragraph)
-    tr.setSelection(TextSelection.create(tr.doc, insertPos + 1))
-    dispatch(tr.scrollIntoView())
-  }
-
-  return true
+  return dispatchInsertParagraph(state, dispatch, $from.after(1))
 }
 
 export const appendParagraphOnArrowDown: Command = (state, dispatch, view) => {
@@ -331,18 +299,7 @@ export const appendParagraphOnArrowDown: Command = (state, dispatch, view) => {
   if (state.selection instanceof NodeSelection) {
     if (state.selection.from !== state.doc.content.size - lastNode.nodeSize) return false
 
-    const paragraph = proseMirrorSchema.nodes.paragraph.createAndFill()
-
-    if (!paragraph) return false
-
-    if (dispatch) {
-      const endPos = state.doc.content.size
-      const tr = state.tr.insert(endPos, paragraph)
-      tr.setSelection(TextSelection.create(tr.doc, endPos + 1))
-      dispatch(tr.scrollIntoView())
-    }
-
-    return true
+    return dispatchInsertParagraph(state, dispatch, state.doc.content.size)
   }
 
   if (!(state.selection instanceof TextSelection)) return false
@@ -357,18 +314,7 @@ export const appendParagraphOnArrowDown: Command = (state, dispatch, view) => {
 
   if (!atBottom) return false
 
-  const paragraph = proseMirrorSchema.nodes.paragraph.createAndFill()
-
-  if (!paragraph) return false
-
-  if (dispatch) {
-    const endPos = state.doc.content.size
-    const tr = state.tr.insert(endPos, paragraph)
-    tr.setSelection(TextSelection.create(tr.doc, endPos + 1))
-    dispatch(tr.scrollIntoView())
-  }
-
-  return true
+  return dispatchInsertParagraph(state, dispatch, state.doc.content.size)
 }
 
 export const splitChecklistOnEnter: Command = (state, dispatch, view) => {
@@ -390,10 +336,6 @@ export const splitChecklistOnEnter: Command = (state, dispatch, view) => {
     type: proseMirrorSchema.nodes.checklist_item,
     attrs: { checked: false },
   }))(state, dispatch, view)
-}
-
-export function detectSlashQuery(state: EditorState): SlashQueryRange | null {
-  return detectSlashQueryRange(state)
 }
 
 export function inspectSelectionMarks(state: EditorState, doc: Node = state.doc): SelectionMarksInfo | null {
@@ -547,6 +489,26 @@ function horizontalRuleInputRule(): InputRule {
   return new InputRule(/^---$/, (state, _match, start, end) =>
     applyHorizontalRuleTrigger(state, start, end),
   )
+}
+
+function dispatchInsertParagraph(
+  state: EditorState,
+  dispatch: ((tr: Transaction) => void) | undefined,
+  insertPos: number,
+  deleteRange?: { readonly from: number; readonly to: number },
+): boolean {
+  const paragraph = proseMirrorSchema.nodes.paragraph.createAndFill()
+
+  if (!paragraph) return false
+
+  if (dispatch) {
+    const tr = deleteRange ? state.tr.delete(deleteRange.from, deleteRange.to) : state.tr
+    tr.insert(insertPos, paragraph)
+    tr.setSelection(TextSelection.create(tr.doc, insertPos + 1))
+    dispatch(tr.scrollIntoView())
+  }
+
+  return true
 }
 
 function hasBreakAfter($cursor: ResolvedPos): boolean {

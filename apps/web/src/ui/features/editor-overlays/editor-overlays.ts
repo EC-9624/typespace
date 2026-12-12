@@ -126,6 +126,10 @@ const TURN_INTO_ITEMS: ReadonlyArray<{ readonly kind: BlockKind; readonly label:
   { kind: "code_block", label: "Code Block" },
 ]
 
+const TEXT_CONVERTIBLE_KINDS: ReadonlySet<BlockKind> = new Set(
+  TURN_INTO_ITEMS.map((item) => item.kind),
+)
+
 export const EditorOverlaysEvents = UiSchema.TaggedEnum({
   ToggledMark: { mark: MarkName },
   SubmittedLink: { href: Schema.String },
@@ -435,16 +439,12 @@ export function filterSlashItems(query: string): ReadonlyArray<SlashItem> {
   )
 }
 
-function isTextConvertible(kind: BlockKind): boolean {
-  return (
-    kind === "paragraph" ||
-    kind === "heading1" ||
-    kind === "heading2" ||
-    kind === "blockquote" ||
-    kind === "callout" ||
-    kind === "checklist_item" ||
-    kind === "code_block"
-  )
+function preserveSelection(
+  button: ReturnType<typeof uiButton<typeof EditorOverlaysMessage.Type>>,
+) {
+  return button.on("mousedown", EditorOverlaysMessage.PreservedSelection(), {
+    preventDefault: true,
+  })
 }
 
 function bubbleKeyOf(bubble: SelectionBubbleInfo | null): string | null {
@@ -560,28 +560,25 @@ function renderInlineLinkForm(
         },
         { preventDefault: true },
       ),
-    uiButton(h, {
+    preserveSelection(uiButton(h, {
       variant: "accent",
       size: "xs",
       onClick: EditorOverlaysMessage.SubmittedLink({ href: linkDraft }),
-    })
-      .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
-      .children("Apply"),
+    })).children("Apply"),
     hasLink &&
-      h.button
+      preserveSelection(h.button
         .attr("type", "button")
-        .class("h-6 px-2 rounded text-xs text-white/75 hover:bg-[var(--ed-bubble-hover)] cursor-pointer")
-        .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
+        .class("h-6 px-2 rounded text-xs text-white/75 hover:bg-[var(--ed-bubble-hover)] cursor-pointer"))
         .on("click", EditorOverlaysMessage.RemovedLink())
         .children("Unlink"),
-    iconButton(h, {
+    preserveSelection(iconButton(h, {
       icon: "close",
       iconOptions: { size: 12 },
       label: "Close link editor",
       size: "sm",
       tone: "bubble",
       onClick: EditorOverlaysMessage.ClosedLinkEditor(),
-    }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+    })),
   )
 }
 
@@ -601,12 +598,11 @@ function renderSelectionBubble(
       : "h-6 min-w-6 px-1.5 rounded-md inline-flex items-center justify-center text-xs font-medium text-[var(--ed-bubble-ink)] hover:bg-[var(--ed-bubble-hover)] cursor-pointer transition-colors"
 
   const renderMarkButton = (mark: MarkName, label: string, extraClass: string) =>
-    h.button
+    preserveSelection(h.button
       .key(mark)
       .attr("type", "button")
       .attr("aria-pressed", isMarkActive(mark) ? "true" : "false")
-      .class(markButtonClass(isMarkActive(mark)), extraClass)
-      .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
+      .class(markButtonClass(isMarkActive(mark)), extraClass))
       .on("click", EditorOverlaysMessage.ToggledMark({ mark }))
       .children(label)
 
@@ -629,21 +625,20 @@ function renderSelectionBubble(
           renderMarkButton("strike", "S", "line-through"),
           h.span.attr("aria-hidden", "true").class("w-px h-3.5 bg-[var(--ed-bubble-border)] mx-0.5"),
           renderMarkButton("code", "</>", "font-mono text-[11px]"),
-          h.button
+          preserveSelection(h.button
             .key("highlight")
             .attr("type", "button")
             .attr("aria-label", "Highlight")
             .attr("title", "Highlight")
             .attr("aria-pressed", isMarkActive("highlight") ? "true" : "false")
-            .class(markButtonClass(isMarkActive("highlight")), "w-6 px-0")
-            .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
+            .class(markButtonClass(isMarkActive("highlight")), "w-6 px-0"))
             .on("click", EditorOverlaysMessage.ToggledMark({ mark: "highlight" }))
             .children(
               h.span
                 .attr("aria-hidden", "true")
                 .class("w-2.5 h-2.5 rounded-full bg-[var(--ed-highlight)] border border-white/30"),
             ),
-          iconButton(h, {
+          preserveSelection(iconButton(h, {
             icon: "link",
             iconOptions: { size: 13 },
             label: "Link",
@@ -655,9 +650,7 @@ function renderSelectionBubble(
             onClick: linkEditorOpen
               ? EditorOverlaysMessage.ClosedLinkEditor()
               : EditorOverlaysMessage.OpenedLinkEditor(),
-          })
-            .key("link")
-            .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+          }).key("link")),
         ),
       linkEditorOpen && renderInlineLinkForm(h, linkDraft, hasLink),
     )
@@ -702,7 +695,7 @@ function renderActiveLinkPill(
                   .class("max-w-[200px] truncate text-[11.5px] text-[var(--ed-bubble-ink)]/70")
                   .children(formatDisplayHref(activeLink.href)),
             h.span.attr("aria-hidden", "true").class("w-px h-3.5 bg-[var(--ed-bubble-border)] mx-0.5"),
-            iconButton(h, {
+            preserveSelection(iconButton(h, {
               icon: "edit",
               iconOptions: { size: 12 },
               label: "Edit link",
@@ -710,8 +703,8 @@ function renderActiveLinkPill(
               size: "sm",
               tone: "bubble",
               onClick: EditorOverlaysMessage.OpenedActiveLinkEditor(),
-            }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
-            iconButton(h, {
+            })),
+            preserveSelection(iconButton(h, {
               icon: "unlink",
               iconOptions: { size: 12 },
               label: "Remove link",
@@ -719,7 +712,7 @@ function renderActiveLinkPill(
               size: "sm",
               tone: "bubbleDanger",
               onClick: EditorOverlaysMessage.RemovedLink(),
-            }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+            })),
           ),
     )
 }
@@ -736,7 +729,7 @@ function renderSlashPicker(
   const placeAbove = slash.placement === "above"
 
   const renderItemRow = (entry: { readonly item: SlashItem; readonly idx: number }) =>
-    menuRow(h, {
+    preserveSelection(menuRow(h, {
       label: entry.item.label,
       description: entry.item.description,
       icon: BLOCK_ICONS[entry.item.kind],
@@ -746,9 +739,7 @@ function renderSlashPicker(
       hint: entry.item.shortcut,
       onClick: EditorOverlaysMessage.SelectedSlashItem({ kind: entry.item.kind }),
       onPointerEnter: EditorOverlaysMessage.HoveredSlashItem({ index: entry.idx }),
-    })
-      .key(entry.item.kind)
-      .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true })
+    }).key(entry.item.kind))
 
   const renderGroupSection = (
     title: string,
@@ -779,7 +770,7 @@ function renderSlashPicker(
           h.span
             .class("text-[11px] font-mono text-[var(--ed-ink-2)]")
             .children(`/${slash.query}`),
-          iconButton(h, {
+          preserveSelection(iconButton(h, {
             icon: "close",
             iconOptions: { size: 12 },
             label: "Close slash picker",
@@ -787,9 +778,7 @@ function renderSlashPicker(
             size: "xs",
             tone: "muted",
             onClick: EditorOverlaysMessage.ClosedSlashPicker(),
-          })
-            .attr("tabindex", "-1")
-            .on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+          }).attr("tabindex", "-1")),
         ),
       h.div
         .attr("aria-live", "polite")
@@ -835,14 +824,14 @@ function renderBlockGutter(
       left: `${activeBlock.left - 48}px`,
     })
     .children(
-      iconButton(h, {
+      preserveSelection(iconButton(h, {
         icon: "plus",
         label: "Add block",
         title: "Add text block below",
         size: "sm",
         tone: "muted",
         onClick: EditorOverlaysMessage.ClickedAddBlock({ blockIndex }),
-      }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+      })),
       iconButton(h, {
         icon: "grip",
         label: "Block options",
@@ -876,7 +865,7 @@ function renderBlockGutter(
             payload.key === "Tab" ? EditorOverlaysMessage.PressedEscape() : undefined,
           )
           .children(
-            isTextConvertible(activeBlock.kind) &&
+            TEXT_CONVERTIBLE_KINDS.has(activeBlock.kind) &&
               h.div
                 .attr("role", "group")
                 .attr("aria-label", "Turn into")
@@ -887,25 +876,21 @@ function renderBlockGutter(
                     .class("space-y-0.5")
                     .children(
                       ...TURN_INTO_ITEMS.map((item) =>
-                        menuRow(h, {
+                        preserveSelection(menuRow(h, {
                           label: item.label,
                           icon: BLOCK_ICONS[item.kind],
                           iconOptions: { size: 13 },
                           role: "menuitemradio",
                           checked: item.kind === activeBlock.kind,
                           onClick: EditorOverlaysMessage.ConvertedBlock({ blockIndex, kind: item.kind }),
-                        })
-                          .key(item.kind)
-                          .on("mousedown", EditorOverlaysMessage.PreservedSelection(), {
-                            preventDefault: true,
-                          }),
+                        }).key(item.kind)),
                       ),
                     ),
                 ),
             h.div
               .class("space-y-0.5")
               .children(
-                menuRow(h, {
+                preserveSelection(menuRow(h, {
                   label: "Move up",
                   icon: "arrowUp",
                   disabled: !canMoveUp,
@@ -913,8 +898,8 @@ function renderBlockGutter(
                     canMoveUp
                       ? EditorOverlaysMessage.MovedBlock({ blockIndex, direction: "up" })
                       : undefined,
-                }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
-                menuRow(h, {
+                })),
+                preserveSelection(menuRow(h, {
                   label: "Move down",
                   icon: "arrowDown",
                   disabled: !canMoveDown,
@@ -922,22 +907,22 @@ function renderBlockGutter(
                     canMoveDown
                       ? EditorOverlaysMessage.MovedBlock({ blockIndex, direction: "down" })
                       : undefined,
-                }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
-                menuRow(h, {
+                })),
+                preserveSelection(menuRow(h, {
                   label: "Duplicate",
                   icon: "duplicate",
                   onClick: EditorOverlaysMessage.DuplicatedBlock({ blockIndex }),
-                }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+                })),
               ),
             h.div
               .class("mt-1.5 pt-1.5 border-t border-[var(--ed-border)]")
               .children(
-                menuRow(h, {
+                preserveSelection(menuRow(h, {
                   label: "Delete",
                   icon: "trash",
                   destructive: true,
                   onClick: EditorOverlaysMessage.DeletedBlock({ blockIndex }),
-                }).on("mousedown", EditorOverlaysMessage.PreservedSelection(), { preventDefault: true }),
+                })),
               ),
           ),
     )

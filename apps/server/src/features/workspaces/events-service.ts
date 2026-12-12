@@ -1,16 +1,18 @@
 import { Context, Effect, Layer, PubSub, Scope, Stream } from "effect"
+import { HttpServerRequest } from "effect/http"
 import type { WorkspaceId } from "@typespace/shared/domain/document"
-import type { WorkspaceChangeEvent } from "@typespace/shared/api/contracts"
+import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "@typespace/shared/api/contracts"
+
+interface WorkspaceEvents {
+  readonly publish: (event: WorkspaceChangeEvent) => Effect.Effect<void>
+  readonly subscribeScoped: (
+    workspaceId: WorkspaceId,
+  ) => Effect.Effect<Stream.Stream<WorkspaceChangeEvent>, never, Scope.Scope>
+}
 
 export class WorkspaceEventsService extends Context.Service<
   WorkspaceEventsService,
-  {
-    readonly publish: (event: WorkspaceChangeEvent) => Effect.Effect<void>
-    readonly subscribe: (workspaceId: WorkspaceId) => Stream.Stream<WorkspaceChangeEvent>
-    readonly subscribeScoped: (
-      workspaceId: WorkspaceId,
-    ) => Effect.Effect<Stream.Stream<WorkspaceChangeEvent>, never, Scope.Scope>
-  }
+  WorkspaceEvents
 >()("@typespace/WorkspaceEventsService") {}
 
 export const WorkspaceEventsLayer: Layer.Layer<WorkspaceEventsService> = Layer.effect(
@@ -35,13 +37,27 @@ export const WorkspaceEventsLayer: Layer.Layer<WorkspaceEventsService> = Layer.e
       )
     })
 
-    const subscribe = (workspaceId: WorkspaceId): Stream.Stream<WorkspaceChangeEvent> =>
-      Stream.unwrap(subscribeScoped(workspaceId))
-
     return WorkspaceEventsService.of({
       publish,
-      subscribe,
       subscribeScoped,
     })
   }),
 )
+
+export function publishRequestChange(
+  events: WorkspaceEvents,
+  change: Omit<WorkspaceChangeEvent, "clientId">,
+) {
+  return Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    const rawClientId = request.headers[CLIENT_ID_HEADER]?.trim()
+    const clientId = rawClientId && rawClientId.length > 0 ? rawClientId : null
+
+    yield* events.publish(
+      WorkspaceChangeEvent.make({
+        ...change,
+        clientId,
+      }),
+    )
+  })
+}

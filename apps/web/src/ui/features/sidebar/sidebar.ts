@@ -94,9 +94,7 @@ export const Sidebar = Html.component({
       $.emit(SidebarEvents.ToggledFolder({ folderId: payload.folderId })),
     ClickedCreateFolder: ($) => {
       const folderId = FolderId.make(`fld-${crypto.randomUUID()}`)
-      const rawName = `Folder ${$.props.folders.length + 1}`
-      const nameOpt = decodeNonEmptyName(rawName)
-      const name = Option.isSome(nameOpt) ? nameOpt.value : Schema.NonEmptyString.make("Folder")
+      const name = Schema.NonEmptyString.make(`Folder ${$.props.folders.length + 1}`)
 
       return $.evolve({
         openMenu: null,

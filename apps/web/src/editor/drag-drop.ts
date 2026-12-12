@@ -24,7 +24,6 @@ interface DragDropView {
 export function attachBlockDragDrop(args: {
   readonly container: DragDropContainer
   readonly view: DragDropView
-  readonly isEditable: () => boolean
   readonly onReordered: (next: EditorState) => void
 }): () => void {
   const dropGuide = document.createElement("div")
@@ -73,7 +72,7 @@ export function attachBlockDragDrop(args: {
   }
 
   const onDragOver = (event: Event) => {
-    if (!isDragEvent(event) || !args.isEditable()) return
+    if (!isDragEvent(event)) return
 
     if (!event.dataTransfer?.types.includes(BLOCK_DRAG_MIME)) return
 
@@ -107,7 +106,7 @@ export function attachBlockDragDrop(args: {
   const onDrop = (event: Event) => {
     hideDropGuide()
 
-    if (!isDragEvent(event) || !args.isEditable()) return
+    if (!isDragEvent(event)) return
 
     const rawFrom = event.dataTransfer?.getData(BLOCK_DRAG_MIME)
 
@@ -129,14 +128,15 @@ export function attachBlockDragDrop(args: {
     args.onReordered(next)
   }
 
-  args.container.addEventListener("dragover", onDragOver)
-  args.container.addEventListener("dragleave", onDragLeave)
-  args.container.addEventListener("drop", onDrop)
+  const listeners = new AbortController()
+  const signal = listeners.signal
+
+  args.container.addEventListener("dragover", onDragOver, { signal })
+  args.container.addEventListener("dragleave", onDragLeave, { signal })
+  args.container.addEventListener("drop", onDrop, { signal })
 
   return () => {
-    args.container.removeEventListener("dragover", onDragOver)
-    args.container.removeEventListener("dragleave", onDragLeave)
-    args.container.removeEventListener("drop", onDrop)
+    listeners.abort()
     dropGuide.remove()
   }
 }

@@ -11,8 +11,8 @@ use typespace_ui::{
 /// Payload carried by GPUI drag-and-drop when dragging a sidebar page row.
 #[derive(Clone, Debug)]
 struct DraggedPage {
-    page_id: String,
-    folder_id: Option<String>,
+    page_id: SharedString,
+    folder_id: Option<SharedString>,
     title: SharedString,
 }
 
@@ -63,11 +63,12 @@ pub fn render_sidebar(
 
     // Folders + nested pages (borrowed directly — zero cloning of pages/docs per frame)
     for folder in &shell.data.folders {
-        let folder_id = folder.id.clone();
-        let folder_id_add = folder.id.clone();
-        let folder_id_guard = folder.id.clone();
-        let folder_id_drop = folder.id.clone();
-        let folder_id_section_drop = folder.id.clone();
+        let folder_id: SharedString = folder.id.clone().into();
+        let fid_add = folder_id.clone();
+        let fid_guard = folder_id.clone();
+        let fid_drop = folder_id.clone();
+        let fid_section = folder_id.clone();
+        let fid_toggle = folder_id.clone();
         let is_open = folder.is_open;
         let chevron = if is_open {
             Icon::ChevronDown
@@ -76,7 +77,7 @@ pub fn render_sidebar(
         };
 
         let folder_row = div()
-            .id(SharedString::from(format!("folder-{}", folder.id)))
+            .id(SharedString::from(format!("folder-{folder_id}")))
             .group("folder-row")
             .flex_shrink_0()
             .flex()
@@ -90,17 +91,17 @@ pub fn render_sidebar(
             .cursor_pointer()
             .hover(move |s| s.bg(palette.subtle_hover))
             .drag_over::<DraggedPage>(move |style, drag, _, _| {
-                if drag.folder_id.as_deref() == Some(folder_id_guard.as_str()) {
+                if drag.folder_id.as_ref() == Some(&fid_guard) {
                     style
                 } else {
                     style.bg(palette.accent_soft).border_color(palette.accent)
                 }
             })
             .on_drop(cx.listener(move |this, drag: &DraggedPage, _, cx| {
-                this.move_page_to_folder(&drag.page_id, Some(folder_id_drop.clone()), cx);
+                this.move_page_to_folder(drag.page_id.as_ref(), Some(fid_drop.to_string()), cx);
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_folder(&folder_id, cx);
+                this.toggle_folder(fid_toggle.as_ref(), cx);
             }))
             .child(
                 div()
@@ -121,7 +122,7 @@ pub fn render_sidebar(
             )
             .child(
                 icon_button(
-                    SharedString::from(format!("folder-add-{}", folder.id)),
+                    SharedString::from(format!("folder-add-{folder_id}")),
                     Icon::Plus,
                     palette,
                 )
@@ -132,18 +133,22 @@ pub fn render_sidebar(
                 .tooltip("New page in folder")
                 .stop_propagation()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.create_page(Some(folder_id_add.clone()), String::new(), window, cx);
+                    this.create_page(Some(fid_add.to_string()), String::new(), window, cx);
                 })),
             );
 
         let mut folder_section = div()
-            .id(SharedString::from(format!("folder-section-{}", folder.id)))
+            .id(SharedString::from(format!("folder-section-{folder_id}")))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_0p5()
             .on_drop(cx.listener(move |this, drag: &DraggedPage, _, cx| {
-                this.move_page_to_folder(&drag.page_id, Some(folder_id_section_drop.clone()), cx);
+                this.move_page_to_folder(
+                    drag.page_id.as_ref(),
+                    Some(fid_section.to_string()),
+                    cx,
+                );
             }))
             .child(folder_row);
 
@@ -186,7 +191,7 @@ pub fn render_sidebar(
         .flex_col()
         .gap_0p5()
         .on_drop(cx.listener(|this, drag: &DraggedPage, _, cx| {
-            this.drop_page_to_root(&drag.page_id, cx);
+            this.drop_page_to_root(drag.page_id.as_ref(), cx);
         }));
 
     if has_root_pages {
@@ -217,7 +222,7 @@ pub fn render_sidebar(
         .border_color(gpui::transparent_black())
         .drag_over::<DraggedPage>(move |style, drag, _, _| {
             if drag.folder_id.is_none()
-                && last_root_page_id.as_deref() == Some(drag.page_id.as_str())
+                && last_root_page_id.as_deref() == Some(drag.page_id.as_ref())
             {
                 style
             } else {
@@ -225,7 +230,7 @@ pub fn render_sidebar(
             }
         })
         .on_drop(cx.listener(|this, drag: &DraggedPage, _, cx| {
-            this.drop_page_to_root(&drag.page_id, cx);
+            this.drop_page_to_root(drag.page_id.as_ref(), cx);
         }));
 
     root_section = root_section.child(root_drop_zone);
@@ -359,6 +364,39 @@ pub fn render_sidebar(
         )
 }
 
+fn page_drop_zone(
+    page_id: SharedString,
+    position: DropPosition,
+    palette: ThemePalette,
+    cx: &mut Context<AppShell>,
+) -> impl IntoElement {
+    let prefix = match position {
+        DropPosition::Before => "page-drop-before",
+        DropPosition::After => "page-drop-after",
+    };
+    let guard_id = page_id.clone();
+    let drop_id = page_id.clone();
+    let base = div()
+        .id(SharedString::from(format!("{prefix}-{page_id}")))
+        .flex_1()
+        .w_full()
+        .border_color(gpui::transparent_black())
+        .drag_over::<DraggedPage>(move |style, drag, _, _| {
+            if drag.page_id == guard_id {
+                style
+            } else {
+                style.border_color(palette.accent)
+            }
+        })
+        .on_drop(cx.listener(move |this, drag: &DraggedPage, _, cx| {
+            this.reorder_page(drag.page_id.as_ref(), drop_id.as_ref(), position, cx);
+        }));
+    match position {
+        DropPosition::Before => base.border_t_2(),
+        DropPosition::After => base.border_b_2(),
+    }
+}
+
 fn render_page_row(
     shell: &AppShell,
     page: &Page,
@@ -367,14 +405,11 @@ fn render_page_row(
     palette: ThemePalette,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
-    let page_id = page.id.clone();
-    let menu_page_id = page.id.clone();
-    let drag_page_id = page.id.clone();
-    let drag_folder_id = page.folder_id.clone();
-    let before_guard_id = page.id.clone();
-    let before_drop_id = page.id.clone();
-    let after_guard_id = page.id.clone();
-    let after_drop_id = page.id.clone();
+    let page_id: SharedString = page.id.clone().into();
+    let select_id = page_id.clone();
+    let menu_id = page_id.clone();
+    let drag_id = page_id.clone();
+    let drag_folder_id: Option<SharedString> = page.folder_id.clone().map(Into::into);
     let is_active = shell.data.active_page_id == page.id;
     let is_menu_open = matches!(&shell.open_menu, Some(OpenMenu::Page(id)) if id == &page.id);
     let rename_input = shell
@@ -382,11 +417,11 @@ fn render_page_row(
         .as_ref()
         .filter(|r| r.page_id == page.id)
         .map(|r| &r.input);
-    let display_title = page.display_title().to_owned();
-    let drag_title: SharedString = display_title.clone().into();
+    let display_title: SharedString = page.display_title().to_owned().into();
+    let drag_title = display_title.clone();
 
     let mut row = div()
-        .id(SharedString::from(format!("page-row-{}", page.id)))
+        .id(SharedString::from(format!("page-row-{page_id}")))
         .relative()
         .w_full()
         .pl(if indented { px(20.) } else { px(10.) })
@@ -411,7 +446,7 @@ fn render_page_row(
         .when(rename_input.is_none(), |el| {
             el.on_drag(
                 DraggedPage {
-                    page_id: drag_page_id,
+                    page_id: drag_id,
                     folder_id: drag_folder_id,
                     title: drag_title,
                 },
@@ -422,7 +457,7 @@ fn render_page_row(
             )
         })
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.select_page(&page_id, window, cx);
+            this.select_page(select_id.as_ref(), window, cx);
         }))
         .child(
             div()
@@ -469,7 +504,7 @@ fn render_page_row(
         )
         .child(
             icon_button(
-                SharedString::from(format!("page-menu-btn-{}", page.id)),
+                SharedString::from(format!("page-menu-btn-{page_id}")),
                 Icon::More,
                 palette,
             )
@@ -480,7 +515,7 @@ fn render_page_row(
             .tooltip("Page actions")
             .stop_propagation()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_page_menu(&menu_page_id, cx);
+                this.toggle_page_menu(menu_id.as_ref(), cx);
             })),
         );
 
@@ -491,52 +526,13 @@ fn render_page_row(
                 .inset_0()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("page-drop-before-{}", page.id)))
-                        .flex_1()
-                        .w_full()
-                        .border_t_2()
-                        .border_color(gpui::transparent_black())
-                        .drag_over::<DraggedPage>(move |style, drag, _, _| {
-                            if drag.page_id == before_guard_id {
-                                style
-                            } else {
-                                style.border_color(palette.accent)
-                            }
-                        })
-                        .on_drop(cx.listener(move |this, drag: &DraggedPage, _, cx| {
-                            this.reorder_page(
-                                &drag.page_id,
-                                &before_drop_id,
-                                DropPosition::Before,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("page-drop-after-{}", page.id)))
-                        .flex_1()
-                        .w_full()
-                        .border_b_2()
-                        .border_color(gpui::transparent_black())
-                        .drag_over::<DraggedPage>(move |style, drag, _, _| {
-                            if drag.page_id == after_guard_id {
-                                style
-                            } else {
-                                style.border_color(palette.accent)
-                            }
-                        })
-                        .on_drop(cx.listener(move |this, drag: &DraggedPage, _, cx| {
-                            this.reorder_page(
-                                &drag.page_id,
-                                &after_drop_id,
-                                DropPosition::After,
-                                cx,
-                            );
-                        })),
-                ),
+                .child(page_drop_zone(
+                    page_id.clone(),
+                    DropPosition::Before,
+                    palette,
+                    cx,
+                ))
+                .child(page_drop_zone(page_id, DropPosition::After, palette, cx)),
         );
     }
 
@@ -555,63 +551,61 @@ fn render_page_action_menu(
     palette: ThemePalette,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
-    let id_rename = page.id.clone();
-    let id_copy = page.id.clone();
-    let id_dup = page.id.clone();
-    let id_del = page.id.clone();
-    let id_root = page.id.clone();
+    let page_id: SharedString = page.id.clone().into();
+    let id_rename = page_id.clone();
+    let id_copy = page_id.clone();
+    let id_dup = page_id.clone();
+    let id_del = page_id.clone();
+    let id_root = page_id.clone();
     let current_folder = page.folder_id.as_deref();
 
-    let mut menu = popover(
-        SharedString::from(format!("page-menu-pop-{}", page.id)),
-        palette,
-    )
-    .mx(px(4.))
-    .mt(px(4.))
-    .mb(px(6.))
-    .child(
-        menu_row("mi-Rename", "Rename", palette)
-            .icon(Icon::Edit)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.start_rename_page(&id_rename, window, cx);
-            })),
-    )
-    .child(
-        menu_row("mi-Copy Markdown", "Copy Markdown", palette)
-            .icon(Icon::Copy)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.copy_page_markdown(&id_copy, cx);
-            })),
-    )
-    .child(
-        menu_row("mi-Duplicate", "Duplicate", palette)
-            .icon(Icon::Duplicate)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.duplicate_page(&id_dup, window, cx);
-            })),
-    )
-    .child(menu_divider(palette))
-    .child(menu_section_label("MOVE TO", palette))
-    .child(
-        menu_row("mi-No folder", "No folder", palette)
-            .tone(if current_folder.is_none() {
-                MenuRowTone::Default
-            } else {
-                MenuRowTone::Secondary
-            })
-            .checked(current_folder.is_none())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.move_page_to_folder(&id_root, None, cx);
-            })),
-    );
+    let mut menu = popover(SharedString::from(format!("page-menu-pop-{page_id}")), palette)
+        .mx(px(4.))
+        .mt(px(4.))
+        .mb(px(6.))
+        .child(
+            menu_row("mi-Rename", "Rename", palette)
+                .icon(Icon::Edit)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_rename_page(id_rename.as_ref(), window, cx);
+                })),
+        )
+        .child(
+            menu_row("mi-Copy Markdown", "Copy Markdown", palette)
+                .icon(Icon::Copy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.copy_page_markdown(id_copy.as_ref(), cx);
+                })),
+        )
+        .child(
+            menu_row("mi-Duplicate", "Duplicate", palette)
+                .icon(Icon::Duplicate)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.duplicate_page(id_dup.as_ref(), window, cx);
+                })),
+        )
+        .child(menu_divider(palette))
+        .child(menu_section_label("MOVE TO", palette))
+        .child(
+            menu_row("mi-No folder", "No folder", palette)
+                .tone(if current_folder.is_none() {
+                    MenuRowTone::Default
+                } else {
+                    MenuRowTone::Secondary
+                })
+                .checked(current_folder.is_none())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.move_page_to_folder(id_root.as_ref(), None, cx);
+                })),
+        );
 
     for folder in &shell.data.folders {
         let is_current = current_folder == Some(folder.id.as_str());
-        let pid = page.id.clone();
-        let fid = folder.id.clone();
+        let pid = page_id.clone();
+        let fid: SharedString = folder.id.clone().into();
         menu = menu.child(
             menu_row(
-                SharedString::from(format!("mi-folder-{}", folder.id)),
+                SharedString::from(format!("mi-folder-{fid}")),
                 folder.name.clone(),
                 palette,
             )
@@ -623,7 +617,7 @@ fn render_page_action_menu(
             })
             .checked(is_current)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.move_page_to_folder(&pid, Some(fid.clone()), cx);
+                this.move_page_to_folder(pid.as_ref(), Some(fid.to_string()), cx);
             })),
         );
     }
@@ -633,7 +627,7 @@ fn render_page_action_menu(
             .icon(Icon::Trash)
             .tone(MenuRowTone::Danger)
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.delete_page(&id_del, window, cx);
+                this.delete_page(id_del.as_ref(), window, cx);
             })),
     )
 }

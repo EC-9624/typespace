@@ -14,13 +14,7 @@ export const PageMeta = Schema.Struct({
 export interface PageMeta extends Schema.Schema.Type<typeof PageMeta> {}
 
 export const PageRecord = Schema.Struct({
-  id: PageId,
-  workspaceId: WorkspaceId,
-  folderId: Schema.NullOr(FolderId),
-  title: Schema.String,
-  sortOrder: Schema.Finite,
-  draftVersion: Schema.Finite,
-  updatedAt: Schema.String,
+  ...PageMeta.fields,
   draftDoc: TypespaceDoc,
   plainText: Schema.String,
 })

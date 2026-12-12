@@ -180,44 +180,8 @@ impl AppShell {
         let editor_focus = editor.read(cx).focus_handle(cx);
         window.focus(&editor_focus, cx);
 
-        let (connection_state, init_load_task, sse_sub, sse_task) = if sync.is_remote() {
-            let sync_for_load = Arc::clone(&sync);
-            let bg = cx.background_executor().clone();
-            let load_task = cx.spawn(async move |this, cx| {
-                let loaded = bg.spawn(async move { sync_for_load.load() }).await;
-                if let Ok(result) = loaded
-                    && result.from_remote
-                {
-                    let _ = this.update(cx, |shell, cx| {
-                        if shell.save_seq == 0 && shell.save_task.is_none() {
-                            shell.apply_remote_workspace(result.data, cx);
-                        }
-                    });
-                }
-            });
-
-            let client_id = sync.client_id().unwrap_or("native").to_owned();
-            let (sub, rx) = spawn_sse_subscription(config, client_id);
-            let stream_task = cx.spawn(async move |this, cx| {
-                while let Some(event) = rx.recv().await {
-                    let res = this.update(cx, |shell, cx| {
-                        shell.handle_sync_event(event, cx);
-                    });
-                    if res.is_err() {
-                        break;
-                    }
-                }
-            });
-
-            (
-                Some(SseConnectionState::Connecting),
-                Some(load_task),
-                Some(sub),
-                Some(stream_task),
-            )
-        } else {
-            (None, None, None, None)
-        };
+        let (connection_state, init_load_task, sse_sub, sse_task) =
+            Self::spawn_remote_sync(&sync, config, cx);
 
         Self {
             data,
@@ -246,6 +210,55 @@ impl AppShell {
             focus: cx.focus_handle(),
             _subscriptions: subs,
         }
+    }
+
+    fn spawn_remote_sync(
+        sync: &Arc<dyn WorkspaceSync>,
+        config: SyncConfig,
+        cx: &mut Context<Self>,
+    ) -> (
+        Option<SseConnectionState>,
+        Option<Task<()>>,
+        Option<EventSubscription>,
+        Option<Task<()>>,
+    ) {
+        if !sync.is_remote() {
+            return (None, None, None, None);
+        }
+        let sync_for_load = Arc::clone(sync);
+        let bg = cx.background_executor().clone();
+        let load_task = cx.spawn(async move |this, cx| {
+            let loaded = bg.spawn(async move { sync_for_load.load() }).await;
+            if let Ok(result) = loaded
+                && result.from_remote
+            {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.save_seq == 0 && shell.save_task.is_none() {
+                        shell.apply_remote_workspace(result.data, cx);
+                    }
+                });
+            }
+        });
+
+        let client_id = sync.client_id().unwrap_or("native").to_owned();
+        let (sub, rx) = spawn_sse_subscription(config, client_id);
+        let stream_task = cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.recv().await {
+                let res = this.update(cx, |shell, cx| {
+                    shell.handle_sync_event(event, cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        });
+
+        (
+            Some(SseConnectionState::Connecting),
+            Some(load_task),
+            Some(sub),
+            Some(stream_task),
+        )
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -767,8 +780,6 @@ impl AppShell {
             )
         });
         let sub = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
-            let query = input.read(cx).text().to_owned();
-            let rows = build_palette_rows(this, &query);
             match event {
                 TextInputEvent::Changed(_) => {
                     if let Some(search) = &mut this.search {
@@ -776,39 +787,45 @@ impl AppShell {
                     }
                     cx.notify();
                 }
-                TextInputEvent::ArrowDown if !rows.is_empty() => {
-                    if let Some(search) = &mut this.search {
-                        search.active_index = (search.active_index + 1) % rows.len();
-                    }
-                    cx.notify();
-                }
-                TextInputEvent::ArrowUp if !rows.is_empty() => {
-                    if let Some(search) = &mut this.search {
-                        search.active_index = search
-                            .active_index
-                            .checked_sub(1)
-                            .unwrap_or(rows.len() - 1);
-                    }
-                    cx.notify();
-                }
-                TextInputEvent::Submit => {
-                    let active_idx = this.search.as_ref().map_or(0, |s| s.active_index);
-                    if let Some(chosen) = rows.get(active_idx).cloned() {
-                        this.close_search_palette(window, cx);
-                        match chosen {
-                            PaletteRow::OpenPage { page_id, .. } => {
-                                this.select_page(&page_id, window, cx);
-                            }
-                            PaletteRow::CreatePage { title } => {
-                                this.create_page(None, title, window, cx);
-                            }
-                        }
-                    }
-                }
                 TextInputEvent::Escape => {
                     this.close_search_palette(window, cx);
                 }
-                _ => {}
+                TextInputEvent::ArrowDown | TextInputEvent::ArrowUp | TextInputEvent::Submit => {
+                    let query = input.read(cx).text().to_owned();
+                    let rows = build_palette_rows(this, &query);
+                    match event {
+                        TextInputEvent::ArrowDown if !rows.is_empty() => {
+                            if let Some(search) = &mut this.search {
+                                search.active_index = (search.active_index + 1) % rows.len();
+                            }
+                            cx.notify();
+                        }
+                        TextInputEvent::ArrowUp if !rows.is_empty() => {
+                            if let Some(search) = &mut this.search {
+                                search.active_index = search
+                                    .active_index
+                                    .checked_sub(1)
+                                    .unwrap_or(rows.len() - 1);
+                            }
+                            cx.notify();
+                        }
+                        TextInputEvent::Submit => {
+                            let active_idx = this.search.as_ref().map_or(0, |s| s.active_index);
+                            if let Some(chosen) = rows.get(active_idx).cloned() {
+                                this.close_search_palette(window, cx);
+                                match chosen {
+                                    PaletteRow::OpenPage { page_id, .. } => {
+                                        this.select_page(&page_id, window, cx);
+                                    }
+                                    PaletteRow::CreatePage { title } => {
+                                        this.create_page(None, title, window, cx);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         });
         let handle = input.read(cx).focus_handle(cx);
@@ -836,53 +853,44 @@ impl AppShell {
             cx.notify();
         }
     }
-}
+    fn render_toast_overlay(
+        &self,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let toast = self.toast.as_ref()?;
+        let inner: AnyElement = match toast {
+            Toast::UndoDelete { page, .. } => {
+                let name = page.display_title().to_owned();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.bubble_ink)
+                            .child(format!("Deleted \"{name}\"")),
+                    )
+                    .child(
+                        button("toast-undo-btn", ButtonVariant::Accent, palette)
+                            .py(px(2.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.undo_delete(window, cx);
+                            }))
+                            .child("Undo"),
+                    )
+                    .into_any_element()
+            }
+            Toast::Notice(msg) => div()
+                .text_xs()
+                .text_color(palette.bubble_ink)
+                .child(msg.clone())
+                .into_any_element(),
+        };
 
-impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.palette();
-
-        let search_overlay: Option<AnyElement> = self.search.as_ref().map(|search| {
-            let input = search.input.clone();
-            let query = input.read(cx).text().to_owned();
-            let rows = build_palette_rows(self, &query);
-            let active_idx = search.active_index.min(rows.len().saturating_sub(1));
-            search_palette::render_search_palette(&input, &rows, active_idx, palette, cx)
-                .into_any_element()
-        });
-
-        let toast_overlay: Option<AnyElement> = self.toast.as_ref().map(|toast| {
-            let inner: AnyElement = match toast {
-                Toast::UndoDelete { page, .. } => {
-                    let name = page.display_title().to_owned();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.bubble_ink)
-                                .child(format!("Deleted \"{name}\"")),
-                        )
-                        .child(
-                            button("toast-undo-btn", ButtonVariant::Accent, palette)
-                                .py(px(2.))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.undo_delete(window, cx);
-                                }))
-                                .child("Undo"),
-                        )
-                        .into_any_element()
-                }
-                Toast::Notice(msg) => div()
-                    .text_xs()
-                    .text_color(palette.bubble_ink)
-                    .child(msg.clone())
-                    .into_any_element(),
-            };
-
-            let toast_seq = self.toast_seq;
+        let toast_seq = self.toast_seq;
+        Some(
             div()
                 .absolute()
                 .bottom_5()
@@ -907,8 +915,24 @@ impl Render for AppShell {
                             |el, delta| el.opacity(delta).mb(px(-8. * (1.0 - delta))),
                         ),
                 )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for AppShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette();
+
+        let search_overlay: Option<AnyElement> = self.search.as_ref().map(|search| {
+            let input = search.input.clone();
+            let query = input.read(cx).text().to_owned();
+            let rows = build_palette_rows(self, &query);
+            let active_idx = search.active_index.min(rows.len().saturating_sub(1));
+            search_palette::render_search_palette(&input, &rows, active_idx, palette, cx)
                 .into_any_element()
         });
+        let toast_overlay = self.render_toast_overlay(palette, cx);
 
         div()
             .id("typespace-root")

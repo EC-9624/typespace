@@ -1,19 +1,108 @@
 import { describe, expect, it } from "@effect/vitest"
+import { Effect } from "effect"
 import { PageId, TypespaceDoc, defaultWorkspaceId } from "@typespace/shared/domain/document"
 import { PageRecord } from "@typespace/shared/api/contracts"
 import {
+  PageNotFoundError,
+  VersionConflictError,
+  WorkspaceStorageError,
+} from "@typespace/shared/domain/workspace"
+import {
+  SaveOutcome,
   normalizePageCreation,
   pageRecordToMeta,
-  toStorageError,
+  resolveSaveOutcome,
+  tryStorage,
 } from "./repo-helpers.ts"
 
-describe("toStorageError", () => {
-  it("wraps storage failure causes with the failing operation name", () => {
-    const err = toStorageError("savePage", new Error("disk full"))
+describe("SaveOutcome", () => {
+  it("constructs tagged variants for save outcomes", () => {
+    const notFound = SaveOutcome.NotFound()
 
-    expect(err.operation).toBe("savePage")
-    expect(err.cause).toBeInstanceOf(Error)
+    expect(SaveOutcome.$is("NotFound")(notFound)).toBe(true)
   })
+})
+
+describe("tryStorage", () => {
+  it.effect("returns the synchronous callback result when it succeeds", () =>
+    Effect.gen(function* () {
+      const value = yield* tryStorage("getPage", () => 42)
+
+      expect(value).toBe(42)
+    }),
+  )
+
+  it.effect("wraps thrown errors in WorkspaceStorageError with the operation name", () =>
+    Effect.gen(function* () {
+      const err = yield* Effect.flip(
+        tryStorage("savePage", () => {
+          throw new Error("disk full")
+        }),
+      )
+
+      expect(err).toBeInstanceOf(WorkspaceStorageError)
+      expect(err.operation).toBe("savePage")
+      expect(err.cause).toBeInstanceOf(Error)
+    }),
+  )
+})
+
+describe("resolveSaveOutcome", () => {
+  const pageId = PageId.make("page-outcome")
+
+  it.effect("succeeds with the saved result for Saved outcomes", () =>
+    Effect.gen(function* () {
+      const saved = {
+        id: pageId,
+        draftVersion: 2,
+        updatedAt: "2026-12-12T00:00:00.000Z",
+        workspaceId: defaultWorkspaceId,
+      }
+
+      const result = yield* resolveSaveOutcome(pageId, 1, SaveOutcome.Saved({ result: saved }))
+
+      expect(result).toEqual(saved)
+    }),
+  )
+
+  it.effect("fails with PageNotFoundError for NotFound outcomes", () =>
+    Effect.gen(function* () {
+      const err = yield* Effect.flip(resolveSaveOutcome(pageId, 1, SaveOutcome.NotFound()))
+
+      expect(err).toBeInstanceOf(PageNotFoundError)
+      expect(err.pageId).toBe(pageId)
+    }),
+  )
+
+  it.effect("fails with VersionConflictError for Conflict outcomes", () =>
+    Effect.gen(function* () {
+      const serverDoc = TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] })
+
+      const err = yield* Effect.flip(
+        resolveSaveOutcome(
+          pageId,
+          1,
+          SaveOutcome.Conflict({ serverVersion: 3, serverDoc }),
+        ),
+      )
+
+      if (!(err instanceof VersionConflictError)) {
+        expect.unreachable("Expected VersionConflictError")
+      }
+
+      expect({
+        pageId: err.pageId,
+        expectedVersion: err.expectedVersion,
+        serverVersion: err.serverVersion,
+        serverDoc: err.serverDoc,
+      }).toEqual({
+        pageId,
+        expectedVersion: 1,
+        serverVersion: 3,
+        serverDoc,
+      })
+    }),
+  )
 })
 
 describe("normalizePageCreation", () => {

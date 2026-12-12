@@ -10,6 +10,8 @@ pub mod text_input;
 pub mod theme;
 pub mod theme_tokens;
 
+pub(crate) type ClickHandler = Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static>;
+
 pub use button::{Button, ButtonColors, ButtonVariant, button, button_colors};
 pub use floating_pill::{FloatingPill, FloatingPillDivider, floating_pill, floating_pill_divider};
 pub use icon_button::{
@@ -64,11 +66,12 @@ mod tests {
                 ButtonVariant::Subtle,
                 ButtonVariant::Accent,
                 ButtonVariant::Danger,
+                ButtonVariant::Bubble,
             ] {
                 let _ = button("test-btn", variant, palette)
                     .full_width()
+                    .active(false)
                     .disabled(false)
-                    .stop_propagation()
                     .on_click(|_, _, _| {})
                     .child("Label");
             }

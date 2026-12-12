@@ -6,51 +6,36 @@ use gpui::{prelude::*, *};
 use crate::editor::ProseEditor;
 use crate::editor::blocks::{BlockKind, MarkKind};
 use crate::editor::commands::SlashBlockOption;
-use typespace_ui::theme_tokens::{MOTION_POP_IN_MS, RADIUS_MD, RADIUS_SM};
+use typespace_ui::theme_tokens::MOTION_POP_IN_MS;
+use typespace_ui::theme_tokens::RADIUS_MD;
 use typespace_ui::{
     ButtonVariant, Icon, IconButtonSurface, MenuRowTone, TextInput, ThemePalette, button,
     floating_pill, floating_pill_divider, icon, icon_button, menu_divider, menu_row,
     menu_section_label, popover,
 };
 
-/// Anchor a floating overlay above `target` with a crisp GPUI fade-in animation.
-pub fn float_above(
+/// Anchor a floating overlay above or below `target` with a crisp GPUI fade-in animation.
+pub fn float_anchored(
     anim_id: impl Into<SharedString>,
     target: Bounds<Pixels>,
+    above: bool,
     child: impl IntoElement,
 ) -> AnyElement {
+    let (attach, anchor, offset_y, slide_y) = if above {
+        (Anchor::TopCenter, Anchor::BottomCenter, -8., 4.)
+    } else {
+        (Anchor::BottomLeft, Anchor::TopLeft, 6., -4.)
+    };
     let animated = div().child(child).with_animation(
         anim_id.into(),
         Animation::new(Duration::from_millis(MOTION_POP_IN_MS)).with_easing(ease_out_quint()),
-        |el, delta| el.opacity(delta).mt(px(4. * (1.0 - delta))),
+        move |el, delta| el.opacity(delta).mt(px(slide_y * (1.0 - delta))),
     );
     deferred(
         anchored()
-            .attach(target, Anchor::TopCenter)
-            .anchor(Anchor::BottomCenter)
-            .offset(point(px(0.), px(-8.)))
-            .child(animated),
-    )
-    .with_priority(1)
-    .into_any_element()
-}
-
-/// Anchor a floating overlay below `target` with a crisp GPUI fade-in animation.
-pub fn float_below(
-    anim_id: impl Into<SharedString>,
-    target: Bounds<Pixels>,
-    child: impl IntoElement,
-) -> AnyElement {
-    let animated = div().child(child).with_animation(
-        anim_id.into(),
-        Animation::new(Duration::from_millis(MOTION_POP_IN_MS)).with_easing(ease_out_quint()),
-        |el, delta| el.opacity(delta).mt(px(-4. * (1.0 - delta))),
-    );
-    deferred(
-        anchored()
-            .attach(target, Anchor::BottomLeft)
-            .anchor(Anchor::TopLeft)
-            .offset(point(px(0.), px(6.)))
+            .attach(target, attach)
+            .anchor(anchor)
+            .offset(point(px(0.), px(offset_y)))
             .child(animated),
     )
     .with_priority(1)
@@ -165,29 +150,22 @@ pub fn render_selection_bubble(
 
     for &mark in MarkKind::FORMAT_BAR {
         let is_active = active_marks.contains(&mark);
-        let btn = div()
-            .id(SharedString::from(format!("bubble-{}", mark.as_str())))
-            .cursor_pointer()
-            .px_2()
-            .py_0p5()
-            .rounded(px(RADIUS_SM))
-            .text_xs()
-            .font_weight(if mark == MarkKind::Bold || is_active {
-                FontWeight::BOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .text_color(if is_active {
-                palette.accent
-            } else {
-                palette.bubble_ink
-            })
-            .when(is_active, |el| el.bg(palette.bubble_hover))
-            .hover(move |s| s.bg(palette.bubble_hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_mark(mark, cx);
-            }))
-            .child(mark.short_label());
+        let btn = button(
+            SharedString::from(format!("bubble-{}", mark.as_str())),
+            ButtonVariant::Bubble,
+            palette,
+        )
+        .py(px(2.))
+        .active(is_active)
+        .font_weight(if mark == MarkKind::Bold || is_active {
+            FontWeight::BOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_mark(mark, cx);
+        }))
+        .child(mark.short_label());
         row = row.child(btn);
     }
 

@@ -6,13 +6,17 @@ import { EditorState, TextSelection } from "prosemirror-state"
 
 import { EditorView } from "prosemirror-view"
 
-import { MAX_MEDIA_BYTE_SIZE } from "@typespace/shared/api/contracts"
+import { AllowedMediaMime, MAX_MEDIA_BYTE_SIZE } from "@typespace/shared/api/contracts"
 
-import { TypespaceDoc } from "@typespace/shared/domain/document"
+import { TypespaceDoc, defaultEmptyDoc } from "@typespace/shared/domain/document"
 
 import { ClientMediaService } from "../services/media-client.ts"
 
-import { blockKindFromNode } from "./commands/block-commands.ts"
+import {
+  blockKindFromNode,
+  detectSlashQueryRange,
+  topLevelBlockAt,
+} from "./commands/block-commands.ts"
 
 import { isSafeLinkHref } from "./commands/mark-commands.ts"
 
@@ -39,7 +43,6 @@ import { type NodeViewClients, readFileAsDataUrl } from "./node-views/shared.ts"
 
 import {
   type ActiveTopLevelBlockInfo,
-  detectSlashQuery,
   findActiveTopLevelBlock,
   inspectActiveLink,
   inspectSelectionMarks,
@@ -53,18 +56,12 @@ const LINK_PILL_HEIGHT_PX = 52
 const SLASH_MENU_WIDTH_PX = 256
 const SLASH_MENU_HEIGHT_PX = 328
 
-const PASTABLE_IMAGE_MIMES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/avif",
-  "image/gif",
-])
+const PASTABLE_IMAGE_MIMES: ReadonlySet<string> = new Set(AllowedMediaMime.literals)
 
 interface BrowserOverlayFlags {
-  readonly hoveredBlockIndex: number | null
-  readonly pointerSelecting: boolean
-  readonly editorFocused: boolean
+  hoveredBlockIndex: number | null
+  pointerSelecting: boolean
+  editorFocused: boolean
 }
 
 export const editorEngineBrowserLayer = Layer.effect(
@@ -72,7 +69,6 @@ export const editorEngineBrowserLayer = Layer.effect(
   Effect.gen(function* () {
     const mediaClient = yield* ClientMediaService
     const services = yield* Effect.context()
-    const runSync = Effect.runSyncWith(services)
     const runFork = Effect.runForkWith(services)
     const runPromise = Effect.runPromiseWith(services)
 
@@ -81,31 +77,22 @@ export const editorEngineBrowserLayer = Layer.effect(
         runPromise(mediaClient.uploadImage(file).pipe(Effect.map(Option.getOrNull))),
     }
 
-    const initialDoc = TypespaceDoc.make({
-      type: "doc",
-      content: [{ type: "paragraph" }],
-    })
-
-    const initialState = yield* createStateFromDoc(initialDoc)
+    const initialState = yield* createStateFromDoc(defaultEmptyDoc())
     const stateRef = yield* Ref.make(initialState)
     const viewRef = yield* Ref.make<Option.Option<EditorView>>(Option.none())
     const containerRef = yield* Ref.make<Option.Option<HTMLElement>>(Option.none())
-    const hoveredBlockRef = yield* Ref.make<number | null>(null)
-    const pointerSelectingRef = yield* Ref.make(false)
-    const editorFocusedRef = yield* Ref.make(false)
+
+    const overlayState: BrowserOverlayFlags = {
+      hoveredBlockIndex: null,
+      pointerSelecting: false,
+      editorFocused: false,
+    }
+
     // `pubsub` broadcasts ProseMirror transactions to `MountProseMirror` as a reactive `Stream<EditorEvent>`.
     const pubsub = yield* PubSub.unbounded<EditorEvent>()
 
-    const readOverlayFlags = (): BrowserOverlayFlags => ({
-      hoveredBlockIndex: runSync(Ref.get(hoveredBlockRef)),
-      pointerSelecting: runSync(Ref.get(pointerSelectingRef)),
-      editorFocused: runSync(Ref.get(editorFocusedRef)),
-    })
-
     const publishSelection = (view: EditorView, container: HTMLElement) => {
-      const event = buildBrowserSelectionEvent(view, container, readOverlayFlags())
-
-      runFork(PubSub.publish(pubsub, event))
+      runFork(PubSub.publish(pubsub, buildBrowserSelectionEvent(view, container, overlayState)))
     }
 
     const publishStateAndEvents = Effect.fn("EditorEngine.Browser.publishStateAndEvents")(function* (
@@ -127,15 +114,9 @@ export const editorEngineBrowserLayer = Layer.effect(
       const maybeContainer = yield* Ref.get(containerRef)
 
       if (Option.isSome(maybeView) && Option.isSome(maybeContainer)) {
-        const flags: BrowserOverlayFlags = {
-          hoveredBlockIndex: yield* Ref.get(hoveredBlockRef),
-          pointerSelecting: yield* Ref.get(pointerSelectingRef),
-          editorFocused: yield* Ref.get(editorFocusedRef),
-        }
-
         yield* PubSub.publish(
           pubsub,
-          buildBrowserSelectionEvent(maybeView.value, maybeContainer.value, flags),
+          buildBrowserSelectionEvent(maybeView.value, maybeContainer.value, overlayState),
         )
       }
     })
@@ -148,8 +129,8 @@ export const editorEngineBrowserLayer = Layer.effect(
 
       yield* Ref.set(stateRef, startState)
       yield* Ref.set(containerRef, Option.some(container))
-      yield* Ref.set(hoveredBlockRef, null)
-      yield* Ref.set(pointerSelectingRef, false)
+      overlayState.hoveredBlockIndex = null
+      overlayState.pointerSelecting = false
 
       // Scoped resource: ProseMirror view & DOM listeners are torn down automatically when the mount unmounts.
       yield* Effect.acquireRelease(
@@ -161,7 +142,7 @@ export const editorEngineBrowserLayer = Layer.effect(
             document.activeElement instanceof globalThis.Node &&
             hoverRoot.contains(document.activeElement)
 
-          yield* Ref.set(editorFocusedRef, isFocusedInsideRoot())
+          overlayState.editorFocused = isFocusedInsideRoot()
 
           const view = new EditorView(container, {
             state: startState,
@@ -177,10 +158,10 @@ export const editorEngineBrowserLayer = Layer.effect(
               syncEmptyDocAttr(view)
 
               if (tr.selectionSet || tr.docChanged) {
-                runSync(Ref.set(hoveredBlockRef, null))
+                overlayState.hoveredBlockIndex = null
 
                 if (isFocusedInsideRoot()) {
-                  runSync(Ref.set(editorFocusedRef, true))
+                  overlayState.editorFocused = true
                 }
               }
 
@@ -192,40 +173,35 @@ export const editorEngineBrowserLayer = Layer.effect(
 
           const onPointerMove = (event: PointerEvent) => {
             const blockIndex = findBlockIndexFromTarget(view, event.target)
-            const prevHovered = runSync(Ref.get(hoveredBlockRef))
 
-            if (blockIndex === prevHovered) return
+            if (blockIndex === overlayState.hoveredBlockIndex) return
 
-            runSync(Ref.set(hoveredBlockRef, blockIndex))
+            overlayState.hoveredBlockIndex = blockIndex
             publishSelection(view, container)
           }
 
           const onPointerDown = (event: PointerEvent) => {
             if (event.button !== 0) return
 
-            runSync(Ref.set(pointerSelectingRef, true))
+            overlayState.pointerSelecting = true
           }
 
           const onPointerRelease = () => {
-            const wasSelecting = runSync(Ref.get(pointerSelectingRef))
+            if (!overlayState.pointerSelecting) return
 
-            if (!wasSelecting) return
-
-            runSync(Ref.set(pointerSelectingRef, false))
+            overlayState.pointerSelecting = false
 
             if (isFocusedInsideRoot()) {
-              runSync(Ref.set(editorFocusedRef, true))
+              overlayState.editorFocused = true
             }
 
             publishSelection(view, container)
           }
 
           const onFocusIn = () => {
-            const wasFocused = runSync(Ref.get(editorFocusedRef))
+            if (overlayState.editorFocused) return
 
-            if (wasFocused) return
-
-            runSync(Ref.set(editorFocusedRef, true))
+            overlayState.editorFocused = true
             publishSelection(view, container)
           }
 
@@ -237,11 +213,9 @@ export const editorEngineBrowserLayer = Layer.effect(
               return
             }
 
-            const wasFocused = runSync(Ref.get(editorFocusedRef))
+            if (!overlayState.editorFocused) return
 
-            if (!wasFocused) return
-
-            runSync(Ref.set(editorFocusedRef, false))
+            overlayState.editorFocused = false
             publishSelection(view, container)
           }
 
@@ -341,66 +315,42 @@ export const editorEngineBrowserLayer = Layer.effect(
               return
             }
 
-            const prevHovered = runSync(Ref.get(hoveredBlockRef))
+            if (overlayState.hoveredBlockIndex === null) return
 
-            if (prevHovered === null) return
-
-            runSync(Ref.set(hoveredBlockRef, null))
+            overlayState.hoveredBlockIndex = null
             publishSelection(view, container)
           }
 
           const cleanupDragDrop = attachBlockDragDrop({
             container,
             view,
-            isEditable: () => true,
             onReordered: (next) => {
               runFork(publishStateAndEvents(next, true))
             },
           })
 
-          view.dom.addEventListener("pointermove", onPointerMove)
-          view.dom.addEventListener("pointerdown", onPointerDown)
-          view.dom.addEventListener("click", onLinkClick)
-          view.dom.addEventListener("auxclick", onLinkAuxClick)
-          view.dom.addEventListener("keydown", onEditorKeyDown)
-          view.dom.addEventListener("paste", onPaste)
-          hoverRoot.addEventListener("mouseleave", onMouseLeave)
-          hoverRoot.addEventListener("focusin", onFocusIn)
-          hoverRoot.addEventListener("focusout", onFocusOut)
-          window.addEventListener("pointerup", onPointerRelease)
-          window.addEventListener("pointercancel", onPointerRelease)
+          const listeners = new AbortController()
+          const signal = listeners.signal
+
+          view.dom.addEventListener("pointermove", onPointerMove, { signal })
+          view.dom.addEventListener("pointerdown", onPointerDown, { signal })
+          view.dom.addEventListener("click", onLinkClick, { signal })
+          view.dom.addEventListener("auxclick", onLinkAuxClick, { signal })
+          view.dom.addEventListener("keydown", onEditorKeyDown, { signal })
+          view.dom.addEventListener("paste", onPaste, { signal })
+          hoverRoot.addEventListener("mouseleave", onMouseLeave, { signal })
+          hoverRoot.addEventListener("focusin", onFocusIn, { signal })
+          hoverRoot.addEventListener("focusout", onFocusOut, { signal })
+          window.addEventListener("pointerup", onPointerRelease, { signal })
+          window.addEventListener("pointercancel", onPointerRelease, { signal })
 
           yield* Ref.set(viewRef, Option.some(view))
 
-          return {
-            view,
-            hoverRoot,
-            onPointerMove,
-            onPointerDown,
-            onPointerRelease,
-            onFocusIn,
-            onFocusOut,
-            onLinkClick,
-            onLinkAuxClick,
-            onEditorKeyDown,
-            onPaste,
-            onMouseLeave,
-            cleanupDragDrop,
-          }
+          return { view, listeners, cleanupDragDrop }
         }),
         (resource) =>
           Effect.gen(function* () {
-            resource.view.dom.removeEventListener("pointermove", resource.onPointerMove)
-            resource.view.dom.removeEventListener("pointerdown", resource.onPointerDown)
-            resource.view.dom.removeEventListener("click", resource.onLinkClick)
-            resource.view.dom.removeEventListener("auxclick", resource.onLinkAuxClick)
-            resource.view.dom.removeEventListener("keydown", resource.onEditorKeyDown)
-            resource.view.dom.removeEventListener("paste", resource.onPaste)
-            resource.hoverRoot.removeEventListener("mouseleave", resource.onMouseLeave)
-            resource.hoverRoot.removeEventListener("focusin", resource.onFocusIn)
-            resource.hoverRoot.removeEventListener("focusout", resource.onFocusOut)
-            window.removeEventListener("pointerup", resource.onPointerRelease)
-            window.removeEventListener("pointercancel", resource.onPointerRelease)
+            resource.listeners.abort()
             resource.cleanupDragDrop()
             yield* Ref.set(viewRef, Option.none())
             yield* Ref.set(containerRef, Option.none())
@@ -421,8 +371,8 @@ export const editorEngineBrowserLayer = Layer.effect(
           syncEmptyDocAttr(maybeView.value)
         }
 
-        yield* Ref.set(hoveredBlockRef, null)
-        yield* Ref.set(pointerSelectingRef, false)
+        overlayState.hoveredBlockIndex = null
+        overlayState.pointerSelecting = false
         yield* publishStateAndEvents(next, false)
 
         return
@@ -442,12 +392,12 @@ export const editorEngineBrowserLayer = Layer.effect(
           ((EditorAction.guards.InsertBlock(action) || EditorAction.guards.ApplySlashItem(action)) &&
             next.selection instanceof TextSelection)
         ) {
-          yield* Ref.set(editorFocusedRef, true)
+          overlayState.editorFocused = true
           maybeView.value.focus()
         }
       }
 
-      yield* Ref.set(hoveredBlockRef, null)
+      overlayState.hoveredBlockIndex = null
       yield* publishStateAndEvents(next, !next.doc.eq(current.doc))
     })
 
@@ -551,7 +501,7 @@ function buildBrowserSelectionEvent(
   const viewport = resolveViewportBounds(container)
   const safeTop = viewport.top + STICKY_HEADER_CLEARANCE_PX
   const marksInfo = flags.editorFocused && !flags.pointerSelecting ? inspectSelectionMarks(state, state.doc) : null
-  const slashInfo = flags.editorFocused ? detectSlashQuery(state) : null
+  const slashInfo = flags.editorFocused ? detectSlashQueryRange(state) : null
 
   const activeLinkRange =
     flags.editorFocused && !flags.pointerSelecting && marksInfo === null && slashInfo === null
@@ -560,31 +510,20 @@ function buildBrowserSelectionEvent(
 
   const selectionBlock = findActiveTopLevelBlock(state)
 
-  const resolvedBlock: ActiveTopLevelBlockInfo | null = (() => {
-    if (
-      flags.hoveredBlockIndex !== null &&
-      flags.hoveredBlockIndex >= 0 &&
-      flags.hoveredBlockIndex < state.doc.childCount
-    ) {
-      const children = state.doc.content.content
-      const targetNode = children[flags.hoveredBlockIndex]
+  const hoveredEntry =
+    flags.hoveredBlockIndex !== null ? topLevelBlockAt(state.doc, flags.hoveredBlockIndex) : null
 
-      if (targetNode) {
-        const pos = children.slice(0, flags.hoveredBlockIndex).reduce((acc, child) => acc + child.nodeSize, 0)
-
-        return {
+  const resolvedBlock: ActiveTopLevelBlockInfo | null =
+    hoveredEntry !== null && flags.hoveredBlockIndex !== null
+      ? {
           index: flags.hoveredBlockIndex,
-          pos,
-          nodeSize: targetNode.nodeSize,
-          kind: blockKindFromNode(targetNode),
+          pos: hoveredEntry.pos,
+          nodeSize: hoveredEntry.node.nodeSize,
+          kind: blockKindFromNode(hoveredEntry.node),
           blockCount: state.doc.childCount,
-          isEmpty: targetNode.content.size === 0,
+          isEmpty: hoveredEntry.node.content.size === 0,
         }
-      }
-    }
-
-    return selectionBlock
-  })()
+      : selectionBlock
 
   const bubble =
     marksInfo !== null

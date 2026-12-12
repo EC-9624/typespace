@@ -1,13 +1,11 @@
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, RenderOnce, StatefulInteractiveElement, Styled, Window,
-    div, px,
+    ParentElement, Pixels, RenderOnce, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::ClickHandler;
 use crate::theme::ThemePalette;
 use crate::theme_tokens::RADIUS_SM;
-
-type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -15,6 +13,7 @@ pub enum ButtonVariant {
     Subtle,
     Accent,
     Danger,
+    Bubble,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,6 +55,13 @@ pub fn button_colors(variant: ButtonVariant, palette: ThemePalette) -> ButtonCol
             hover_bg: palette.subtle_hover,
             hover_text: palette.danger,
         },
+        ButtonVariant::Bubble => ButtonColors {
+            bg: None,
+            border: None,
+            text: palette.bubble_ink,
+            hover_bg: palette.bubble_hover,
+            hover_text: palette.bubble_ink,
+        },
     }
 }
 
@@ -74,9 +80,10 @@ pub struct Button {
     borderless: bool,
     border_color: Option<Hsla>,
     text_color: Option<Hsla>,
+    text_size: Option<Pixels>,
     font_weight: FontWeight,
+    active: bool,
     disabled: bool,
-    stop_propagation: bool,
     on_click: Option<ClickHandler>,
     children: Vec<AnyElement>,
 }
@@ -101,9 +108,10 @@ impl Button {
             borderless: false,
             border_color: None,
             text_color: None,
+            text_size: None,
             font_weight: FontWeight::MEDIUM,
+            active: false,
             disabled: false,
-            stop_propagation: false,
             on_click: None,
             children: Vec::new(),
         }
@@ -154,18 +162,23 @@ impl Button {
         self
     }
 
+    pub fn text_size(mut self, size: Pixels) -> Self {
+        self.text_size = Some(size);
+        self
+    }
+
     pub fn font_weight(mut self, weight: FontWeight) -> Self {
         self.font_weight = weight;
         self
     }
 
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
         self
     }
 
-    pub fn stop_propagation(mut self) -> Self {
-        self.stop_propagation = true;
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -187,7 +200,21 @@ impl ParentElement for Button {
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let colors = button_colors(self.variant, self.palette);
-        let text_color = self.text_color.unwrap_or(colors.text);
+        let text_color = self.text_color.unwrap_or(if self.active && self.variant == ButtonVariant::Bubble {
+            self.palette.accent
+        } else {
+            colors.text
+        });
+        let hover_text = if self.active && self.variant == ButtonVariant::Bubble {
+            text_color
+        } else {
+            colors.hover_text
+        };
+        let bg = if self.active {
+            Some(colors.hover_bg)
+        } else {
+            colors.bg
+        };
         let border = if self.borderless {
             None
         } else {
@@ -202,9 +229,13 @@ impl RenderOnce for Button {
             .flex()
             .items_center()
             .gap(self.gap)
-            .text_xs()
             .font_weight(self.font_weight)
             .text_color(text_color);
+
+        el = match self.text_size {
+            Some(size) => el.text_size(size),
+            None => el.text_xs(),
+        };
 
         if self.full_width {
             el = el.w_full();
@@ -212,14 +243,11 @@ impl RenderOnce for Button {
         if self.justify_between {
             el = el.justify_between();
         }
-        if let Some(bg) = colors.bg {
+        if let Some(bg) = bg {
             el = el.bg(bg);
         }
         if let Some(border_color) = border {
             el = el.border_1().border_color(border_color);
-        }
-        if self.stop_propagation {
-            el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         }
 
         if self.disabled {
@@ -227,7 +255,7 @@ impl RenderOnce for Button {
         } else {
             el = el
                 .cursor_pointer()
-                .hover(move |s| s.bg(colors.hover_bg).text_color(colors.hover_text));
+                .hover(move |s| s.bg(colors.hover_bg).text_color(hover_text));
             if let Some(handler) = self.on_click {
                 el = el.on_click(move |event, window, cx| handler(event, window, cx));
             }
@@ -265,5 +293,10 @@ mod tests {
         assert_eq!(danger.bg, None);
         assert_eq!(danger.text, palette.danger);
         assert_eq!(danger.hover_text, palette.danger);
+
+        let bubble = button_colors(ButtonVariant::Bubble, palette);
+        assert_eq!(bubble.bg, None);
+        assert_eq!(bubble.text, palette.bubble_ink);
+        assert_eq!(bubble.hover_bg, palette.bubble_hover);
     }
 }

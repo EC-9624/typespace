@@ -12,7 +12,7 @@ import { createWorkspaceEventsRoutes } from "../features/workspaces/events-route
 import { WorkspaceEventsLayer } from "../features/workspaces/events-service.ts"
 import { WorkspacesGroupLive } from "../features/workspaces/handler.ts"
 
-export interface TypespaceHttpOptions {
+interface TypespaceHttpOptions {
   readonly allowedOrigins?: ReadonlyArray<string> | undefined
   readonly apiToken?: string | undefined
   readonly staticDir?: string | undefined
@@ -60,9 +60,7 @@ export function createTypespaceHttpRoutes(options: TypespaceHttpOptions = {}) {
   ).pipe(Layer.provide(HttpServer.layerServices))
 }
 
-export const TypespaceHttpRoutes = createTypespaceHttpRoutes()
-
-export const TypespaceHttpLayer = TypespaceHttpRoutes.pipe(
+export const TypespaceHttpLayer = createTypespaceHttpRoutes().pipe(
   Layer.provide(Layer.mergeAll(InMemoryMediaServiceLayer, WorkspaceEventsLayer)),
 )
 

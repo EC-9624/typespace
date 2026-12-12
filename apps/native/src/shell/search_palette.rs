@@ -27,7 +27,8 @@ pub fn build_palette_rows(shell: &AppShell, query: &str) -> Vec<PaletteRow> {
 
     for page in &shell.data.pages {
         let title = page.display_title().to_owned();
-        if !needle.is_empty() && title.to_lowercase() == needle {
+        let title_lower = title.to_lowercase();
+        if !needle.is_empty() && title_lower == needle {
             exact_match = true;
         }
         let folder = shell
@@ -36,7 +37,7 @@ pub fn build_palette_rows(shell: &AppShell, query: &str) -> Vec<PaletteRow> {
             .map(str::to_owned);
         let body = plain_text_from_doc(&page.doc);
         let matches = needle.is_empty()
-            || title.to_lowercase().contains(&needle)
+            || title_lower.contains(&needle)
             || folder
                 .as_deref()
                 .is_some_and(|f| f.to_lowercase().contains(&needle))
@@ -109,93 +110,79 @@ pub fn render_search_palette(
                         (None, true) => "Empty note".to_owned(),
                     };
 
-                    div()
-                        .id(SharedString::from(format!("sr-{idx}")))
-                        .cursor_pointer()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(RADIUS_MD))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .when(selected, |el| el.bg(palette.subtle))
-                        .hover(move |s| s.bg(palette.subtle))
-                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                            this.set_palette_index(idx, cx);
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_search_palette(window, cx);
-                            this.select_page(&pid, window, cx);
-                        }))
-                        .child(icon(Icon::File, px(14.), palette.ink_muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
+                    palette_row_container(
+                        SharedString::from(format!("sr-{idx}")),
+                        idx,
+                        selected,
+                        palette,
+                        cx,
+                    )
+                    .justify_between()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_search_palette(window, cx);
+                        this.select_page(&pid, window, cx);
+                    }))
+                    .child(icon(Icon::File, px(14.), palette.ink_muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.ink)
+                                            .truncate()
+                                            .child(title.clone()),
+                                    )
+                                    .when(*is_current, |el| {
+                                        el.child(
                                             div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette.ink)
-                                                .truncate()
-                                                .child(title.clone()),
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(palette.accent),
                                         )
-                                        .when(*is_current, |el| {
-                                            el.child(
-                                                div()
-                                                    .w(px(6.))
-                                                    .h(px(6.))
-                                                    .rounded_full()
-                                                    .bg(palette.accent),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.ink_muted)
-                                        .truncate()
-                                        .child(meta),
-                                ),
-                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.ink_muted)
+                                    .truncate()
+                                    .child(meta),
+                            ),
+                    )
                 }
                 PaletteRow::CreatePage { title } => {
                     let create_title = title.clone();
-                    div()
-                        .id(SharedString::from(format!("sr-create-{idx}")))
-                        .cursor_pointer()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(RADIUS_MD))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(selected, |el| el.bg(palette.subtle))
-                        .hover(move |s| s.bg(palette.subtle))
-                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                            this.set_palette_index(idx, cx);
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_search_palette(window, cx);
-                            this.create_page(None, create_title.clone(), window, cx);
-                        }))
-                        .child(icon(Icon::Plus, px(14.), palette.accent))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent)
-                                .child(format!("Create \"{title}\"")),
-                        )
+                    palette_row_container(
+                        SharedString::from(format!("sr-create-{idx}")),
+                        idx,
+                        selected,
+                        palette,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_search_palette(window, cx);
+                        this.create_page(None, create_title.clone(), window, cx);
+                    }))
+                    .child(icon(Icon::Plus, px(14.), palette.accent))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent)
+                            .child(format!("Create \"{title}\"")),
+                    )
                 }
             };
             list = list.child(item);
@@ -229,6 +216,29 @@ pub fn render_search_palette(
         this.close_search_palette(window, cx);
     }))
     .child(content)
+}
+
+fn palette_row_container(
+    id: SharedString,
+    idx: usize,
+    selected: bool,
+    palette: ThemePalette,
+    cx: &mut Context<AppShell>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px_3()
+        .py_2()
+        .rounded(px(RADIUS_MD))
+        .flex()
+        .items_center()
+        .gap_2()
+        .when(selected, |el| el.bg(palette.subtle))
+        .hover(move |s| s.bg(palette.subtle))
+        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+            this.set_palette_index(idx, cx);
+        }))
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

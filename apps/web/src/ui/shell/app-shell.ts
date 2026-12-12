@@ -6,6 +6,7 @@ import { Html } from "effect/ui/html"
 
 import {
   Folder,
+  type FolderId,
   Page,
   PageId,
   defaultEmptyDoc,
@@ -302,36 +303,16 @@ export const AppShell = Html.component({
     },
     CompletedSave: ($, payload) =>
       WorkspaceSaveOutcome.match(payload.outcome, {
-        LocalSaved: () => {
-          const shouldRefresh = $.model.pendingRemoteRefresh && !$.model.savePending
-
-          const next: AppModel = {
-            ...$.model,
-            saveStatus: "saved",
-            pendingRemoteRefresh: shouldRefresh ? false : $.model.pendingRemoteRefresh,
-          }
-
-          return shouldRefresh ? $.set(next).run(refreshWorkspaceCmd()) : next
-        },
+        LocalSaved: () => finishSave($),
         Synced: (synced) => {
-          const shouldRefresh = $.model.pendingRemoteRefresh && !$.model.savePending
           const withPrimary = withPageVersion($.model.pageVersions, synced.pageId, synced.draftVersion)
-          const extras = synced.updatedVersions ?? []
 
-          const nextVersions = extras.reduce(
+          const nextVersions = (synced.updatedVersions ?? []).reduce(
             (acc, entry) => withPageVersion(acc, entry.pageId, entry.version),
             withPrimary,
           )
 
-          const next: AppModel = {
-            ...$.model,
-            saveStatus: "saved",
-            conflict: null,
-            pageVersions: nextVersions,
-            pendingRemoteRefresh: shouldRefresh ? false : $.model.pendingRemoteRefresh,
-          }
-
-          return shouldRefresh ? $.set(next).run(refreshWorkspaceCmd()) : next
+          return finishSave($, { conflict: null, pageVersions: nextVersions })
         },
         Conflict: (entry) =>
           $.evolve({
@@ -372,44 +353,24 @@ export const AppShell = Html.component({
 
       if (conflict === null) return $.model
 
-      const next: AppModel = {
-        ...$.model,
+      return commitAndSave($, {
         pageVersions: withPageVersion(
           $.model.pageVersions,
           conflict.pageId,
           conflict.serverVersion,
         ),
         conflict: null,
-        saveStatus: "saving",
-        savePending: false,
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
+      })
     },
     FlushedDebouncedSave: ($) => {
       if (!$.model.savePending) return $.model
 
-      const next: AppModel = {
-        ...$.model,
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
+      return commitAndSave($, {})
     },
-    RequestedSaveNow: ($) =>
-      $.evolve({ savePending: false, saveStatus: "saving" }).run(saveWorkspaceCmd($.model)),
+    RequestedSaveNow: ($) => commitAndSave($, {}),
     // --- Workspace Chrome, Folders & Pages ---
-    ClickedToggleTheme: ($) => {
-      const next: AppModel = {
-        ...$.model,
-        theme: $.model.theme === "light" ? "dark" : "light",
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
-    },
+    ClickedToggleTheme: ($) =>
+      commitAndSave($, { theme: $.model.theme === "light" ? "dark" : "light" }),
     ClickedToggleSidebar: ($) => $.evolve({ sidebarOpen: (open) => !open }),
     ChangedViewportMode: ($, payload) =>
       $.evolve({
@@ -430,122 +391,78 @@ export const AppShell = Html.component({
         })
       }
 
-      const next: AppModel = {
-        ...$.model,
+      return commitAndSave($, {
         searchOpen: false,
         sidebarOpen: nextSidebarOpen,
         activePageId: target.id,
-        savePending: false,
-        saveStatus: "saving",
         bubble: null,
         activeLink: null,
         slash: null,
         activeBlock: null,
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
+      })
     },
-    ToggledFolder: ($, payload) => {
-      const next: AppModel = {
-        ...$.model,
+    ToggledFolder: ($, payload) =>
+      commitAndSave($, {
         folders: $.model.folders.map((folder) =>
           folder.id === payload.folderId
             ? Folder.make({ id: folder.id, name: folder.name, isOpen: !folder.isOpen })
             : folder,
         ),
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
-    },
-    CreatedFolder: ($, payload) => {
-      const folder = Folder.make({
-        id: payload.id,
-        name: payload.name,
-        isOpen: true,
-      })
-
-      const next: AppModel = {
-        ...$.model,
-        folders: [...$.model.folders, folder],
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
-    },
+      }),
+    CreatedFolder: ($, payload) =>
+      commitAndSave($, {
+        folders: [
+          ...$.model.folders,
+          Folder.make({ id: payload.id, name: payload.name, isOpen: true }),
+        ],
+      }),
     ClickedCreatePage: ($, payload) => {
-      const pageId = PageId.make(`page-${crypto.randomUUID()}`)
       const explicitTitle = payload.title?.trim() ?? ""
 
       const created = Page.make({
-        id: pageId,
+        id: PageId.make(`page-${crypto.randomUUID()}`),
         folderId: payload.folderId,
         title: explicitTitle,
         doc: defaultEmptyDoc(),
       })
 
-      const nextFolders =
-        payload.folderId !== null
-          ? $.model.folders.map((folder) =>
-              folder.id === payload.folderId
-                ? Folder.make({ id: folder.id, name: folder.name, isOpen: true })
-                : folder,
-            )
-          : $.model.folders
-
-      const next: AppModel = {
-        ...$.model,
+      const patch: Partial<AppModel> = {
         searchOpen: false,
         sidebarOpen: $.model.mobileViewport ? false : $.model.sidebarOpen,
         titleFocusSeq: explicitTitle.length === 0 ? $.model.titleFocusSeq + 1 : $.model.titleFocusSeq,
-        folders: [...nextFolders],
+        folders: openFolderIfPresent($.model.folders, payload.folderId),
         pages: [created, ...$.model.pages],
         activePageId: created.id,
         bubble: null,
         activeLink: null,
         slash: null,
         activeBlock: null,
-        savePending: false,
-        saveStatus: "saving",
       }
 
       if (explicitTitle.length > 0) {
-        return $.set(next).run(
-          saveWorkspaceCmd(next),
+        return commitAndSave(
+          $,
+          patch,
           DispatchEditorAction.make({ action: EditorAction.cases.FocusStart.make({}) }),
         )
       }
 
-      return $.set(next).run(saveWorkspaceCmd(next))
+      return commitAndSave($, patch)
     },
-    RenamedFolder: ($, payload) => {
-      const next: AppModel = {
-        ...$.model,
+    RenamedFolder: ($, payload) =>
+      commitAndSave($, {
         folders: $.model.folders.map((folder) =>
           folder.id === payload.folderId
             ? Folder.make({ id: folder.id, name: payload.name, isOpen: folder.isOpen })
             : folder,
         ),
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
-    },
-    RenamedPage: ($, payload) => {
-      const next: AppModel = {
-        ...$.model,
+      }),
+    RenamedPage: ($, payload) =>
+      commitAndSave($, {
         pages: updatePageInList($.model.pages, payload.pageId, (page) =>
           rebuildPage(page, { title: payload.title }),
         ),
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
-    },
+      }),
     DuplicatedPage: ($, payload) => {
       const source = findPageById($.model.pages, payload.pageId)
 
@@ -558,15 +475,10 @@ export const AppShell = Html.component({
         doc: source.doc,
       })
 
-      const next: AppModel = {
-        ...$.model,
+      return commitAndSave($, {
         pages: [duplicate, ...$.model.pages],
         activePageId: duplicate.id,
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
+      })
     },
     DeletedPage: ($, payload) => {
       const target = findPageById($.model.pages, payload.pageId)
@@ -601,16 +513,15 @@ export const AppShell = Html.component({
           ? fallbackPages[0]!
           : findPageById(fallbackPages, $.model.activePageId) ?? fallbackPages[0]!
 
-      const next: AppModel = {
-        ...$.model,
-        pages: [...fallbackPages],
-        activePageId: nextActivePage.id,
-        undoEntry,
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next), ScheduleUndoDismiss.make())
+      return commitAndSave(
+        $,
+        {
+          pages: [...fallbackPages],
+          activePageId: nextActivePage.id,
+          undoEntry,
+        },
+        ScheduleUndoDismiss.make(),
+      )
     },
     DeletedFolder: ($, payload) => {
       const target = $.model.folders.find((folder) => folder.id === payload.folderId)
@@ -624,84 +535,51 @@ export const AppShell = Html.component({
         activePageId: $.model.activePageId,
       })
 
-      const next: AppModel = {
-        ...$.model,
-        folders: $.model.folders.filter((folder) => folder.id !== payload.folderId),
-        pages: $.model.pages.map((page) =>
-          page.folderId === payload.folderId ? rebuildPage(page, { folderId: null }) : page,
-        ),
-        undoEntry,
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next), ScheduleUndoDismiss.make())
+      return commitAndSave(
+        $,
+        {
+          folders: $.model.folders.filter((folder) => folder.id !== payload.folderId),
+          pages: $.model.pages.map((page) =>
+            page.folderId === payload.folderId ? rebuildPage(page, { folderId: null }) : page,
+          ),
+          undoEntry,
+        },
+        ScheduleUndoDismiss.make(),
+      )
     },
-    MovedPageToFolder: ($, payload) => {
-      const next: AppModel = {
-        ...$.model,
-        folders:
-          payload.folderId !== null
-            ? $.model.folders.map((folder) =>
-                folder.id === payload.folderId
-                  ? Folder.make({ id: folder.id, name: folder.name, isOpen: true })
-                  : folder,
-              )
-            : $.model.folders,
+    MovedPageToFolder: ($, payload) =>
+      commitAndSave($, {
+        folders: openFolderIfPresent($.model.folders, payload.folderId),
         pages: updatePageInList($.model.pages, payload.pageId, (page) =>
           rebuildPage(page, { folderId: payload.folderId }),
         ),
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
-    },
+      }),
     ReorderedPage: ($, payload) => {
       const targetPage = findPageById($.model.pages, payload.targetPageId)
 
       if (!targetPage || payload.pageId === payload.targetPageId) return $.model
 
-      const targetFolderId = targetPage.folderId
-
-      const next: AppModel = {
-        ...$.model,
-        folders:
-          targetFolderId !== null
-            ? $.model.folders.map((folder) =>
-                folder.id === targetFolderId
-                  ? Folder.make({ id: folder.id, name: folder.name, isOpen: true })
-                  : folder,
-              )
-            : $.model.folders,
+      return commitAndSave($, {
+        folders: openFolderIfPresent($.model.folders, targetPage.folderId),
         pages: reorderPageInList(
           $.model.pages,
           payload.pageId,
           payload.targetPageId,
           payload.position,
         ),
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
+      })
     },
     ReorderedFolder: ($, payload) => {
       if (payload.folderId === payload.targetFolderId) return $.model
 
-      const next: AppModel = {
-        ...$.model,
+      return commitAndSave($, {
         folders: reorderFolderInList(
           $.model.folders,
           payload.folderId,
           payload.targetFolderId,
           payload.position,
         ),
-        savePending: false,
-        saveStatus: "saving",
-      }
-
-      return $.set(next).run(saveWorkspaceCmd(next))
+      })
     },
     // --- Editor Content & ProseMirror Commands ---
     ChangedPageTitle: ($, payload) => {
@@ -845,30 +723,25 @@ export const AppShell = Html.component({
       if (entry === null) return $.model
 
       const restoredPage = findPageById(entry.pages, entry.activePageId) ?? entry.pages[0]!
-      const samePageId = restoredPage.id === $.model.activePageId
 
-      const next: AppModel = {
-        ...$.model,
+      const patch: Partial<AppModel> = {
         folders: [...entry.folders],
         pages: [...entry.pages],
         activePageId: restoredPage.id,
         undoEntry: null,
-        savePending: false,
-        saveStatus: "saving",
       }
 
-      const saveCmd = saveWorkspaceCmd(next)
-
-      if (samePageId) {
-        return $.set(next).run(
-          saveCmd,
+      if (restoredPage.id === $.model.activePageId) {
+        return commitAndSave(
+          $,
+          patch,
           DispatchEditorAction.make({
             action: EditorAction.cases.LoadDoc.make({ doc: restoredPage.doc }),
           }),
         )
       }
 
-      return $.set(next).run(saveCmd)
+      return commitAndSave($, patch)
     },
     DismissedUndoToast: ($) => $.evolve({ undoEntry: null }),
     PressedEscape: ($) => {
@@ -879,6 +752,47 @@ export const AppShell = Html.component({
   },
   view: (h, model) => renderAppShellView(h, model, h.children),
 })
+
+type AppStep = Component.Step<AppModel, typeof AppMessage.Type, never, never, {}>
+
+function commitAndSave<
+  const C extends ReadonlyArray<Command.Command<typeof AppMessage.Type | Component.Noop, unknown>>,
+>($: AppStep, patch: Partial<AppModel>, ...extraCmds: C) {
+  const next: AppModel = {
+    ...$.model,
+    ...patch,
+    savePending: false,
+    saveStatus: "saving",
+  }
+
+  return $.set(next).run(saveWorkspaceCmd(next), ...extraCmds)
+}
+
+function finishSave($: AppStep, patch: Partial<AppModel> = {}) {
+  const shouldRefresh = $.model.pendingRemoteRefresh && !$.model.savePending
+
+  const next: AppModel = {
+    ...$.model,
+    ...patch,
+    saveStatus: "saved",
+    pendingRemoteRefresh: shouldRefresh ? false : $.model.pendingRemoteRefresh,
+  }
+
+  return shouldRefresh ? $.set(next).run(refreshWorkspaceCmd()) : next
+}
+
+function openFolderIfPresent(
+  folders: ReadonlyArray<Folder>,
+  folderId: FolderId | null,
+): ReadonlyArray<Folder> {
+  if (folderId === null) return folders
+
+  return folders.map((folder) =>
+    folder.id === folderId
+      ? Folder.make({ id: folder.id, name: folder.name, isOpen: true })
+      : folder,
+  )
+}
 
 function hasPendingLocalEdit(model: AppModel): boolean {
   return model.savePending || model.saveStatus === "saving" || model.conflict !== null

@@ -11,7 +11,7 @@ use crate::editor::blocks::{BlockKind, BlockRow};
 use crate::editor::image_view::{ImageBlockProps, render_image_block};
 use crate::editor::media::ImageResizeState;
 use crate::editor::{BlockLayoutEntry, InlineInput, LayoutCache, ProseEditor, RowBoundsCache};
-use typespace_ui::{Icon, ThemePalette, icon};
+use typespace_ui::{Icon, ThemePalette, icon, icon_button};
 
 /// Payload carried by GPUI drag-and-drop when reordering a block via its `⋮⋮` handle.
 #[derive(Clone, Debug)]
@@ -110,21 +110,14 @@ pub fn render_gliding_gutter(
         .justify_end()
         .gap_0p5()
         .child(
-            div()
-                .id("gutter-add-btn")
-                .cursor_pointer()
-                .w(px(18.))
-                .h(px(20.))
-                .rounded_md()
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(move |s| s.bg(palette.subtle_hover))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            icon_button("gutter-add-btn", Icon::Plus, palette)
+                .size(px(18.))
+                .icon_size(px(12.))
+                .muted(true)
+                .stop_propagation()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.insert_slash_below(row_index, window, cx);
-                }))
-                .child(icon(Icon::Plus, px(12.), palette.ink_muted)),
+                })),
         )
         .child(
             div()

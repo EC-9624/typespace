@@ -1,9 +1,13 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Fiber, Stream } from "effect"
-import { TestClock } from "effect/testing"
+import { HttpServerRequest } from "effect/http"
 import { WorkspaceId, defaultWorkspaceId } from "@typespace/shared/domain/document"
-import { WorkspaceChangeEvent } from "@typespace/shared/api/contracts"
-import { WorkspaceEventsLayer, WorkspaceEventsService } from "./events-service.ts"
+import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "@typespace/shared/api/contracts"
+import {
+  WorkspaceEventsLayer,
+  WorkspaceEventsService,
+  publishRequestChange,
+} from "./events-service.ts"
 
 const secondaryWorkspaceId = WorkspaceId.make("ws-secondary")
 
@@ -104,22 +108,82 @@ describe("WorkspaceEventsLayer", () => {
     ).pipe(Effect.provide(WorkspaceEventsLayer)),
   )
 
-  it.effect("supports unscoped Stream consumption via subscribe", () =>
+})
+
+describe("publishRequestChange", () => {
+  it.effect("publishes a workspace change with the trimmed client id header", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const events = yield* WorkspaceEventsService
-        const event = makeEvent(defaultWorkspaceId, "page-stream")
+        const stream = yield* events.subscribeScoped(defaultWorkspaceId)
 
-        const collector = yield* events
-          .subscribe(defaultWorkspaceId)
-          .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
+        const collector = yield* stream.pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped,
+        )
 
-        yield* events.publish(event).pipe(Effect.delay("10 millis"), Effect.forkScoped)
-        yield* TestClock.adjust("10 millis")
+        const request = HttpServerRequest.fromWeb(
+          new Request("http://localhost/api/pages", {
+            method: "POST",
+            headers: { [CLIENT_ID_HEADER]: "  web-tab-1  " },
+          }),
+        )
+
+        yield* publishRequestChange(events, {
+          type: "page_created",
+          workspaceId: defaultWorkspaceId,
+          entityId: "page-1",
+          version: 1,
+          timestamp: "2026-12-12T16:00:00.000Z",
+        }).pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request))
 
         const received = yield* Fiber.join(collector)
 
-        expect(received).toEqual([event])
+        expect(received).toEqual([
+          WorkspaceChangeEvent.make({
+            type: "page_created",
+            workspaceId: defaultWorkspaceId,
+            entityId: "page-1",
+            version: 1,
+            clientId: "web-tab-1",
+            timestamp: "2026-12-12T16:00:00.000Z",
+          }),
+        ])
+      }),
+    ).pipe(Effect.provide(WorkspaceEventsLayer)),
+  )
+
+  it.effect("normalizes missing or blank client id headers to null", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* WorkspaceEventsService
+        const stream = yield* events.subscribeScoped(defaultWorkspaceId)
+
+        const collector = yield* stream.pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped,
+        )
+
+        const request = HttpServerRequest.fromWeb(
+          new Request("http://localhost/api/pages", {
+            method: "POST",
+            headers: { [CLIENT_ID_HEADER]: "   " },
+          }),
+        )
+
+        yield* publishRequestChange(events, {
+          type: "folder_deleted",
+          workspaceId: defaultWorkspaceId,
+          entityId: "folder-1",
+          version: null,
+          timestamp: "2026-12-12T16:00:00.000Z",
+        }).pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request))
+
+        const received = yield* Fiber.join(collector)
+
+        expect(received[0]?.clientId).toBeNull()
       }),
     ).pipe(Effect.provide(WorkspaceEventsLayer)),
   )

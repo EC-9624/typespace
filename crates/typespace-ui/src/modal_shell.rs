@@ -18,7 +18,6 @@ pub struct ModalShell {
     backdrop_id: ElementId,
     card_id: ElementId,
     width: Pixels,
-    top_offset: Pixels,
     palette: ThemePalette,
     on_dismiss: Option<DismissHandler>,
     children: Vec<AnyElement>,
@@ -45,16 +44,10 @@ impl ModalShell {
             backdrop_id: backdrop_id.into(),
             card_id: card_id.into(),
             width,
-            top_offset: px(88.),
             palette,
             on_dismiss: None,
             children: Vec::new(),
         }
-    }
-
-    pub fn top_offset(mut self, offset: Pixels) -> Self {
-        self.top_offset = offset;
-        self
     }
 
     pub fn on_dismiss(
@@ -82,7 +75,7 @@ impl RenderOnce for ModalShell {
             .flex()
             .items_start()
             .justify_center()
-            .pt(self.top_offset);
+            .pt(px(88.));
 
         if let Some(on_dismiss) = self.on_dismiss {
             backdrop = backdrop.on_mouse_down(MouseButton::Left, move |event, window, cx| {

@@ -222,14 +222,9 @@ export function handleModalTabKey(event: KeyNavEvent, container: FocusableNode):
 }
 
 export function handleMenuArrowKeys(event: KeyNavEvent, menu: FocusableNode): void {
-  if (
-    event.key !== "ArrowDown" &&
-    event.key !== "ArrowUp" &&
-    event.key !== "Home" &&
-    event.key !== "End"
-  ) {
-    return
-  }
+  const step = resolveCyclicStep(event.key, "ArrowUp", "ArrowDown")
+
+  if (step === null) return
 
   const items = getMenuItems(menu)
 
@@ -240,40 +235,13 @@ export function handleMenuArrowKeys(event: KeyNavEvent, menu: FocusableNode): vo
 
   event.preventDefault()
   event.stopPropagation()
-
-  if (event.key === "Home") {
-    focusElement(items[0]!)
-
-    return
-  }
-
-  if (event.key === "End") {
-    focusElement(items[items.length - 1]!)
-
-    return
-  }
-
-  const delta = event.key === "ArrowDown" ? 1 : -1
-
-  const nextIndex =
-    currentIndex === -1
-      ? delta > 0
-        ? 0
-        : items.length - 1
-      : (currentIndex + delta + items.length) % items.length
-
-  focusElement(items[nextIndex]!)
+  focusElement(pickCyclicItem(items, currentIndex, step))
 }
 
 export function handleToolbarArrowKeys(event: KeyNavEvent, toolbar: FocusableNode): void {
-  if (
-    event.key !== "ArrowRight" &&
-    event.key !== "ArrowLeft" &&
-    event.key !== "Home" &&
-    event.key !== "End"
-  ) {
-    return
-  }
+  const step = resolveCyclicStep(event.key, "ArrowLeft", "ArrowRight")
+
+  if (step === null) return
 
   const buttons = getToolbarButtons(toolbar)
 
@@ -286,23 +254,44 @@ export function handleToolbarArrowKeys(event: KeyNavEvent, toolbar: FocusableNod
 
   event.preventDefault()
 
-  const target = resolveToolbarTarget(event.key, buttons, currentIndex)
+  const target = pickCyclicItem(buttons, currentIndex, step)
   syncToolbarTabIndexes(toolbar, target)
   focusElement(target)
 }
 
-function resolveToolbarTarget(
+function resolveCyclicStep(
   key: string,
-  buttons: ReadonlyArray<FocusableNode>,
+  prevKey: string,
+  nextKey: string,
+): "first" | "last" | -1 | 1 | null {
+  if (key === "Home") return "first"
+
+  if (key === "End") return "last"
+
+  if (key === nextKey) return 1
+
+  if (key === prevKey) return -1
+
+  return null
+}
+
+function pickCyclicItem(
+  items: ReadonlyArray<FocusableNode>,
   currentIndex: number,
+  step: "first" | "last" | -1 | 1,
 ): FocusableNode {
-  if (key === "Home") return buttons[0]!
+  if (step === "first") return items[0]!
 
-  if (key === "End") return buttons[buttons.length - 1]!
+  if (step === "last") return items[items.length - 1]!
 
-  const delta = key === "ArrowRight" ? 1 : -1
+  const nextIndex =
+    currentIndex === -1
+      ? step > 0
+        ? 0
+        : items.length - 1
+      : (currentIndex + step + items.length) % items.length
 
-  return buttons[(currentIndex + delta + buttons.length) % buttons.length]!
+  return items[nextIndex]!
 }
 
 function captureActiveElement(): FocusableNode | null {
@@ -332,14 +321,12 @@ function restoreFocusElement(previous: FocusableNode | null): void {
 }
 
 function restoreFocusIfNeeded(container: FocusableNode, previous: FocusableNode | null): void {
-  if (typeof document === "undefined" || previous === null) return
-
-  if ("isConnected" in previous && previous.isConnected === false) return
+  if (typeof document === "undefined") return
 
   const active = document.activeElement
 
   if (active === null || active === document.body || container.contains(active)) {
-    focusElement(previous)
+    restoreFocusElement(previous)
   }
 }
 

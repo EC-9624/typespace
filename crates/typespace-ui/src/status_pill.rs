@@ -54,11 +54,6 @@ impl StatusPill {
         }
     }
 
-    pub fn icon(mut self, kind: Icon) -> Self {
-        self.leading = Some(kind);
-        self
-    }
-
     pub fn maybe_icon(mut self, kind: Option<Icon>) -> Self {
         self.leading = kind;
         self

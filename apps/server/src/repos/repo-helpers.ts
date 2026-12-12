@@ -1,4 +1,4 @@
-import { Data } from "effect"
+import { Data, Effect } from "effect"
 import {
   PageId,
   TypespaceDoc,
@@ -10,7 +10,11 @@ import {
   PageMeta,
   type PageRecord,
 } from "@typespace/shared/api/contracts"
-import { WorkspaceStorageError } from "@typespace/shared/domain/workspace"
+import {
+  PageNotFoundError,
+  VersionConflictError,
+  WorkspaceStorageError,
+} from "@typespace/shared/domain/workspace"
 import type { RepoSavePageResult } from "../services.ts"
 
 export type SaveOutcome = Data.TaggedEnum<{
@@ -21,8 +25,34 @@ export type SaveOutcome = Data.TaggedEnum<{
 
 export const SaveOutcome = Data.taggedEnum<SaveOutcome>()
 
-export function toStorageError(operation: string, cause: unknown): WorkspaceStorageError {
-  return new WorkspaceStorageError({ operation, cause })
+export function tryStorage<A>(
+  operation: string,
+  fn: () => A,
+): Effect.Effect<A, WorkspaceStorageError> {
+  return Effect.try({
+    try: fn,
+    catch: (cause) => new WorkspaceStorageError({ operation, cause }),
+  })
+}
+
+export function resolveSaveOutcome(
+  id: PageId,
+  expectedVersion: number,
+  outcome: SaveOutcome,
+): Effect.Effect<RepoSavePageResult, PageNotFoundError | VersionConflictError> {
+  return SaveOutcome.$match(outcome, {
+    Saved: (saved) => Effect.succeed(saved.result),
+    NotFound: () => Effect.fail(new PageNotFoundError({ pageId: id })),
+    Conflict: (conflict) =>
+      Effect.fail(
+        new VersionConflictError({
+          pageId: id,
+          expectedVersion,
+          serverVersion: conflict.serverVersion,
+          serverDoc: conflict.serverDoc,
+        }),
+      ),
+  })
 }
 
 export function normalizePageCreation(input: CreatePageInput) {

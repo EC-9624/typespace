@@ -23,12 +23,6 @@ function sanitizeUrl(raw: string | undefined): string {
     .join("")
     .toLowerCase()
 
-  if (normalized.startsWith("javascript:")) return ""
-
-  if (normalized.startsWith("vbscript:")) return ""
-
-  if (normalized.startsWith("data:text/html")) return ""
-
   if (
     normalized.startsWith("http://") ||
     normalized.startsWith("https://") ||

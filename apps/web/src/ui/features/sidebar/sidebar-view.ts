@@ -330,20 +330,43 @@ function computeDropPosition(y: number, height: number): DropPosition {
   return y < height / 2 ? "before" : "after"
 }
 
-function isFolderMenuOpen(openMenu: SidebarTarget | null, folderId: FolderId): boolean {
-  return openMenu !== null && openMenu.kind === "folder" && openMenu.id === folderId
+function isTarget(target: SidebarTarget | null, kind: SidebarTarget["kind"], id: string): boolean {
+  return target !== null && target.kind === kind && target.id === id
 }
 
-function isPageMenuOpen(openMenu: SidebarTarget | null, pageId: PageId): boolean {
-  return openMenu !== null && openMenu.kind === "page" && openMenu.id === pageId
-}
+function renderMoreMenuTrigger(
+  h: Html.H<typeof SidebarMessage.Type>,
+  args: {
+    readonly target: SidebarTarget
+    readonly label: string
+    readonly menuOpen: boolean
+    readonly dimWhenIdle?: boolean
+  },
+) {
+  const visibilityClass = args.menuOpen
+    ? "opacity-100"
+    : args.dimWhenIdle
+      ? "opacity-65 group-hover:opacity-100 focus:opacity-100"
+      : "opacity-0 group-hover:opacity-100 focus:opacity-100"
 
-function isRenamingFolder(renaming: SidebarTarget | null, folderId: FolderId): boolean {
-  return renaming !== null && renaming.kind === "folder" && renaming.id === folderId
-}
-
-function isRenamingPage(renaming: SidebarTarget | null, pageId: PageId): boolean {
-  return renaming !== null && renaming.kind === "page" && renaming.id === pageId
+  return iconButton(h, {
+    icon: "more",
+    label: args.label,
+    size: "sm",
+    tone: "muted",
+    className: `mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 ${visibilityClass}`,
+    onClick: () => SidebarMessage.ToggledMenu({ target: args.menuOpen ? null : args.target }),
+  })
+    .attr("aria-haspopup", "menu")
+    .attr("aria-expanded", args.menuOpen ? "true" : "false")
+    .on(
+      "keydown",
+      (payload) =>
+        !args.menuOpen && payload.key === "ArrowDown"
+          ? SidebarMessage.ToggledMenu({ target: args.target })
+          : undefined,
+      { preventDefault: true },
+    )
 }
 
 function renderDropIndicatorLine(h: Html.H<typeof SidebarMessage.Type>, position: DropPosition) {
@@ -398,9 +421,9 @@ function renderPageRow(
 ) {
   const displayTitle = page.title.trim().length > 0 ? page.title : "Untitled"
   const active = page.id === activePageId
-  const menuOpen = isPageMenuOpen(openMenu, page.id)
+  const menuOpen = isTarget(openMenu, "page", page.id)
   const copied = model.copiedPageId === page.id
-  const isDraggingSelf = model.dragging?.kind === "page" && model.dragging.id === page.id
+  const isDraggingSelf = isTarget(model.dragging, "page", page.id)
 
   const dropPosition =
     model.dragOverTarget?.kind === "page" && model.dragOverTarget.pageId === page.id
@@ -411,7 +434,7 @@ function renderPageRow(
   const prevSibling = siblingIndex > 0 ? siblings[siblingIndex - 1] : undefined
   const nextSibling = siblingIndex >= 0 ? siblings[siblingIndex + 1] : undefined
 
-  if (isRenamingPage(model.renaming, page.id)) {
+  if (isTarget(model.renaming, "page", page.id)) {
     return h.div
       .key(page.id)
       .class("px-1 py-0.5")
@@ -474,30 +497,12 @@ function renderPageRow(
           h.span.class("text-[var(--ed-ink-muted)] shrink-0").children(renderIcon(h, "file")),
           h.span.class("truncate").children(displayTitle),
         ),
-      iconButton(h, {
-        icon: "more",
+      renderMoreMenuTrigger(h, {
+        target: { kind: "page", id: page.id },
         label: `Page actions for ${displayTitle}`,
-        size: "sm",
-        tone: "muted",
-        className:
-          menuOpen
-            ? "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-100"
-            : active
-              ? "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-65 group-hover:opacity-100 focus:opacity-100"
-              : "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-0 group-hover:opacity-100 focus:opacity-100",
-        onClick: () =>
-          SidebarMessage.ToggledMenu({ target: menuOpen ? null : { kind: "page", id: page.id } }),
-      })
-        .attr("aria-haspopup", "menu")
-        .attr("aria-expanded", menuOpen ? "true" : "false")
-        .on(
-          "keydown",
-          (payload) =>
-            !menuOpen && payload.key === "ArrowDown"
-              ? SidebarMessage.ToggledMenu({ target: { kind: "page", id: page.id } })
-              : undefined,
-          { preventDefault: true },
-        ),
+        menuOpen,
+        dimWhenIdle: active,
+      }),
       menuOpen &&
         popoverSurface(h, {
           role: "menu",
@@ -616,8 +621,8 @@ function renderFolderSection(
   mime: SidebarDragMime,
   isLastSection: boolean,
 ) {
-  const menuOpen = isFolderMenuOpen(openMenu, folder.id)
-  const isDraggingSelf = model.dragging?.kind === "folder" && model.dragging.id === folder.id
+  const menuOpen = isTarget(openMenu, "folder", folder.id)
+  const isDraggingSelf = isTarget(model.dragging, "folder", folder.id)
 
   const isDragOverFolder =
     model.dragOverTarget?.kind === "folder-drop" && model.dragOverTarget.folderId === folder.id
@@ -707,7 +712,7 @@ function renderFolderSection(
     })
     .children(
       folderSlotPosition !== null && renderDropIndicatorLine(h, folderSlotPosition),
-      isRenamingFolder(model.renaming, folder.id)
+      isTarget(model.renaming, "folder", folder.id)
         ? h.div.class("px-1 py-0.5").children(renderRenameInput(h, `Rename ${folder.name}`, model.renameDraft))
         : h.div
             .class("group relative flex items-center gap-0.5 rounded-md hover:bg-[var(--ed-subtle-hover)] transition-colors")
@@ -734,27 +739,11 @@ function renderFolderSection(
                   ),
                   h.span.class("truncate").children(folder.name),
                 ),
-              iconButton(h, {
-                icon: "more",
+              renderMoreMenuTrigger(h, {
+                target: { kind: "folder", id: folder.id },
                 label: `Folder actions for ${folder.name}`,
-                size: "sm",
-                tone: "muted",
-                className: menuOpen
-                  ? "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-100"
-                  : "mr-0.5 transition-opacity [@media(hover:none)]:opacity-100 opacity-0 group-hover:opacity-100 focus:opacity-100",
-                onClick: () =>
-                  SidebarMessage.ToggledMenu({ target: menuOpen ? null : { kind: "folder", id: folder.id } }),
-              })
-                .attr("aria-haspopup", "menu")
-                .attr("aria-expanded", menuOpen ? "true" : "false")
-                .on(
-                  "keydown",
-                  (payload) =>
-                    !menuOpen && payload.key === "ArrowDown"
-                      ? SidebarMessage.ToggledMenu({ target: { kind: "folder", id: folder.id } })
-                      : undefined,
-                  { preventDefault: true },
-                ),
+                menuOpen,
+              }),
               menuOpen &&
                 popoverSurface(h, {
                   role: "menu",

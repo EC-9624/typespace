@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Option, Queue, Ref, Schema, Stream } from "effect"
+import { Context, Effect, Layer, Option, Queue, Schema, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "@typespace/shared/api/contracts"
 import { type WorkspaceId, defaultWorkspaceId } from "@typespace/shared/domain/document"
@@ -94,13 +94,13 @@ export function parseSseChunk(
     if (line.startsWith(":")) return
 
     if (line.startsWith("event:")) {
-      mutable.eventName = stripLeadingSpace(line.slice("event:".length))
+      mutable.eventName = line.slice("event:".length).replace(/^ /, "")
 
       return
     }
 
     if (line.startsWith("data:")) {
-      mutable.dataLines.push(stripLeadingSpace(line.slice("data:".length)))
+      mutable.dataLines.push(line.slice("data:".length).replace(/^ /, ""))
     }
   })
 
@@ -130,7 +130,7 @@ export function httpWorkspaceEventsLayer(
   const initialDelayMs = options.initialReconnectDelayMs ?? DEFAULT_INITIAL_RECONNECT_DELAY_MS
   const maxDelayMs = options.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_DELAY_MS
   const offlineThreshold = options.offlineThreshold ?? DEFAULT_OFFLINE_THRESHOLD
-  const eventsUrl = buildEventsUrl(options.baseUrl, workspaceId)
+  const eventsUrl = `${options.baseUrl.replace(/\/+$/, "")}/api/workspaces/${encodeURIComponent(workspaceId)}/events`
 
   return Layer.effect(
     WorkspaceEventsClient,
@@ -140,76 +140,7 @@ export function httpWorkspaceEventsLayer(
       const stream: Stream.Stream<WorkspaceEvent> = Stream.unwrap(
         Effect.gen(function* () {
           const queue = yield* Queue.unbounded<WorkspaceEvent>()
-          const failureCountRef = yield* Ref.make(0)
-
-          const markConnectedIfNeeded = (connectedRef: Ref.Ref<boolean>) =>
-            Effect.gen(function* () {
-              const alreadyConnected = yield* Ref.getAndSet(connectedRef, true)
-
-              if (alreadyConnected) return
-
-              yield* Ref.set(failureCountRef, 0)
-              yield* Queue.offer(queue, WorkspaceEvent.cases.Connected.make({}))
-            })
-
-          const handleFrame = (frame: SseFrame, connectedRef: Ref.Ref<boolean>) =>
-            Effect.gen(function* () {
-              if (frame.event === "connected") {
-                yield* markConnectedIfNeeded(connectedRef)
-
-                return
-              }
-
-              if (frame.event !== "workspace_change") return
-
-              const decoded = decodeWorkspaceChangeEvent(frame.data)
-
-              if (Option.isNone(decoded)) return
-
-              yield* markConnectedIfNeeded(connectedRef)
-
-              if (decoded.value.clientId === selfClientId) return
-
-              yield* Queue.offer(
-                queue,
-                WorkspaceEvent.cases.RemoteChange.make({ event: decoded.value }),
-              )
-            })
-
-          const handleText = (
-            text: string,
-            stateRef: Ref.Ref<SseParserState>,
-            connectedRef: Ref.Ref<boolean>,
-          ) =>
-            Effect.gen(function* () {
-              if (text.length === 0) return
-
-              const prevState = yield* Ref.get(stateRef)
-              const parsed = parseSseChunk(text, prevState)
-              yield* Ref.set(stateRef, parsed.state)
-              yield* Effect.forEach(parsed.frames, (frame) => handleFrame(frame, connectedRef))
-            })
-
-          const readAllChunks = (
-            reader: ReadableStreamDefaultReader<Uint8Array>,
-            decoder: TextDecoder,
-            stateRef: Ref.Ref<SseParserState>,
-            connectedRef: Ref.Ref<boolean>,
-          ): Effect.Effect<void> =>
-            Effect.tryPromise(() => reader.read()).pipe(
-              Effect.flatMap((result) => {
-                if (result.done) {
-                  return handleText(decoder.decode(), stateRef, connectedRef)
-                }
-
-                const text = decoder.decode(result.value, { stream: true })
-
-                return handleText(text, stateRef, connectedRef).pipe(
-                  Effect.andThen(() => readAllChunks(reader, decoder, stateRef, connectedRef)),
-                )
-              }),
-              Effect.ignore,
-            )
+          const loopState = { failures: 0 }
 
           const runSingleConnection: Effect.Effect<void> = Effect.acquireUseRelease(
             Effect.sync(() => new AbortController()),
@@ -224,13 +155,69 @@ export function httpWorkspaceEventsLayer(
                 if (!response.ok || response.body === null) return
 
                 const body = response.body
-                const stateRef = yield* Ref.make<SseParserState>(emptyParserState)
-                const connectedRef = yield* Ref.make(false)
                 const decoder = new TextDecoder()
+                const conn = { parser: emptyParserState, connected: false }
+
+                const markConnectedIfNeeded = Effect.gen(function* () {
+                  if (conn.connected) return
+
+                  conn.connected = true
+                  loopState.failures = 0
+                  yield* Queue.offer(queue, WorkspaceEvent.cases.Connected.make({}))
+                })
+
+                const handleFrame = (frame: SseFrame) =>
+                  Effect.gen(function* () {
+                    if (frame.event === "connected") {
+                      yield* markConnectedIfNeeded
+
+                      return
+                    }
+
+                    if (frame.event !== "workspace_change") return
+
+                    const decoded = decodeWorkspaceChangeEvent(frame.data)
+
+                    if (Option.isNone(decoded)) return
+
+                    yield* markConnectedIfNeeded
+
+                    if (decoded.value.clientId === selfClientId) return
+
+                    yield* Queue.offer(
+                      queue,
+                      WorkspaceEvent.cases.RemoteChange.make({ event: decoded.value }),
+                    )
+                  })
+
+                const handleText = (text: string) =>
+                  Effect.gen(function* () {
+                    if (text.length === 0) return
+
+                    const parsed = parseSseChunk(text, conn.parser)
+                    conn.parser = parsed.state
+                    yield* Effect.forEach(parsed.frames, handleFrame)
+                  })
+
+                const readAllChunks = (
+                  reader: ReadableStreamDefaultReader<Uint8Array>,
+                ): Effect.Effect<void> =>
+                  Effect.tryPromise(() => reader.read()).pipe(
+                    Effect.flatMap((result) => {
+                      if (result.done) {
+                        return handleText(decoder.decode())
+                      }
+
+                      return handleText(decoder.decode(result.value, { stream: true })).pipe(
+                        Effect.andThen(() => readAllChunks(reader)),
+                      )
+                    }),
+                    Effect.ignore,
+                  )
 
                 yield* Effect.acquireUseRelease(
                   Effect.sync(() => body.getReader()),
-                  (reader) => readAllChunks(reader, decoder, stateRef, connectedRef),
+                  readAllChunks,
                   (reader) => Effect.tryPromise(() => reader.cancel()).pipe(Effect.ignore),
                 )
               }).pipe(Effect.ignore),
@@ -243,16 +230,16 @@ export function httpWorkspaceEventsLayer(
           const connectLoop: Effect.Effect<void> = Effect.gen(function* () {
             yield* runSingleConnection
 
-            const failures = yield* Ref.updateAndGet(failureCountRef, (count) => count + 1)
+            loopState.failures += 1
 
             const statusEvent =
-              failures >= offlineThreshold
+              loopState.failures >= offlineThreshold
                 ? WorkspaceEvent.cases.Offline.make({})
                 : WorkspaceEvent.cases.Reconnecting.make({})
 
             yield* Queue.offer(queue, statusEvent)
 
-            const delayMs = computeReconnectDelayMs(failures, initialDelayMs, maxDelayMs)
+            const delayMs = computeReconnectDelayMs(loopState.failures, initialDelayMs, maxDelayMs)
             yield* Effect.sleep(`${delayMs} millis`)
           }).pipe(Effect.forever)
 
@@ -265,16 +252,6 @@ export function httpWorkspaceEventsLayer(
       return WorkspaceEventsClient.of({ stream })
     }),
   )
-}
-
-function stripLeadingSpace(value: string): string {
-  return value.startsWith(" ") ? value.slice(1) : value
-}
-
-function buildEventsUrl(baseUrl: string, workspaceId: WorkspaceId): string {
-  const normalizedBase = baseUrl.replace(/\/+$/, "")
-
-  return `${normalizedBase}/api/workspaces/${encodeURIComponent(workspaceId)}/events`
 }
 
 function buildRequestHeaders(selfClientId: string, token: string): Headers {

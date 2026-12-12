@@ -51,7 +51,11 @@ impl From<std::io::Error> for SaveError {
     }
 }
 
-const PAGE_SORT_ORDER_STEP: i64 = 1024;
+pub const SORT_ORDER_STEP: i64 = 1024;
+
+fn next_sort_order(orders: impl Iterator<Item = i64>) -> i64 {
+    orders.max().map_or(0, |m| m + SORT_ORDER_STEP)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropPosition {
@@ -186,14 +190,26 @@ impl WorkspaceData {
         false
     }
 
+    /// Opens `folder_id` if collapsed. Returns `Ok(opened)` when found (or `None`),
+    /// or `Err(())` when a `Some` folder ID does not exist.
+    fn open_folder_if_collapsed(&mut self, folder_id: Option<&str>) -> Result<bool, ()> {
+        let Some(fid) = folder_id else {
+            return Ok(false);
+        };
+        let Some(folder) = self.folders.iter_mut().find(|f| f.id == fid) else {
+            return Err(());
+        };
+        if folder.is_open {
+            Ok(false)
+        } else {
+            folder.is_open = true;
+            Ok(true)
+        }
+    }
+
     pub fn create_folder(&mut self) -> &Folder {
         let count = self.folders.len() + 1;
-        let next_order = self
-            .folders
-            .iter()
-            .map(|f| f.sort_order)
-            .max()
-            .map_or(0, |m| m + 1024);
+        let next_order = next_sort_order(self.folders.iter().map(|f| f.sort_order));
         self.folders.push(Folder {
             id: next_id("fld"),
             name: format!("Folder {count}"),
@@ -204,17 +220,8 @@ impl WorkspaceData {
     }
 
     pub fn create_page(&mut self, folder_id: Option<String>, title: String) -> &Page {
-        if let Some(fid) = &folder_id
-            && let Some(folder) = self.folders.iter_mut().find(|f| &f.id == fid)
-        {
-            folder.is_open = true;
-        }
-        let next_order = self
-            .pages
-            .iter()
-            .map(|p| p.sort_order)
-            .max()
-            .map_or(0, |m| m + 1024);
+        let _ = self.open_folder_if_collapsed(folder_id.as_deref());
+        let next_order = next_sort_order(self.pages.iter().map(|p| p.sort_order));
         let page = Page {
             id: next_id("page"),
             folder_id,
@@ -240,12 +247,7 @@ impl WorkspaceData {
 
     pub fn duplicate_page(&mut self, page_id: &str) -> Option<String> {
         let orig = self.pages.iter().find(|p| p.id == page_id)?.clone();
-        let next_order = self
-            .pages
-            .iter()
-            .map(|p| p.sort_order)
-            .max()
-            .map_or(0, |m| m + 1024);
+        let next_order = next_sort_order(self.pages.iter().map(|p| p.sort_order));
         let copy = Page {
             id: next_id("page"),
             folder_id: orig.folder_id,
@@ -266,7 +268,7 @@ impl WorkspaceData {
 
     fn reindex_page_sort_orders(&mut self) {
         for (idx, page) in self.pages.iter_mut().enumerate() {
-            page.sort_order = (idx as i64) * PAGE_SORT_ORDER_STEP;
+            page.sort_order = (idx as i64) * SORT_ORDER_STEP;
         }
     }
 
@@ -275,16 +277,9 @@ impl WorkspaceData {
             return false;
         };
 
-        let mut folder_opened = false;
-        if let Some(fid) = &folder_id {
-            let Some(folder) = self.folders.iter_mut().find(|f| &f.id == fid) else {
-                return false;
-            };
-            if !folder.is_open {
-                folder.is_open = true;
-                folder_opened = true;
-            }
-        }
+        let Ok(folder_opened) = self.open_folder_if_collapsed(folder_id.as_deref()) else {
+            return false;
+        };
 
         if self.pages[from_idx].folder_id == folder_id {
             return folder_opened;
@@ -319,62 +314,44 @@ impl WorkspaceData {
         let Some(source_idx) = self.pages.iter().position(|p| p.id == page_id) else {
             return false;
         };
-        let Some(target_folder_id) = self
-            .pages
-            .iter()
-            .find(|p| p.id == target_page_id)
-            .map(|p| p.folder_id.clone())
-        else {
+        let Some(target_orig_idx) = self.pages.iter().position(|p| p.id == target_page_id) else {
             return false;
         };
-
+        let target_folder_id = self.pages[target_orig_idx].folder_id.clone();
         let same_folder = self.pages[source_idx].folder_id == target_folder_id;
-        let siblings_before: Vec<String> = self
-            .pages
-            .iter()
-            .filter(|p| p.folder_id == target_folder_id)
-            .map(|p| p.id.clone())
-            .collect();
+        let folder_opened = self
+            .open_folder_if_collapsed(target_folder_id.as_deref())
+            .unwrap_or(false);
+
+        if same_folder && !folder_opened {
+            let already_in_place = match position {
+                DropPosition::Before => self.pages[..target_orig_idx]
+                    .iter()
+                    .rev()
+                    .find(|p| p.folder_id == target_folder_id)
+                    .is_some_and(|p| p.id == page_id),
+                DropPosition::After => self.pages[target_orig_idx + 1..]
+                    .iter()
+                    .find(|p| p.folder_id == target_folder_id)
+                    .is_some_and(|p| p.id == page_id),
+            };
+            if already_in_place {
+                return false;
+            }
+        }
 
         let mut moved = self.pages.remove(source_idx);
         let Some(target_idx) = self.pages.iter().position(|p| p.id == target_page_id) else {
             self.pages.insert(source_idx, moved);
             return false;
         };
-
         let insert_idx = match position {
             DropPosition::Before => target_idx,
             DropPosition::After => target_idx + 1,
         };
-
-        let mut folder_opened = false;
-        if let Some(fid) = &target_folder_id
-            && let Some(folder) = self.folders.iter_mut().find(|f| &f.id == fid)
-            && !folder.is_open
-        {
-            folder.is_open = true;
-            folder_opened = true;
-        }
-
-        let prev_folder = moved.folder_id.clone();
-        moved.folder_id = target_folder_id.clone();
+        moved.folder_id = target_folder_id;
+        moved.updated_at = now_millis();
         self.pages.insert(insert_idx, moved);
-
-        let siblings_after: Vec<String> = self
-            .pages
-            .iter()
-            .filter(|p| p.folder_id == target_folder_id)
-            .map(|p| p.id.clone())
-            .collect();
-
-        if same_folder && siblings_before == siblings_after && !folder_opened {
-            let mut restored = self.pages.remove(insert_idx);
-            restored.folder_id = prev_folder;
-            self.pages.insert(source_idx, restored);
-            return false;
-        }
-
-        self.pages[insert_idx].updated_at = now_millis();
         self.reindex_page_sort_orders();
         true
     }
@@ -515,29 +492,6 @@ pub fn save_media_bytes(bytes: &[u8], extension: &str) -> Result<PathBuf, std::i
     let path = dir.join(format!("{}.{ext}", next_id("img")));
     fs::write(&path, bytes)?;
     Ok(path)
-}
-
-/// Copy a local image file into app media storage if it has a supported image extension.
-pub fn import_media_file(source: &Path) -> Result<Option<(PathBuf, String)>, std::io::Error> {
-    let ext = source
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_lowercase)
-        .unwrap_or_default();
-    if !matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif"
-    ) {
-        return Ok(None);
-    }
-    let bytes = fs::read(source)?;
-    let saved = save_media_bytes(&bytes, &ext)?;
-    let caption = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_owned();
-    Ok(Some((saved, caption)))
 }
 
 fn welcome_doc() -> Value {
@@ -791,7 +745,7 @@ mod tests {
         for (idx, page) in data.pages.iter().enumerate() {
             assert_eq!(
                 page.sort_order,
-                (idx as i64) * PAGE_SORT_ORDER_STEP,
+                (idx as i64) * SORT_ORDER_STEP,
                 "page {} at index {idx} had unexpected sort_order {}",
                 page.id,
                 page.sort_order

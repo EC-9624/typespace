@@ -27,7 +27,7 @@ import {
   SlashPickerInfo,
 } from "../../editor/contract.ts"
 import { WorkspaceEvent } from "../../services/workspace-events.ts"
-import { ConnectionStatus } from "../features/header/header.ts"
+import { ConnectionStatus, SaveStatus } from "../features/header/header.ts"
 
 export const SAVE_DEBOUNCE_MS = 600
 
@@ -44,7 +44,7 @@ export const AppModel = Schema.Struct({
   mobileViewport: Schema.Boolean,
   titleFocusSeq: Schema.Finite,
   headerScrolled: Schema.Boolean,
-  saveStatus: Schema.Literals(["idle", "saved", "saving", "error"]),
+  saveStatus: SaveStatus,
   savePending: Schema.Boolean,
   connectionStatus: ConnectionStatus,
   pendingRemoteRefresh: Schema.Boolean,
@@ -123,21 +123,21 @@ export const AppMessage = UiSchema.TaggedEnum({
   PressedEscape: {},
 })
 
+const makeWorkspaceLoader = Effect.gen(function* () {
+  const sync = yield* WorkspaceSyncService
+
+  return () =>
+    sync.load.pipe(
+      Effect.catchTag("WorkspaceStorageError", () =>
+        Effect.succeed(WorkspaceLoadResult.make({ snapshot: null, versions: [] })),
+      ),
+    )
+})
+
 export class LoadWorkspace extends Command.Service<LoadWorkspace>()("Typespace.LoadWorkspace", {
   success: WorkspaceLoadResult,
 }) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const sync = yield* WorkspaceSyncService
-
-      return () =>
-        sync.load.pipe(
-          Effect.catchTag("WorkspaceStorageError", () =>
-            Effect.succeed(WorkspaceLoadResult.make({ snapshot: null, versions: [] })),
-          ),
-        )
-    }),
-  )
+  static readonly layer = this.toLayer(makeWorkspaceLoader)
 }
 
 export class RefreshWorkspace extends Command.Service<RefreshWorkspace>()(
@@ -147,18 +147,7 @@ export class RefreshWorkspace extends Command.Service<RefreshWorkspace>()(
     success: WorkspaceLoadResult,
   },
 ) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const sync = yield* WorkspaceSyncService
-
-      return () =>
-        sync.load.pipe(
-          Effect.catchTag("WorkspaceStorageError", () =>
-            Effect.succeed(WorkspaceLoadResult.make({ snapshot: null, versions: [] })),
-          ),
-        )
-    }),
-  )
+  static readonly layer = this.toLayer(makeWorkspaceLoader)
 }
 
 // `mode: "switch"` auto-cancels any previous 600ms debounce when a newer keystroke arrives.
@@ -299,24 +288,9 @@ export function reorderPageInList(
   targetPageId: PageId,
   position: "before" | "after",
 ): Array<Page> {
-  if (pageId === targetPageId) return [...pages]
-
-  const source = pages.find((page) => page.id === pageId)
-  const target = pages.find((page) => page.id === targetPageId)
-
-  if (!source || !target) return [...pages]
-
-  const moved = rebuildPage(source, { folderId: target.folderId })
-  const remaining = pages.filter((page) => page.id !== pageId)
-  const targetIdx = remaining.findIndex((page) => page.id === targetPageId)
-
-  if (targetIdx === -1) return [...pages]
-
-  const insertAt = position === "before" ? targetIdx : targetIdx + 1
-  const next = [...remaining]
-  next.splice(insertAt, 0, moved)
-
-  return next
+  return moveById(pages, pageId, targetPageId, position, (source, target) =>
+    rebuildPage(source, { folderId: target.folderId }),
+  )
 }
 
 export function reorderFolderInList(
@@ -325,20 +299,31 @@ export function reorderFolderInList(
   targetFolderId: FolderId,
   position: "before" | "after",
 ): Array<Folder> {
-  if (folderId === targetFolderId) return [...folders]
+  return moveById(folders, folderId, targetFolderId, position)
+}
 
-  const source = folders.find((folder) => folder.id === folderId)
+function moveById<Item extends { readonly id: string }>(
+  items: ReadonlyArray<Item>,
+  sourceId: string,
+  targetId: string,
+  position: "before" | "after",
+  transform: (source: Item, target: Item) => Item = (source) => source,
+): Array<Item> {
+  if (sourceId === targetId) return [...items]
 
-  if (!source || !folders.some((folder) => folder.id === targetFolderId)) return [...folders]
+  const source = items.find((item) => item.id === sourceId)
+  const target = items.find((item) => item.id === targetId)
 
-  const remaining = folders.filter((folder) => folder.id !== folderId)
-  const targetIdx = remaining.findIndex((folder) => folder.id === targetFolderId)
+  if (!source || !target) return [...items]
 
-  if (targetIdx === -1) return [...folders]
+  const remaining = items.filter((item) => item.id !== sourceId)
+  const targetIdx = remaining.findIndex((item) => item.id === targetId)
+
+  if (targetIdx === -1) return [...items]
 
   const insertAt = position === "before" ? targetIdx : targetIdx + 1
   const next = [...remaining]
-  next.splice(insertAt, 0, source)
+  next.splice(insertAt, 0, transform(source, target))
 
   return next
 }

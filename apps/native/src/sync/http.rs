@@ -9,11 +9,10 @@ use crate::config::SyncConfig;
 use crate::sync::http_transport::HttpClient;
 use crate::sync::{
     PageVersion, SyncError, SyncLoadResult, SyncSaveOutcome, VersionConflict, WorkspaceSync,
+    decode_json, ensure_status,
 };
+use crate::workspace::{Folder, Page, SORT_ORDER_STEP, WorkspaceData, next_id, now_millis};
 use typespace_ui::ThemeMode;
-use crate::workspace::{Folder, Page, WorkspaceData, next_id, now_millis};
-
-pub const SORT_ORDER_STEP: i64 = 1024;
 
 #[derive(Clone, Debug)]
 struct SyncedFolderEntry {
@@ -49,50 +48,26 @@ struct TreeResponse {
 #[serde(rename_all = "camelCase")]
 struct FolderDto {
     id: String,
-    #[allow(dead_code)]
-    workspace_id: String,
-    #[allow(dead_code)]
-    parent_id: Option<String>,
     name: String,
     sort_order: i64,
     is_open: bool,
-    #[allow(dead_code)]
-    updated_at: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageSummaryDto {
     id: String,
-    #[allow(dead_code)]
-    workspace_id: String,
-    #[allow(dead_code)]
-    folder_id: Option<String>,
-    #[allow(dead_code)]
-    title: String,
-    #[allow(dead_code)]
-    sort_order: i64,
-    #[allow(dead_code)]
-    draft_version: i64,
-    #[allow(dead_code)]
-    updated_at: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageDetailDto {
     id: String,
-    #[allow(dead_code)]
-    workspace_id: String,
     folder_id: Option<String>,
     title: String,
     sort_order: i64,
     draft_version: i64,
-    #[allow(dead_code)]
-    updated_at: String,
     draft_doc: Value,
-    #[allow(dead_code)]
-    plain_text: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,35 +116,30 @@ struct SavePageRequest {
 struct SavePageResponse {
     id: String,
     draft_version: i64,
-    #[allow(dead_code)]
-    updated_at: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RestorePageResponse {
-    #[allow(dead_code)]
-    id: String,
-    #[allow(dead_code)]
-    workspace_id: String,
     folder_id: Option<String>,
     title: String,
     sort_order: i64,
     draft_version: i64,
-    #[allow(dead_code)]
-    updated_at: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VersionConflictDto {
-    #[serde(rename = "_tag")]
-    #[allow(dead_code)]
-    tag: Option<String>,
     page_id: String,
     expected_version: i64,
     server_version: i64,
     server_doc: Value,
+}
+
+struct PageSyncProgress {
+    newly_created: HashSet<String>,
+    restored_ids: HashSet<String>,
+    updated_versions: Vec<PageVersion>,
 }
 
 pub struct HttpSync {
@@ -215,46 +185,13 @@ impl HttpSync {
         let tree_resp = self
             .http
             .get(&self.url(&format!("/api/workspaces/{}/tree", self.workspace_id)))?;
-        if tree_resp.status != 200 {
-            return Err(SyncError::HttpStatus {
-                status: tree_resp.status,
-                body: tree_resp.body_text(),
-            });
-        }
-        let tree: TreeResponse = tree_resp
-            .json()
-            .map_err(|err| SyncError::Decode(format!("invalid tree response: {err}")))?;
+        let tree: TreeResponse = decode_json(&tree_resp, &[200], "invalid tree response")?;
 
         let mut page_records = Vec::with_capacity(tree.pages.len());
         for meta in &tree.pages {
             let page_resp = self.http.get(&self.url(&format!("/api/pages/{}", meta.id)))?;
-            if page_resp.status != 200 {
-                return Err(SyncError::HttpStatus {
-                    status: page_resp.status,
-                    body: page_resp.body_text(),
-                });
-            }
-            let detail: PageDetailDto = page_resp
-                .json()
-                .map_err(|err| SyncError::Decode(format!("invalid page detail: {err}")))?;
+            let detail: PageDetailDto = decode_json(&page_resp, &[200], "invalid page detail")?;
             page_records.push(detail);
-        }
-
-        if page_records.is_empty() {
-            state.folders.clear();
-            for folder in &tree.folders {
-                state.folders.insert(
-                    folder.id.clone(),
-                    SyncedFolderEntry {
-                        name: folder.name.clone(),
-                        is_open: folder.is_open,
-                        sort_order: folder.sort_order,
-                    },
-                );
-            }
-            state.pages.clear();
-            state.deleted_pages.clear();
-            return Ok(None);
         }
 
         let mut folders = Vec::with_capacity(tree.folders.len());
@@ -274,6 +211,13 @@ impl HttpSync {
                 is_open: folder.is_open,
                 sort_order: folder.sort_order,
             });
+        }
+
+        if page_records.is_empty() {
+            state.folders = next_folders;
+            state.pages.clear();
+            state.deleted_pages.clear();
+            return Ok(None);
         }
 
         let now = now_millis();
@@ -341,18 +285,12 @@ impl HttpSync {
             let resp = self
                 .http
                 .delete(&self.url(&format!("/api/folders/{folder_id}")))?;
-            if resp.status == 200 || resp.status == 204 || resp.status == 404 {
-                state.folders.remove(&folder_id);
-                for entry in state.pages.values_mut() {
-                    if entry.folder_id.as_deref() == Some(folder_id.as_str()) {
-                        entry.folder_id = None;
-                    }
+            ensure_status(&resp, &[200, 204, 404])?;
+            state.folders.remove(&folder_id);
+            for entry in state.pages.values_mut() {
+                if entry.folder_id.as_deref() == Some(folder_id.as_str()) {
+                    entry.folder_id = None;
                 }
-            } else {
-                return Err(SyncError::HttpStatus {
-                    status: resp.status,
-                    body: resp.body_text(),
-                });
             }
         }
 
@@ -367,84 +305,63 @@ impl HttpSync {
         for folder in &snapshot.folders {
             let safe_name = non_empty_folder_name(&folder.name);
             let target_sort = *target_orders.get(&folder.id).unwrap_or(&0);
-            let prev = state.folders.get(&folder.id).cloned();
+            let synced_sort = match state.folders.get(&folder.id).cloned() {
+                None => {
+                    let create_resp = self.http.post_json(
+                        &self.url("/api/folders"),
+                        &CreateFolderRequest {
+                            id: folder.id.clone(),
+                            workspace_id: self.workspace_id.clone(),
+                            name: safe_name,
+                        },
+                    )?;
+                    let created: FolderDto =
+                        decode_json(&create_resp, &[200, 201], "invalid folder create")?;
 
-            let Some(prev) = prev else {
-                let create_resp = self.http.post_json(
-                    &self.url("/api/folders"),
-                    &CreateFolderRequest {
-                        id: folder.id.clone(),
-                        workspace_id: self.workspace_id.clone(),
-                        name: safe_name,
-                    },
-                )?;
-                if create_resp.status != 201 && create_resp.status != 200 {
-                    return Err(SyncError::HttpStatus {
-                        status: create_resp.status,
-                        body: create_resp.body_text(),
-                    });
+                    let needs_patch = !folder.is_open || created.sort_order != target_sort;
+                    if needs_patch {
+                        let patch_resp = self.http.patch_json(
+                            &self.url(&format!("/api/folders/{}", folder.id)),
+                            &UpdateFolderRequest {
+                                name: None,
+                                is_open: Some(folder.is_open),
+                                sort_order: Some(target_sort),
+                            },
+                        )?;
+                        ensure_status(&patch_resp, &[200])?;
+                    }
+                    Some(if needs_patch {
+                        target_sort
+                    } else {
+                        created.sort_order
+                    })
                 }
-                let created: FolderDto = create_resp
-                    .json()
-                    .map_err(|err| SyncError::Decode(format!("invalid folder create: {err}")))?;
-
-                let needs_patch = !folder.is_open || created.sort_order != target_sort;
-                if needs_patch {
+                Some(prev)
+                    if prev.name != folder.name
+                        || prev.is_open != folder.is_open
+                        || prev.sort_order != target_sort =>
+                {
                     let patch_resp = self.http.patch_json(
                         &self.url(&format!("/api/folders/{}", folder.id)),
                         &UpdateFolderRequest {
-                            name: None,
+                            name: Some(safe_name),
                             is_open: Some(folder.is_open),
                             sort_order: Some(target_sort),
                         },
                     )?;
-                    if patch_resp.status != 200 {
-                        return Err(SyncError::HttpStatus {
-                            status: patch_resp.status,
-                            body: patch_resp.body_text(),
-                        });
-                    }
+                    ensure_status(&patch_resp, &[200])?;
+                    Some(target_sort)
                 }
-
-                state.folders.insert(
-                    folder.id.clone(),
-                    SyncedFolderEntry {
-                        name: folder.name.clone(),
-                        is_open: folder.is_open,
-                        sort_order: if needs_patch {
-                            target_sort
-                        } else {
-                            created.sort_order
-                        },
-                    },
-                );
-                continue;
+                Some(_) => None,
             };
 
-            if prev.name != folder.name
-                || prev.is_open != folder.is_open
-                || prev.sort_order != target_sort
-            {
-                let patch_resp = self.http.patch_json(
-                    &self.url(&format!("/api/folders/{}", folder.id)),
-                    &UpdateFolderRequest {
-                        name: Some(safe_name),
-                        is_open: Some(folder.is_open),
-                        sort_order: Some(target_sort),
-                    },
-                )?;
-                if patch_resp.status != 200 {
-                    return Err(SyncError::HttpStatus {
-                        status: patch_resp.status,
-                        body: patch_resp.body_text(),
-                    });
-                }
+            if let Some(sort_order) = synced_sort {
                 state.folders.insert(
                     folder.id.clone(),
                     SyncedFolderEntry {
                         name: folder.name.clone(),
                         is_open: folder.is_open,
-                        sort_order: target_sort,
+                        sort_order,
                     },
                 );
             }
@@ -461,27 +378,157 @@ impl HttpSync {
         let resp = self
             .http
             .patch_json(&self.url(&format!("/api/pages/{page_id}")), req)?;
-        if resp.status == 200 {
-            let saved: SavePageResponse = resp
-                .json()
-                .map_err(|err| SyncError::Decode(format!("invalid page save response: {err}")))?;
-            return Ok(Ok(saved));
+        match resp.status {
+            200 => Ok(Ok(decode_json(&resp, &[200], "invalid page save response")?)),
+            409 => {
+                let conflict: VersionConflictDto =
+                    decode_json(&resp, &[409], "invalid 409 conflict body")?;
+                Ok(Err(VersionConflict {
+                    page_id: conflict.page_id,
+                    expected_version: conflict.expected_version,
+                    server_version: conflict.server_version,
+                    server_doc: conflict.server_doc,
+                }))
+            }
+            _ => Err(SyncError::HttpStatus {
+                status: resp.status,
+                body: resp.body_text(),
+            }),
         }
-        if resp.status == 409 {
-            let conflict: VersionConflictDto = resp
-                .json()
-                .map_err(|err| SyncError::Decode(format!("invalid 409 conflict body: {err}")))?;
-            return Ok(Err(VersionConflict {
-                page_id: conflict.page_id,
-                expected_version: conflict.expected_version,
-                server_version: conflict.server_version,
-                server_doc: conflict.server_doc,
-            }));
+    }
+
+    fn delete_removed_pages(
+        &self,
+        state: &mut SyncState,
+        target_ids: &HashSet<&str>,
+    ) -> Result<(), SyncError> {
+        let removed_ids: Vec<String> = state
+            .pages
+            .keys()
+            .filter(|id| !target_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+
+        for removed_id in removed_ids {
+            let resp = self
+                .http
+                .delete(&self.url(&format!("/api/pages/{removed_id}")))?;
+            ensure_status(&resp, &[200, 204, 404])?;
+            if let Some(prev) = state.pages.remove(&removed_id)
+                && resp.status != 404
+            {
+                state.deleted_pages.insert(removed_id, prev);
+            }
         }
-        Err(SyncError::HttpStatus {
-            status: resp.status,
-            body: resp.body_text(),
-        })
+        Ok(())
+    }
+
+    fn create_or_restore_pages(
+        &self,
+        state: &mut SyncState,
+        snapshot: &WorkspaceData,
+        target_orders: &HashMap<String, i64>,
+    ) -> Result<PageSyncProgress, SyncError> {
+        let mut progress = PageSyncProgress {
+            newly_created: HashSet::new(),
+            restored_ids: HashSet::new(),
+            updated_versions: Vec::new(),
+        };
+
+        for page in &snapshot.pages {
+            if state.pages.contains_key(&page.id) {
+                continue;
+            }
+            let target_sort = *target_orders.get(&page.id).unwrap_or(&0);
+
+            if let Some(prev_deleted) = state.deleted_pages.get(&page.id).cloned() {
+                let restore_resp = self
+                    .http
+                    .post_empty(&self.url(&format!("/api/pages/{}/restore", page.id)))?;
+                let restored: RestorePageResponse =
+                    decode_json(&restore_resp, &[200], "invalid page restore")?;
+                state.deleted_pages.remove(&page.id);
+                state.pages.insert(
+                    page.id.clone(),
+                    SyncedPageEntry {
+                        title: restored.title,
+                        folder_id: restored.folder_id,
+                        sort_order: restored.sort_order,
+                        version: restored.draft_version,
+                        doc_json: prev_deleted.doc_json,
+                    },
+                );
+                progress.restored_ids.insert(page.id.clone());
+                progress.updated_versions.push(PageVersion {
+                    page_id: page.id.clone(),
+                    draft_version: restored.draft_version,
+                });
+                continue;
+            }
+
+            let create_resp = self.http.post_json(
+                &self.url("/api/pages"),
+                &CreatePageRequest {
+                    id: page.id.clone(),
+                    workspace_id: self.workspace_id.clone(),
+                    folder_id: page.folder_id.clone(),
+                    title: page.title.clone(),
+                    sort_order: target_sort,
+                    draft_doc: page.doc.clone(),
+                },
+            )?;
+            let created: PageDetailDto =
+                decode_json(&create_resp, &[200, 201], "invalid page create")?;
+            state.pages.insert(
+                page.id.clone(),
+                SyncedPageEntry {
+                    title: created.title,
+                    folder_id: created.folder_id,
+                    sort_order: created.sort_order,
+                    version: created.draft_version,
+                    doc_json: serialize_doc_json(&created.draft_doc),
+                },
+            );
+            progress.newly_created.insert(page.id.clone());
+            progress.updated_versions.push(PageVersion {
+                page_id: page.id.clone(),
+                draft_version: created.draft_version,
+            });
+        }
+
+        Ok(progress)
+    }
+
+    fn sync_page_entry(
+        &self,
+        state: &mut SyncState,
+        page: &Page,
+        expected_version: i64,
+        sort_order: i64,
+        page_doc_json: String,
+        include_doc: bool,
+    ) -> Result<Result<SavePageResponse, VersionConflict>, SyncError> {
+        let save_req = SavePageRequest {
+            expected_version,
+            folder_id: page.folder_id.clone(),
+            title: page.title.clone(),
+            sort_order,
+            draft_doc: include_doc.then(|| page.doc.clone()),
+        };
+        let result = self.save_page_request(&page.id, &save_req)?;
+        if let Ok(ref saved) = result {
+            state.pages.insert(
+                page.id.clone(),
+                SyncedPageEntry {
+                    title: page.title.clone(),
+                    folder_id: page.folder_id.clone(),
+                    sort_order,
+                    version: saved.draft_version,
+                    doc_json: page_doc_json,
+                },
+            );
+        }
+        Ok(result)
     }
 }
 
@@ -529,35 +576,11 @@ impl WorkspaceSync for HttpSync {
         let _ = snapshot.save_to_path(&self.local_path);
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-
         self.reconcile_folders(&mut state, snapshot)?;
 
         // 1. Delete removed pages (soft-delete on server, tracked in deleted_pages for Undo).
         let target_ids: HashSet<&str> = snapshot.pages.iter().map(|p| p.id.as_str()).collect();
-        let removed_ids: Vec<String> = state
-            .pages
-            .keys()
-            .filter(|id| !target_ids.contains(id.as_str()))
-            .cloned()
-            .collect();
-
-        for removed_id in removed_ids {
-            let resp = self
-                .http
-                .delete(&self.url(&format!("/api/pages/{removed_id}")))?;
-            if resp.status == 200 || resp.status == 204 {
-                if let Some(prev) = state.pages.remove(&removed_id) {
-                    state.deleted_pages.insert(removed_id, prev);
-                }
-            } else if resp.status == 404 {
-                state.pages.remove(&removed_id);
-            } else {
-                return Err(SyncError::HttpStatus {
-                    status: resp.status,
-                    body: resp.body_text(),
-                });
-            }
-        }
+        self.delete_removed_pages(&mut state, &target_ids)?;
 
         // 2. Compute minimal sort orders across current + restored pages.
         let mut existing_orders: HashMap<String, i64> = state
@@ -574,88 +597,11 @@ impl WorkspaceSync for HttpSync {
         let target_orders = compute_minimal_sort_orders(&ordered_page_ids, &existing_orders);
 
         // 3. Create or restore missing pages.
-        let mut newly_created = HashSet::new();
-        let mut restored_ids = HashSet::new();
-        let mut updated_versions = Vec::new();
-
-        for page in &snapshot.pages {
-            if state.pages.contains_key(&page.id) {
-                continue;
-            }
-            let target_sort = *target_orders.get(&page.id).unwrap_or(&0);
-
-            if let Some(prev_deleted) = state.deleted_pages.get(&page.id).cloned() {
-                let restore_resp = self
-                    .http
-                    .post_empty(&self.url(&format!("/api/pages/{}/restore", page.id)))?;
-                if restore_resp.status != 200 {
-                    return Err(SyncError::HttpStatus {
-                        status: restore_resp.status,
-                        body: restore_resp.body_text(),
-                    });
-                }
-                let restored: RestorePageResponse = restore_resp
-                    .json()
-                    .map_err(|err| SyncError::Decode(format!("invalid page restore: {err}")))?;
-                state.deleted_pages.remove(&page.id);
-                state.pages.insert(
-                    page.id.clone(),
-                    SyncedPageEntry {
-                        title: restored.title,
-                        folder_id: restored.folder_id,
-                        sort_order: restored.sort_order,
-                        version: restored.draft_version,
-                        doc_json: prev_deleted.doc_json,
-                    },
-                );
-                restored_ids.insert(page.id.clone());
-                updated_versions.push(PageVersion {
-                    page_id: page.id.clone(),
-                    draft_version: restored.draft_version,
-                });
-                continue;
-            }
-
-            let create_resp = self.http.post_json(
-                &self.url("/api/pages"),
-                &CreatePageRequest {
-                    id: page.id.clone(),
-                    workspace_id: self.workspace_id.clone(),
-                    folder_id: page.folder_id.clone(),
-                    title: page.title.clone(),
-                    sort_order: target_sort,
-                    draft_doc: page.doc.clone(),
-                },
-            )?;
-            if create_resp.status != 201 && create_resp.status != 200 {
-                return Err(SyncError::HttpStatus {
-                    status: create_resp.status,
-                    body: create_resp.body_text(),
-                });
-            }
-            let created: PageDetailDto = create_resp
-                .json()
-                .map_err(|err| SyncError::Decode(format!("invalid page create: {err}")))?;
-            state.pages.insert(
-                page.id.clone(),
-                SyncedPageEntry {
-                    title: created.title,
-                    folder_id: created.folder_id,
-                    sort_order: created.sort_order,
-                    version: created.draft_version,
-                    doc_json: serialize_doc_json(&created.draft_doc),
-                },
-            );
-            newly_created.insert(page.id.clone());
-            updated_versions.push(PageVersion {
-                page_id: page.id.clone(),
-                draft_version: created.draft_version,
-            });
-        }
+        let mut progress = self.create_or_restore_pages(&mut state, snapshot, &target_orders)?;
 
         // 4. Patch non-active pages whose metadata, sort order, or content changed.
         for page in &snapshot.pages {
-            if page.id == active_page_id || newly_created.contains(&page.id) {
+            if page.id == active_page_id || progress.newly_created.contains(&page.id) {
                 continue;
             }
             let Some(prev) = state.pages.get(&page.id).cloned() else {
@@ -673,31 +619,18 @@ impl WorkspaceSync for HttpSync {
                 continue;
             }
 
-            let save_req = SavePageRequest {
-                expected_version: prev.version,
-                folder_id: page.folder_id.clone(),
-                title: page.title.clone(),
-                sort_order: target_sort,
-                draft_doc: doc_changed.then(|| page.doc.clone()),
-            };
-
-            match self.save_page_request(&page.id, &save_req)? {
-                Ok(saved) => {
-                    state.pages.insert(
-                        page.id.clone(),
-                        SyncedPageEntry {
-                            title: page.title.clone(),
-                            folder_id: page.folder_id.clone(),
-                            sort_order: target_sort,
-                            version: saved.draft_version,
-                            doc_json: page_doc_json,
-                        },
-                    );
-                    updated_versions.push(PageVersion {
-                        page_id: saved.id,
-                        draft_version: saved.draft_version,
-                    });
-                }
+            match self.sync_page_entry(
+                &mut state,
+                page,
+                prev.version,
+                target_sort,
+                page_doc_json,
+                doc_changed,
+            )? {
+                Ok(saved) => progress.updated_versions.push(PageVersion {
+                    page_id: saved.id,
+                    draft_version: saved.draft_version,
+                }),
                 Err(conflict) => return Ok(SyncSaveOutcome::Conflict(conflict)),
             }
         }
@@ -706,11 +639,10 @@ impl WorkspaceSync for HttpSync {
         let Some(active_page) = snapshot.pages.iter().find(|p| p.id == active_page_id) else {
             return Ok(SyncSaveOutcome::LocalSaved);
         };
-
         let active_sort = *target_orders.get(&active_page.id).unwrap_or(&0);
         let active_doc_json = serialize_doc_json(&active_page.doc);
 
-        if newly_created.contains(&active_page.id) {
+        if progress.newly_created.contains(&active_page.id) {
             let version = state
                 .pages
                 .get(&active_page.id)
@@ -718,12 +650,13 @@ impl WorkspaceSync for HttpSync {
             return Ok(SyncSaveOutcome::Synced {
                 page_id: active_page.id.clone(),
                 draft_version: version,
-                updated_versions,
+                updated_versions: progress.updated_versions,
             });
         }
 
+        let is_restored = progress.restored_ids.contains(&active_page.id);
         if let Some(prev) = state.pages.get(&active_page.id)
-            && !restored_ids.contains(&active_page.id)
+            && !is_restored
             && prev.doc_json == active_doc_json
             && prev.title == active_page.title
             && prev.folder_id == active_page.folder_id
@@ -733,11 +666,11 @@ impl WorkspaceSync for HttpSync {
             return Ok(SyncSaveOutcome::Synced {
                 page_id: active_page.id.clone(),
                 draft_version: prev.version,
-                updated_versions,
+                updated_versions: progress.updated_versions,
             });
         }
 
-        let expected_version = if restored_ids.contains(&active_page.id) {
+        let expected_version = if is_restored {
             state
                 .pages
                 .get(&active_page.id)
@@ -746,32 +679,19 @@ impl WorkspaceSync for HttpSync {
             active_page.draft_version
         };
 
-        let save_req = SavePageRequest {
+        match self.sync_page_entry(
+            &mut state,
+            active_page,
             expected_version,
-            folder_id: active_page.folder_id.clone(),
-            title: active_page.title.clone(),
-            sort_order: active_sort,
-            draft_doc: Some(active_page.doc.clone()),
-        };
-
-        match self.save_page_request(&active_page.id, &save_req)? {
-            Ok(saved) => {
-                state.pages.insert(
-                    active_page.id.clone(),
-                    SyncedPageEntry {
-                        title: active_page.title.clone(),
-                        folder_id: active_page.folder_id.clone(),
-                        sort_order: active_sort,
-                        version: saved.draft_version,
-                        doc_json: active_doc_json,
-                    },
-                );
-                Ok(SyncSaveOutcome::Synced {
-                    page_id: saved.id,
-                    draft_version: saved.draft_version,
-                    updated_versions,
-                })
-            }
+            active_sort,
+            active_doc_json,
+            true,
+        )? {
+            Ok(saved) => Ok(SyncSaveOutcome::Synced {
+                page_id: saved.id,
+                draft_version: saved.draft_version,
+                updated_versions: progress.updated_versions,
+            }),
             Err(conflict) => Ok(SyncSaveOutcome::Conflict(conflict)),
         }
     }
@@ -899,25 +819,17 @@ fn serialize_doc_json(doc: &Value) -> String {
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde_json::json;
 
     use crate::schema::empty_doc;
+    use crate::sync::test_util::{
+        MockHttpServer, json_http_response, spawn_mock_http_server, temp_test_dir,
+    };
 
     fn temp_workspace_path(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir()
-            .join(format!("typespace-http-sync-{tag}-{nanos}"))
-            .join("workspace.json")
+        temp_test_dir(&format!("http-sync-{tag}")).join("workspace.json")
     }
 
     struct MockServerState {
@@ -930,71 +842,15 @@ mod tests {
 
     fn spawn_mock_api(
         initial_state: MockServerState,
-    ) -> (String, Arc<Mutex<MockServerState>>, Arc<AtomicBool>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock api");
-        listener.set_nonblocking(true).expect("set nonblocking");
-        let port = listener.local_addr().expect("addr").port();
+    ) -> (MockHttpServer, Arc<Mutex<MockServerState>>) {
         let state = Arc::new(Mutex::new(initial_state));
-        let stop = Arc::new(AtomicBool::new(false));
-
         let st = Arc::clone(&state);
-        let stop_flag = Arc::clone(&stop);
-
-        thread::spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                        let mut req_line = String::new();
-                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                            continue;
-                        }
-                        let mut parts = req_line.split_whitespace();
-                        let method = parts.next().unwrap_or("").to_owned();
-                        let path = parts.next().unwrap_or("").to_owned();
-                        let mut content_len = 0usize;
-                        loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0
-                                || line == "\r\n"
-                                || line == "\n"
-                            {
-                                break;
-                            }
-                            if line.to_ascii_lowercase().starts_with("content-length:") {
-                                content_len = line
-                                    .split_once(':')
-                                    .map(|(_, v)| v.trim().parse().unwrap_or(0))
-                                    .unwrap_or(0);
-                            }
-                        }
-                        let mut body_bytes = vec![0u8; content_len];
-                        if content_len > 0 {
-                            let _ = reader.read_exact(&mut body_bytes);
-                        }
-                        let body_json: Value =
-                            serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
-
-                        let (status, resp_body) = handle_mock_request(&st, &method, &path, body_json);
-                        let payload = serde_json::to_vec(&resp_body).unwrap();
-                        let resp = format!(
-                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            payload.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.write_all(&payload);
-                        let _ = stream.flush();
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
+        let server = spawn_mock_http_server(move |req| {
+            let body_json: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let (status, resp_body) = handle_mock_request(&st, &req.method, &req.path, body_json);
+            json_http_response(status, &resp_body)
         });
-
-        (format!("http://127.0.0.1:{port}"), state, stop)
+        (server, state)
     }
 
     fn handle_mock_request(
@@ -1256,7 +1112,7 @@ mod tests {
             }),
         );
 
-        let (base_url, server_state, stop) = spawn_mock_api(MockServerState {
+        let (server, server_state) = spawn_mock_api(MockServerState {
             folders,
             pages,
             deleted_pages: HashMap::new(),
@@ -1266,7 +1122,7 @@ mod tests {
 
         let local_path = temp_workspace_path("crud");
         let cfg = SyncConfig {
-            api_url: Some(base_url),
+            api_url: Some(server.base_url.clone()),
             api_token: None,
             workspace_id: "ws-1".into(),
         };
@@ -1332,7 +1188,7 @@ mod tests {
             other => panic!("expected Conflict, got {other:?}"),
         }
 
-        stop.store(true, Ordering::Relaxed);
+        drop(server);
         if let Some(parent) = local_path.parent() {
             let _ = fs::remove_dir_all(parent);
         }
@@ -1340,7 +1196,7 @@ mod tests {
 
     #[test]
     fn http_sync_falls_back_to_local_cache_when_empty_or_offline_and_reconciles_folders() {
-        let (base_url, server_state, stop) = spawn_mock_api(MockServerState {
+        let (server, server_state) = spawn_mock_api(MockServerState {
             folders: HashMap::new(),
             pages: HashMap::new(),
             deleted_pages: HashMap::new(),
@@ -1354,7 +1210,7 @@ mod tests {
         seed.save_to_path(&local_path).unwrap();
 
         let cfg = SyncConfig {
-            api_url: Some(base_url),
+            api_url: Some(server.base_url.clone()),
             api_token: None,
             workspace_id: "ws-empty".into(),
         };
@@ -1396,7 +1252,7 @@ mod tests {
             );
         }
 
-        stop.store(true, Ordering::Relaxed);
+        drop(server);
         if let Some(parent) = local_path.parent() {
             let _ = fs::remove_dir_all(parent);
         }

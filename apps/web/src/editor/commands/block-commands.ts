@@ -118,25 +118,14 @@ export function setBlockType(state: EditorState, kind: BlockKind, blockIndex?: n
 
     const spec = resolveBlockSpec(kind, entry.node, state.doc)
 
-    if (spec.type.isTextblock) {
-      if (entry.node.isTextblock) {
-        if (entry.node.hasMarkup(spec.type, spec.attrs)) return null
+    if (spec.type.isTextblock && entry.node.isTextblock) {
+      if (entry.node.hasMarkup(spec.type, spec.attrs)) return null
 
-        const tr = state.tr
-          .setBlockType(entry.pos + 1, entry.pos + entry.node.nodeSize - 1, spec.type, spec.attrs)
-          .scrollIntoView()
+      const tr = state.tr
+        .setBlockType(entry.pos + 1, entry.pos + entry.node.nodeSize - 1, spec.type, spec.attrs)
+        .scrollIntoView()
 
-        return state.apply(tr)
-      }
-
-      const replacement = spec.type.createAndFill(spec.attrs)
-
-      if (!replacement) return null
-
-      const tr = state.tr.replaceWith(entry.pos, entry.pos + entry.node.nodeSize, replacement)
-      tr.setSelection(TextSelection.create(tr.doc, entry.pos + 1))
-
-      return state.apply(tr.scrollIntoView())
+      return state.apply(tr)
     }
 
     const replacement = spec.type.createAndFill(spec.attrs)
@@ -144,9 +133,8 @@ export function setBlockType(state: EditorState, kind: BlockKind, blockIndex?: n
     if (!replacement) return null
 
     const tr = state.tr.replaceWith(entry.pos, entry.pos + entry.node.nodeSize, replacement)
-    tr.setSelection(NodeSelection.create(tr.doc, entry.pos))
 
-    return state.apply(tr.scrollIntoView())
+    return state.apply(tr.setSelection(selectBlockNode(tr.doc, entry.pos, replacement)).scrollIntoView())
   }
 
   if (state.selection instanceof NodeSelection) {
@@ -194,49 +182,29 @@ export function insertBlock(state: EditorState, options: InsertBlockOptions): Ed
   if (!newNode) return null
 
   if (options.afterBlockIndex !== undefined) {
-    const insertPos =
-      options.afterBlockIndex === -1
-        ? 0
-        : (() => {
-            const entry = topLevelBlockAt(state.doc, options.afterBlockIndex)
+    const entry =
+      options.afterBlockIndex === -1 ? null : topLevelBlockAt(state.doc, options.afterBlockIndex)
 
-            return entry ? entry.pos + entry.node.nodeSize : null
-          })()
+    if (options.afterBlockIndex !== -1 && entry === null) return null
 
-    if (insertPos === null) return null
-
+    const insertPos = entry ? entry.pos + entry.node.nodeSize : 0
     const tr = state.tr.insert(insertPos, newNode)
 
-    const selection = newNode.isTextblock
-      ? TextSelection.create(tr.doc, insertPos + 1)
-      : NodeSelection.create(tr.doc, insertPos)
-
-    return state.apply(tr.setSelection(selection).scrollIntoView())
+    return state.apply(tr.setSelection(selectBlockNode(tr.doc, insertPos, newNode)).scrollIntoView())
   }
 
-  const activeIndex = activeBlockIndexForSelection(state)
-  const entry = topLevelBlockAt(state.doc, activeIndex)
+  const entry = topLevelBlockAt(state.doc, activeBlockIndexForSelection(state))
 
   if (!entry) return null
 
-  if (entry.node.type.name === "paragraph" && entry.node.content.size === 0) {
-    const tr = state.tr.replaceWith(entry.pos, entry.pos + entry.node.nodeSize, newNode)
+  const replaceEmpty = entry.node.type.name === "paragraph" && entry.node.content.size === 0
+  const targetPos = replaceEmpty ? entry.pos : entry.pos + entry.node.nodeSize
 
-    const selection = newNode.isTextblock
-      ? TextSelection.create(tr.doc, entry.pos + 1)
-      : NodeSelection.create(tr.doc, entry.pos)
+  const tr = replaceEmpty
+    ? state.tr.replaceWith(entry.pos, entry.pos + entry.node.nodeSize, newNode)
+    : state.tr.insert(targetPos, newNode)
 
-    return state.apply(tr.setSelection(selection).scrollIntoView())
-  }
-
-  const insertPos = entry.pos + entry.node.nodeSize
-  const tr = state.tr.insert(insertPos, newNode)
-
-  const selection = newNode.isTextblock
-    ? TextSelection.create(tr.doc, insertPos + 1)
-    : NodeSelection.create(tr.doc, insertPos)
-
-  return state.apply(tr.setSelection(selection).scrollIntoView())
+  return state.apply(tr.setSelection(selectBlockNode(tr.doc, targetPos, newNode)).scrollIntoView())
 }
 
 export function applySlashItem(
@@ -290,30 +258,23 @@ export function applySlashItem(
   const trailing = isLastBlock ? proseMirrorSchema.nodes.paragraph.createAndFill() : null
   const replacementNodes = trailing !== null ? [created, trailing] : [created]
 
-  if (entry.node.isTextblock && entry.node.content.size === 0) {
+  const replaceEmpty = entry.node.isTextblock && entry.node.content.size === 0
+  const targetPos = replaceEmpty ? entry.pos : entry.pos + entry.node.nodeSize
+
+  if (replaceEmpty) {
     tr.replaceWith(entry.pos, entry.pos + entry.node.nodeSize, replacementNodes)
-
-    const nextSelection =
-      trailing !== null
-        ? TextSelection.create(tr.doc, entry.pos + created.nodeSize + 1)
-        : Selection.near(tr.doc.resolve(entry.pos + created.nodeSize), 1)
-
-    tr.setSelection(nextSelection)
-
-    return state.apply(tr.scrollIntoView())
   }
 
-  const insertPos = entry.pos + entry.node.nodeSize
-  tr.insert(insertPos, replacementNodes)
+  if (!replaceEmpty) {
+    tr.insert(targetPos, replacementNodes)
+  }
 
   const nextSelection =
     trailing !== null
-      ? TextSelection.create(tr.doc, insertPos + created.nodeSize + 1)
-      : Selection.near(tr.doc.resolve(insertPos + created.nodeSize), 1)
+      ? TextSelection.create(tr.doc, targetPos + created.nodeSize + 1)
+      : Selection.near(tr.doc.resolve(targetPos + created.nodeSize), 1)
 
-  tr.setSelection(nextSelection)
-
-  return state.apply(tr.scrollIntoView())
+  return state.apply(tr.setSelection(nextSelection).scrollIntoView())
 }
 
 export function moveTopLevelBlock(
@@ -380,11 +341,9 @@ export function reorderTopLevelBlock(
 
   if (!movedEntry) return state.apply(tr.scrollIntoView())
 
-  const nextSelection = movedEntry.node.isTextblock
-    ? TextSelection.create(tr.doc, movedEntry.pos + 1)
-    : NodeSelection.create(tr.doc, movedEntry.pos)
-
-  return state.apply(tr.setSelection(nextSelection).scrollIntoView())
+  return state.apply(
+    tr.setSelection(selectBlockNode(tr.doc, movedEntry.pos, movedEntry.node)).scrollIntoView(),
+  )
 }
 
 export function duplicateTopLevelBlock(state: EditorState, blockIndex: number): EditorState | null {
@@ -407,11 +366,7 @@ export function duplicateTopLevelBlock(state: EditorState, blockIndex: number): 
   const insertPos = entry.pos + entry.node.nodeSize
   const tr = state.tr.insert(insertPos, duplicateNode)
 
-  const nextSelection = duplicateNode.isTextblock
-    ? TextSelection.create(tr.doc, insertPos + 1)
-    : NodeSelection.create(tr.doc, insertPos)
-
-  return state.apply(tr.setSelection(nextSelection).scrollIntoView())
+  return state.apply(tr.setSelection(selectBlockNode(tr.doc, insertPos, duplicateNode)).scrollIntoView())
 }
 
 export function deleteTopLevelBlock(state: EditorState, blockIndex: number): EditorState | null {
@@ -458,7 +413,10 @@ export function focusDocumentEnd(state: EditorState): EditorState {
   return state.apply(state.tr.setSelection(Selection.atEnd(state.doc)).scrollIntoView())
 }
 
-function topLevelBlockAt(doc: Node, blockIndex: number): { readonly node: Node; readonly pos: number } | null {
+export function topLevelBlockAt(
+  doc: Node,
+  blockIndex: number,
+): { readonly node: Node; readonly pos: number } | null {
   if (!Number.isInteger(blockIndex) || blockIndex < 0 || blockIndex >= doc.childCount) return null
 
   const children = doc.content.content
@@ -469,6 +427,10 @@ function topLevelBlockAt(doc: Node, blockIndex: number): { readonly node: Node; 
   const pos = children.slice(0, blockIndex).reduce((acc, child) => acc + child.nodeSize, 0)
 
   return { node: target, pos }
+}
+
+function selectBlockNode(doc: Node, pos: number, node: Node): Selection {
+  return node.isTextblock ? TextSelection.create(doc, pos + 1) : NodeSelection.create(doc, pos)
 }
 
 function activeBlockIndexForSelection(state: EditorState): number {

@@ -2,7 +2,9 @@ import { Effect, Layer, PubSub, Ref, Stream } from "effect"
 
 import { EditorState } from "prosemirror-state"
 
-import { TypespaceDoc } from "@typespace/shared/domain/document"
+import { defaultEmptyDoc } from "@typespace/shared/domain/document"
+
+import { detectSlashQueryRange } from "./commands/block-commands.ts"
 
 import {
   ActiveBlockInfo,
@@ -18,7 +20,6 @@ import {
 } from "./contract.ts"
 
 import {
-  detectSlashQuery,
   findActiveTopLevelBlock,
   inspectActiveLink,
   inspectSelectionMarks,
@@ -27,12 +28,7 @@ import {
 export const editorEngineHeadlessLayer = Layer.effect(
   EditorEngineService,
   Effect.gen(function* () {
-    const initialDoc = TypespaceDoc.make({
-      type: "doc",
-      content: [{ type: "paragraph" }],
-    })
-
-    const initialState = yield* createStateFromDoc(initialDoc)
+    const initialState = yield* createStateFromDoc(defaultEmptyDoc())
     const stateRef = yield* Ref.make(initialState)
     const pubsub = yield* PubSub.unbounded<EditorEvent>()
 
@@ -96,7 +92,7 @@ export const editorEngineHeadlessLayer = Layer.effect(
 function buildHeadlessSelectionEvent(state: EditorState): EditorEvent {
   const marksInfo = inspectSelectionMarks(state, state.doc)
   const activeLinkInfo = inspectActiveLink(state)
-  const slashInfo = detectSlashQuery(state)
+  const slashInfo = detectSlashQueryRange(state)
   const activeBlockInfo = findActiveTopLevelBlock(state)
 
   return EditorEvent.cases.SelectionChanged.make({

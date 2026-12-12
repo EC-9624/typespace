@@ -141,40 +141,12 @@ fn try_markdown_input_rule(state: &mut EditorState, history: &mut History, incom
     let prefix = block_text_before(resolved.parent(), head.saturating_sub(start));
     let candidate = format!("{prefix}{incoming}");
 
-    match candidate.as_str() {
-        "# " => transform_block_prefix(
-            state,
-            history,
-            block_pos,
-            start..head,
-            "heading",
-            Some(json!({ "id": next_heading_id(state), "level": 1 })),
-        ),
-        "## " => transform_block_prefix(
-            state,
-            history,
-            block_pos,
-            start..head,
-            "heading",
-            Some(json!({ "id": next_heading_id(state), "level": 2 })),
-        ),
-        "> " => transform_block_prefix(state, history, block_pos, start..head, "blockquote", None),
-        "[] " | "[ ] " => transform_block_prefix(
-            state,
-            history,
-            block_pos,
-            start..head,
-            "checklist_item",
-            Some(json!({ "checked": false })),
-        ),
-        "```" => transform_block_prefix(
-            state,
-            history,
-            block_pos,
-            start..head,
-            "code_block",
-            Some(json!({ "language": "Rust" })),
-        ),
+    let option = match candidate.as_str() {
+        "# " => Some(SlashBlockOption::Heading1),
+        "## " => Some(SlashBlockOption::Heading2),
+        "> " => Some(SlashBlockOption::Quote),
+        "[] " | "[ ] " => Some(SlashBlockOption::Checklist),
+        "```" => Some(SlashBlockOption::CodeBlock),
         "---" if resolved.parent().content_size() == head.saturating_sub(start) => {
             let Some(node) = state.doc().node_at(block_pos) else {
                 return false;
@@ -184,10 +156,14 @@ fn try_markdown_input_rule(state: &mut EditorState, history: &mut History, incom
             };
             let mut edit = Transform::new(state.doc().clone());
             edit.replace(block_pos, Some(block_pos + node.node_size()), Some(slice));
-            commit_transform(state, history, edit, Some(block_pos + 2), true)
+            return commit_transform(state, history, edit, Some(block_pos + 2), true);
         }
-        _ => false,
-    }
+        _ => None,
+    };
+    let Some((node_name, attrs)) = option.and_then(|opt| opt.textblock_spec(state)) else {
+        return false;
+    };
+    transform_block_prefix(state, history, block_pos, start..head, node_name, attrs)
 }
 
 fn transform_block_prefix(
@@ -229,16 +205,10 @@ pub fn apply_slash_option(
         };
         let mut edit = Transform::new(state.doc().clone());
         edit.delete(slash_range.start, slash_range.end);
-        let Some(block_node) = edit.doc().node_at(block_pos) else {
+        let Some(replace_from) = replace_empty_or_insert_after(&mut edit, block_pos, slice, false)
+        else {
             return false;
         };
-        let (replace_from, replace_to) = if block_node.content_size() == 0 {
-            (block_pos, block_pos + block_node.node_size())
-        } else {
-            let after = block_pos + block_node.node_size();
-            (after, after)
-        };
-        edit.replace(replace_from, Some(replace_to), Some(slice));
         return commit_transform(state, history, edit, Some(replace_from + 2), true);
     }
 
@@ -309,12 +279,7 @@ pub fn apply_enter(
     }
 
     if shift {
-        let Some(br) = empty_node(state.schema(), "hard_break") else {
-            return false;
-        };
-        let mut edit = Transform::new(state.doc().clone());
-        edit.replace_range_with(bounds.start, bounds.end, br);
-        return commit_transform(state, history, edit, Some(bounds.start + 1), false);
+        return insert_hard_break(state, history, bounds.start, bounds.end);
     }
 
     // Empty special block resets back to a plain paragraph.
@@ -347,12 +312,7 @@ pub fn apply_enter(
                 bounds.start,
             );
         }
-        let Some(br) = empty_node(state.schema(), "hard_break") else {
-            return false;
-        };
-        let mut edit = Transform::new(state.doc().clone());
-        edit.replace_range_with(bounds.start, bounds.end, br);
-        return commit_transform(state, history, edit, Some(bounds.start + 1), false);
+        return insert_hard_break(state, history, bounds.start, bounds.end);
     }
 
     // Non-empty checklist item splits into a new unchecked checklist item.
@@ -582,26 +542,19 @@ pub fn apply_toggle_checklist(
     let Some(node) = state.doc().node_at(node_pos) else {
         return false;
     };
-    if node.type_name() != "checklist_item" {
-        return false;
-    }
     let current = node
         .attrs()
         .get("checked")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mut edit = Transform::new(state.doc().clone());
-    if edit
-        .step(Step::Attr(AttrStep {
-            pos: node_pos,
-            attr: "checked".into(),
-            value: json!(!current),
-        }))
-        .is_err()
-    {
-        return false;
-    }
-    commit_transform(state, history, edit, None, true)
+    apply_set_node_attr(
+        state,
+        history,
+        node_pos,
+        "checklist_item",
+        "checked",
+        json!(!current),
+    )
 }
 
 pub fn apply_move_block(
@@ -803,16 +756,9 @@ pub fn apply_insert_image(
         return commit_transform(state, history, edit, Some(end + 2), true);
     }
     let block_pos = resolved.before(1).unwrap_or(0);
-    let Some(block_node) = edit.doc().node_at(block_pos) else {
+    let Some(from) = replace_empty_or_insert_after(&mut edit, block_pos, slice, true) else {
         return false;
     };
-    let (from, to) = if block_node.type_name() == "paragraph" && block_node.content_size() == 0 {
-        (block_pos, block_pos + block_node.node_size())
-    } else {
-        let after = block_pos + block_node.node_size();
-        (after, after)
-    };
-    edit.replace(from, Some(to), Some(slice));
     commit_transform(state, history, edit, Some(from + 2), true)
 }
 
@@ -822,7 +768,14 @@ pub fn apply_set_image_width(
     node_pos: usize,
     width_pct: u8,
 ) -> bool {
-    apply_update_image_attr(state, history, node_pos, "widthPct", json!(width_pct.clamp(42, 100)))
+    apply_set_node_attr(
+        state,
+        history,
+        node_pos,
+        "image_block",
+        "widthPct",
+        json!(width_pct.clamp(42, 100)),
+    )
 }
 
 pub fn apply_set_image_src(
@@ -831,7 +784,7 @@ pub fn apply_set_image_src(
     node_pos: usize,
     src: &str,
 ) -> bool {
-    apply_update_image_attr(state, history, node_pos, "src", json!(src))
+    apply_set_node_attr(state, history, node_pos, "image_block", "src", json!(src))
 }
 
 pub fn apply_set_image_caption(
@@ -840,20 +793,29 @@ pub fn apply_set_image_caption(
     node_pos: usize,
     caption: &str,
 ) -> bool {
-    apply_update_image_attr(state, history, node_pos, "caption", json!(caption))
+    apply_set_node_attr(
+        state,
+        history,
+        node_pos,
+        "image_block",
+        "caption",
+        json!(caption),
+    )
 }
 
-fn apply_update_image_attr(
+fn apply_set_node_attr(
     state: &mut EditorState,
     history: &mut History,
     node_pos: usize,
+    expected_type: &str,
     attr: &str,
     value: Value,
 ) -> bool {
-    let Some(node) = state.doc().node_at(node_pos) else {
-        return false;
-    };
-    if node.type_name() != "image_block" {
+    if state
+        .doc()
+        .node_at(node_pos)
+        .is_none_or(|n| n.type_name() != expected_type)
+    {
         return false;
     }
     let mut edit = Transform::new(state.doc().clone());
@@ -868,6 +830,39 @@ fn apply_update_image_attr(
         return false;
     }
     commit_transform(state, history, edit, None, true)
+}
+
+fn insert_hard_break(
+    state: &mut EditorState,
+    history: &mut History,
+    from: usize,
+    to: usize,
+) -> bool {
+    let Some(br) = empty_node(state.schema(), "hard_break") else {
+        return false;
+    };
+    let mut edit = Transform::new(state.doc().clone());
+    edit.replace_range_with(from, to, br);
+    commit_transform(state, history, edit, Some(from + 1), false)
+}
+
+fn replace_empty_or_insert_after(
+    edit: &mut Transform,
+    block_pos: usize,
+    slice: Slice,
+    require_paragraph: bool,
+) -> Option<usize> {
+    let block_node = edit.doc().node_at(block_pos)?;
+    let can_replace = block_node.content_size() == 0
+        && (!require_paragraph || block_node.type_name() == "paragraph");
+    let (from, to) = if can_replace {
+        (block_pos, block_pos + block_node.node_size())
+    } else {
+        let after = block_pos + block_node.node_size();
+        (after, after)
+    };
+    edit.replace(from, Some(to), Some(slice));
+    Some(from)
 }
 
 fn block_pos_and_node(doc: &Node, block_index: usize) -> Option<(usize, &Node)> {

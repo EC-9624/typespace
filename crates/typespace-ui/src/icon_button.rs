@@ -4,12 +4,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::ClickHandler;
 use crate::floating_pill::floating_pill;
 use crate::icons::{Icon, icon};
 use crate::theme::ThemePalette;
 use crate::theme_tokens::{ICON_SIZE, RADIUS_PILL, RADIUS_SM};
-
-type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconButtonSurface {

@@ -48,15 +48,12 @@ impl WorkspaceSync for LocalSync {
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::sync::test_util::temp_test_dir;
 
     #[test]
     fn local_sync_saves_and_loads_atomically() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("typespace-local-sync-{nanos}"));
+        let dir = temp_test_dir("local-sync");
         let path = dir.join("workspace.json");
         let sync = LocalSync::new(path);
 

@@ -6,7 +6,6 @@ import {
   applyHeadingTrigger,
   applyHorizontalRuleTrigger,
   createEditorPlugins,
-  detectSlashQuery,
   exitBlockBelow,
   exitCodeBlockOnTrailingEnter,
   findActiveTopLevelBlock,
@@ -195,28 +194,6 @@ describe("createEditorPlugins", () => {
 
     expect(plugins.length).toBeGreaterThan(0)
     expect(state.plugins.length).toBe(plugins.length)
-  })
-})
-
-describe("detectSlashQuery", () => {
-  it("detects slash queries in prose and ignores them inside code blocks", () => {
-    const prose = selectText(
-      makeState([{ type: "paragraph", content: [{ type: "text", text: "Hello /img" }] }]),
-      11,
-    )
-
-    const code = selectText(
-      makeState([{ type: "code_block", attrs: { language: "ts" }, content: [{ type: "text", text: "/img" }] }]),
-      5,
-    )
-
-    expect(detectSlashQuery(prose)).toEqual({
-      query: "img",
-      from: 7,
-      to: 11,
-      blockIndex: 0,
-    })
-    expect(detectSlashQuery(code)).toBeNull()
   })
 })
 

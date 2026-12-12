@@ -9,7 +9,7 @@ import {
 } from "drizzle-orm/sqlite-core"
 import type { TypespaceDoc } from "@typespace/shared/domain/document"
 
-export const users = sqliteTable("users", {
+const users = sqliteTable("users", {
   id: text().primaryKey(),
   email: text().notNull().unique(),
   display_name: text().notNull(),
@@ -18,7 +18,7 @@ export const users = sqliteTable("users", {
     .default(sql`(unixepoch() * 1000)`),
 })
 
-export const workspaces = sqliteTable(
+const workspaces = sqliteTable(
   "workspaces",
   {
     id: text().primaryKey(),

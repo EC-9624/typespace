@@ -181,7 +181,7 @@ impl ProseEditor {
             .or_else(|_| EditorState::new(schema, &empty_doc(), None))
             .expect("valid ProseMirror document");
         let rows = extract_blocks(&state, palette);
-        Self {
+        let mut editor = Self {
             state,
             history: History::default(),
             rows,
@@ -204,7 +204,9 @@ impl ProseEditor {
             media_resolved: HashMap::new(),
             media_in_flight: HashSet::new(),
             media_failed: HashSet::new(),
-        }
+        };
+        editor.ensure_media_cached_for_rows(cx);
+        editor
     }
 
     pub fn set_active_page_id(&mut self, page_id: Option<String>) {
@@ -226,6 +228,7 @@ impl ProseEditor {
             self.inline_input = None;
             self.media_failed.clear();
             self.rows = extract_blocks(&self.state, self.palette);
+            self.ensure_media_cached_for_rows(cx);
             cx.notify();
         }
     }
@@ -262,9 +265,69 @@ impl ProseEditor {
                 .borrow_mut()
                 .retain(|&idx, _| idx < row_count);
             self.bubble_dismissed = false;
+            self.ensure_media_cached_for_rows(cx);
             cx.emit(EditorEvent::DocChanged(self.state.doc().to_json()));
             cx.notify();
         }
+    }
+
+    pub(super) fn apply_edit(
+        &mut self,
+        f: impl FnOnce(&mut EditorState, &mut History) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = f(&mut self.state, &mut self.history);
+        self.finish_edit(changed, cx);
+        changed
+    }
+
+    fn apply_block_edit(
+        &mut self,
+        f: impl FnOnce(&mut EditorState, &mut History) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.block_menu_index = None;
+        self.apply_edit(f, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_inline_input(
+        &mut self,
+        id: &'static str,
+        placeholder: &'static str,
+        initial: String,
+        font_size: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_submit: impl Fn(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
+        build_state: impl FnOnce(Entity<TextInput>, Subscription) -> InlineInput,
+    ) {
+        let palette = self.palette;
+        let input = cx.new(|cx| {
+            TextInput::new(
+                id,
+                placeholder,
+                initial,
+                font_size,
+                FontWeight::NORMAL,
+                palette,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(&input, window, move |this, input, event, window, cx| {
+            match event {
+                TextInputEvent::Submit => {
+                    let text = input.read(cx).text().to_owned();
+                    on_submit(this, text, window, cx);
+                }
+                TextInputEvent::Escape => this.cancel_inline_input(window, cx),
+                _ => {}
+            }
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        self.inline_input = Some(build_state(input, sub));
+        cx.notify();
     }
 
     pub fn cancel_inline_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -365,18 +428,15 @@ impl ProseEditor {
     }
 
     pub fn toggle_mark(&mut self, mark: MarkKind, cx: &mut Context<Self>) {
-        let changed = apply_toggle_mark(&mut self.state, &mut self.history, mark);
-        self.finish_edit(changed, cx);
+        self.apply_edit(|s, h| apply_toggle_mark(s, h, mark), cx);
     }
 
     pub fn toggle_checklist(&mut self, node_pos: usize, cx: &mut Context<Self>) {
-        let changed = apply_toggle_checklist(&mut self.state, &mut self.history, node_pos);
-        self.finish_edit(changed, cx);
+        self.apply_edit(|s, h| apply_toggle_checklist(s, h, node_pos), cx);
     }
 
     pub fn remove_link(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
-        let changed = apply_remove_link_in_range(&mut self.state, &mut self.history, range);
-        self.finish_edit(changed, cx);
+        self.apply_edit(|s, h| apply_remove_link_in_range(s, h, range), cx);
     }
 
     pub fn toggle_block_menu(&mut self, block_index: usize, cx: &mut Context<Self>) {
@@ -390,11 +450,9 @@ impl ProseEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.block_menu_index = None;
-        if apply_insert_slash_below(&mut self.state, &mut self.history, block_index) {
+        if self.apply_block_edit(|s, h| apply_insert_slash_below(s, h, block_index), cx) {
             self.slash_index = 0;
             self.slash_dismissed_at = None;
-            self.finish_edit(true, cx);
             window.focus(&self.focus, cx);
         }
     }
@@ -406,29 +464,21 @@ impl ProseEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.block_menu_index = None;
-        if apply_convert_block_at(&mut self.state, &mut self.history, block_index, option) {
-            self.finish_edit(true, cx);
+        if self.apply_block_edit(|s, h| apply_convert_block_at(s, h, block_index, option), cx) {
             window.focus(&self.focus, cx);
         }
     }
 
     pub fn duplicate_block(&mut self, block_index: usize, cx: &mut Context<Self>) {
-        self.block_menu_index = None;
-        let changed = apply_duplicate_block_at(&mut self.state, &mut self.history, block_index);
-        self.finish_edit(changed, cx);
+        self.apply_block_edit(|s, h| apply_duplicate_block_at(s, h, block_index), cx);
     }
 
     pub fn delete_block(&mut self, block_index: usize, cx: &mut Context<Self>) {
-        self.block_menu_index = None;
-        let changed = apply_delete_block_at(&mut self.state, &mut self.history, block_index);
-        self.finish_edit(changed, cx);
+        self.apply_block_edit(|s, h| apply_delete_block_at(s, h, block_index), cx);
     }
 
     pub fn move_block_to(&mut self, from_index: usize, to_index: usize, cx: &mut Context<Self>) {
-        self.block_menu_index = None;
-        let changed = apply_move_block_to(&mut self.state, &mut self.history, from_index, to_index);
-        self.finish_edit(changed, cx);
+        self.apply_block_edit(|s, h| apply_move_block_to(s, h, from_index, to_index), cx);
     }
 
     pub fn open_link_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -436,33 +486,20 @@ impl ProseEditor {
             .active_link_at_cursor()
             .map(|l| l.href)
             .unwrap_or_default();
-        let palette = self.palette;
-        let input = cx.new(|cx| {
-            TextInput::new(
-                "link-url-input",
-                "https://example.com",
-                initial,
-                px(13.),
-                FontWeight::NORMAL,
-                palette,
-                cx,
-            )
-        });
-        let sub = cx.subscribe_in(&input, window, |this, input, event, window, cx| match event {
-            TextInputEvent::Submit => {
-                let href = input.read(cx).text().to_owned();
+        self.open_inline_input(
+            "link-url-input",
+            "https://example.com",
+            initial,
+            px(13.),
+            window,
+            cx,
+            |this, href, window, cx| {
                 this.inline_input = None;
-                let changed = apply_set_link(&mut this.state, &mut this.history, &href);
-                this.finish_edit(changed, cx);
+                this.apply_edit(|s, h| apply_set_link(s, h, &href), cx);
                 window.focus(&this.focus, cx);
-            }
-            TextInputEvent::Escape => this.cancel_inline_input(window, cx),
-            _ => {}
-        });
-        let handle = input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-        self.inline_input = Some(InlineInput::Link { input, _sub: sub });
-        cx.notify();
+            },
+            |input, sub| InlineInput::Link { input, _sub: sub },
+        );
     }
 
     fn caret_bounds(&self, doc_pos: usize) -> Option<Bounds<Pixels>> {
@@ -646,8 +683,7 @@ impl ProseEditor {
         let Some(target_row) = neighbor else {
             drop(layouts);
             if down && !extend {
-                let changed = apply_append_paragraph_at_end(&mut self.state, &mut self.history);
-                self.finish_edit(changed, cx);
+                self.apply_edit(apply_append_paragraph_at_end, cx);
             }
             return;
         };
@@ -738,9 +774,8 @@ impl ProseEditor {
         if cmd && mods.alt && matches!(key, "up" | "down") {
             let (_, head) = self.selection_endpoints();
             if let Some(row_idx) = self.rows.iter().position(|r| r.contains_doc_pos(head))
-                && apply_move_block(&mut self.state, &mut self.history, row_idx, key == "up")
+                && self.apply_edit(|s, h| apply_move_block(s, h, row_idx, key == "up"), cx)
             {
-                self.finish_edit(true, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -753,16 +788,13 @@ impl ProseEditor {
                 cx.notify();
             }
             "z" if cmd && mods.shift => {
-                let changed = apply_redo(&mut self.state, &mut self.history);
-                self.finish_edit(changed, cx);
+                self.apply_edit(apply_redo, cx);
             }
             "z" if cmd => {
-                let changed = apply_undo(&mut self.state, &mut self.history);
-                self.finish_edit(changed, cx);
+                self.apply_edit(apply_undo, cx);
             }
             "y" if cmd => {
-                let changed = apply_redo(&mut self.state, &mut self.history);
-                self.finish_edit(changed, cx);
+                self.apply_edit(apply_redo, cx);
             }
             "b" if cmd => self.toggle_mark(MarkKind::Bold, cx),
             "i" if cmd => self.toggle_mark(MarkKind::Italic, cx),
@@ -774,29 +806,24 @@ impl ProseEditor {
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     if key == "x" {
-                        let changed = apply_insert_text(&mut self.state, &mut self.history, "");
-                        self.finish_edit(changed, cx);
+                        self.apply_edit(|s, h| apply_insert_text(s, h, ""), cx);
                     }
                 }
             }
             "v" if cmd => self.paste_from_clipboard(cx),
             "enter" => {
-                let changed = apply_enter(&mut self.state, &mut self.history, mods.shift, cmd);
-                self.finish_edit(changed, cx);
+                self.apply_edit(|s, h| apply_enter(s, h, mods.shift, cmd), cx);
             }
             "backspace" => {
-                let changed = apply_backspace(&mut self.state, &mut self.history, mods.alt);
-                self.finish_edit(changed, cx);
+                self.apply_edit(|s, h| apply_backspace(s, h, mods.alt), cx);
             }
             "delete" => {
-                let changed = apply_delete_forward(&mut self.state, &mut self.history);
-                self.finish_edit(changed, cx);
+                self.apply_edit(apply_delete_forward, cx);
             }
             "tab" => {
-                if !apply_tab_in_code_block(&mut self.state, &mut self.history, mods.shift) {
+                if !self.apply_edit(|s, h| apply_tab_in_code_block(s, h, mods.shift), cx) {
                     return;
                 }
-                self.finish_edit(true, cx);
             }
             "left" | "home" if cmd || key == "home" => {
                 self.move_line_edge(true, mods.shift, window, cx);
@@ -826,9 +853,8 @@ impl ProseEditor {
         }
 
         if self.clicked_below_last_block(event.position)
-            && apply_append_paragraph_at_end(&mut self.state, &mut self.history)
+            && self.apply_edit(apply_append_paragraph_at_end, cx)
         {
-            self.finish_edit(true, cx);
             return;
         }
 
@@ -895,9 +921,10 @@ impl ProseEditor {
         if let Some(menu_idx) = self.block_menu_index {
             let grip_target = self.grip_bounds.get()?;
             let block_kind = &self.rows.get(menu_idx)?.kind;
-            return Some(overlays::float_below(
+            return Some(overlays::float_anchored(
                 format!("block-menu-anim-{menu_idx}"),
                 grip_target,
+                false,
                 overlays::render_block_menu(menu_idx, self.rows.len(), block_kind, palette, cx),
             ));
         }
@@ -906,18 +933,20 @@ impl ProseEditor {
             let target = self
                 .selection_anchor_bounds(sel_range)
                 .or_else(|| self.caret_bounds(head))?;
-            return Some(overlays::float_above(
+            return Some(overlays::float_anchored(
                 "link-editor-anim",
                 target,
+                true,
                 overlays::render_link_editor(input, palette),
             ));
         }
 
         if show_bubble {
             let bounds = self.selection_anchor_bounds(sel_range)?;
-            return Some(overlays::float_above(
+            return Some(overlays::float_anchored(
                 "selection-bubble-anim",
                 bounds,
+                true,
                 overlays::render_selection_bubble(active_marks, palette, cx),
             ));
         }
@@ -925,9 +954,10 @@ impl ProseEditor {
         if let Some((slash_range, options)) = active_slash {
             let slash_start = slash_range.start;
             let bounds = self.caret_bounds(slash_start)?;
-            return Some(overlays::float_below(
+            return Some(overlays::float_anchored(
                 format!("slash-menu-anim-{slash_start}"),
                 bounds,
+                false,
                 overlays::render_slash_menu(
                     &options,
                     self.slash_index.min(options.len().saturating_sub(1)),
@@ -941,9 +971,10 @@ impl ProseEditor {
         if let Some(link) = active_link {
             let link_start = link.doc_range.start;
             let bounds = self.caret_bounds(link_start)?;
-            return Some(overlays::float_below(
+            return Some(overlays::float_anchored(
                 format!("link-pill-anim-{link_start}"),
                 bounds,
+                false,
                 overlays::render_active_link_pill(&link.href, link.doc_range, palette, cx),
             ));
         }
@@ -1022,8 +1053,6 @@ impl Render for ProseEditor {
             active_link,
             cx,
         );
-
-        self.ensure_media_cached_for_rows(cx);
 
         let entity = cx.entity();
         let focus_handle = self.focus.clone();

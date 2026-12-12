@@ -1,0 +1,447 @@
+@import "tailwindcss";
+@import "@typespace/shared/styles/tokens.css";
+
+html,
+body,
+#app {
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--ed-canvas);
+  color: var(--ed-ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: var(--ed-accent-soft);
+}
+
+/* Consistent accessible focus indicator across Light & Dark themes.
+   Kept in @layer base so Tailwind utilities (e.g. focus:outline-none on
+   borderless canvas or command inputs) override it cleanly. */
+@layer base {
+  :where(a, button, input, textarea, select, [role="checkbox"], [role="slider"], [tabindex]):focus-visible {
+    outline: 2px solid var(--ed-accent);
+    outline-offset: 2px;
+  }
+}
+
+.ProseMirror:focus-visible,
+#editor-main:focus-visible {
+  outline: none;
+}
+
+/* Visually hidden skip link that appears cleanly on keyboard focus */
+.typespace-skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 70;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--ed-bubble-bg);
+  color: var(--ed-bubble-ink);
+  border: 1px solid var(--ed-bubble-border);
+  box-shadow: var(--ed-shadow-pop);
+}
+
+.typespace-skip-link:not(:focus):not(:focus-within) {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Freeze color/surface transitions during theme switches so every component repaints in one frame */
+html[data-theme-switching="true"],
+html[data-theme-switching="true"] *,
+html[data-theme-switching="true"] *::before,
+html[data-theme-switching="true"] *::after {
+  transition: none !important;
+}
+
+/* Sidebar smooth collapse/expand rail (desktop edge-anchored slide, mobile overlay drawer) */
+.typespace-sidebar-backdrop {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.typespace-sidebar-backdrop[data-open="false"] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.typespace-sidebar-shell {
+  width: 240px;
+  flex-shrink: 0;
+  height: 100%;
+  display: flex;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+
+.typespace-sidebar-shell[data-open="false"] {
+  width: 0;
+  pointer-events: none;
+}
+
+.typespace-sidebar-panel {
+  width: 240px;
+  flex-shrink: 0;
+  height: 100%;
+  opacity: 1;
+  translate: none;
+}
+
+.typespace-sidebar-shell[data-open="false"] .typespace-sidebar-panel {
+  opacity: 0.35;
+}
+
+@media (max-width: 767px) {
+  .typespace-sidebar-shell {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 50;
+    width: 240px;
+    justify-content: flex-start;
+    overflow: visible;
+    pointer-events: auto;
+  }
+
+  .typespace-sidebar-shell[data-open="false"] {
+    width: 240px;
+    pointer-events: none;
+  }
+
+  .typespace-sidebar-panel {
+    box-shadow: var(--ed-shadow-pop);
+  }
+
+  .typespace-sidebar-shell[data-open="false"] .typespace-sidebar-panel {
+    opacity: 0;
+    translate: -100% 0;
+  }
+}
+
+/* Smooth folder accordion & chevron */
+.typespace-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.typespace-collapse[data-open="false"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.typespace-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+  min-width: 0;
+}
+
+.typespace-collapse-inner[data-menu-open="true"] {
+  overflow: visible;
+}
+
+.typespace-chevron {
+  display: inline-flex;
+  transform: rotate(0deg);
+}
+
+.typespace-chevron[data-open="true"] {
+  transform: rotate(90deg);
+}
+
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes savingDelayIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.typespace-saving-delay {
+  opacity: 0;
+  animation: savingDelayIn 180ms ease 300ms forwards;
+}
+
+@keyframes savedFade {
+  0%,
+  72% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.typespace-saved-flash {
+  animation: savedFade 1.8s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .typespace-sidebar-backdrop {
+    transition: opacity 200ms ease;
+  }
+
+  .typespace-sidebar-shell {
+    transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .typespace-sidebar-panel {
+    transition:
+      translate 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease;
+  }
+
+  .typespace-collapse {
+    transition:
+      grid-template-rows 190ms cubic-bezier(0.16, 1, 0.3, 1),
+      opacity 140ms ease;
+  }
+
+  .typespace-chevron {
+    transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .typespace-pop {
+    animation: popIn 130ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .typespace-fade {
+    animation: fadeIn 140ms ease-out;
+  }
+
+  .typespace-toast-in {
+    animation: toastIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .typespace-gutter {
+    transition:
+      top 140ms cubic-bezier(0.16, 1, 0.3, 1),
+      opacity 140ms ease;
+  }
+}
+
+/* Auto-growing wrapping page title textarea */
+.typespace-title-input {
+  field-sizing: content;
+  resize: none;
+  overflow: hidden;
+  display: block;
+}
+
+/* ProseMirror Modular Canvas Blocks */
+.ProseMirror {
+  outline: none;
+  caret-color: var(--ed-accent);
+  min-height: 28vh;
+  word-wrap: break-word;
+}
+
+.ProseMirror[data-empty="true"] > p:first-child {
+  position: relative;
+}
+
+.ProseMirror[data-empty="true"] > p:first-child::before {
+  content: "Write, or type '/' for blocks…";
+  position: absolute;
+  inset: 0 auto auto 0;
+  color: var(--ed-ink-muted);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.ProseMirror p {
+  font-size: 16px;
+  line-height: 1.74;
+  margin: 0.45rem 0;
+}
+
+.ProseMirror h1 {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.28;
+  letter-spacing: -0.022em;
+  margin: 1.6rem 0 0.45rem;
+  scroll-margin-top: 72px;
+}
+
+.ProseMirror h2 {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  margin: 1.35rem 0 0.35rem;
+  scroll-margin-top: 72px;
+}
+
+.ProseMirror blockquote {
+  border-left: 2px solid var(--ed-accent);
+  padding-left: 1.25rem;
+  font-size: 18.5px;
+  font-style: italic;
+  line-height: 1.6;
+  margin: 1.15rem 0;
+  color: var(--ed-ink-2);
+}
+
+.ProseMirror [data-block="callout"] {
+  background: var(--ed-subtle);
+  border: 1px solid var(--ed-border);
+  border-radius: 12px;
+  padding: 0.9rem 1.1rem;
+  margin: 1rem 0;
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--ed-ink);
+}
+
+.ProseMirror [data-block="checklist"] {
+  font-size: 16px;
+  line-height: 1.7;
+}
+
+.ProseMirror pre {
+  background: var(--ed-code-block-bg);
+  border: 1px solid var(--ed-border);
+  border-radius: 12px;
+  padding: 0.95rem 1.1rem;
+  margin: 1.1rem 0;
+  overflow-x: auto;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ed-ink);
+}
+
+.ProseMirror pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  border-radius: 0;
+  font-size: inherit;
+}
+
+.ProseMirror code {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.87em;
+  background: var(--ed-code-bg);
+  color: var(--ed-accent);
+  padding: 0.1em 0.38em;
+  border-radius: 5px;
+}
+
+.ProseMirror mark {
+  background: var(--ed-highlight);
+  color: inherit;
+  padding: 0.04em 0.22em;
+  border-radius: 4px;
+}
+
+.ProseMirror a {
+  color: var(--ed-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+  cursor: pointer;
+}
+
+.ProseMirror a:hover {
+  text-decoration-thickness: 1.5px;
+}
+
+.ProseMirror hr {
+  border: none;
+  border-top: 1px solid var(--ed-border);
+  margin: 1.75rem 0;
+  border-radius: 999px;
+}
+
+.ProseMirror hr.ProseMirror-selectednode {
+  border-top-color: var(--ed-accent);
+  box-shadow: 0 0 0 2px var(--ed-accent-soft);
+}
+
+.ProseMirror figure[data-block="image"].ProseMirror-selectednode > div {
+  box-shadow: 0 0 0 2px var(--ed-accent);
+  border-color: var(--ed-accent);
+}
+
+/* Subtle hair-thin scrollbar inside scrollable panes */
+#workspace-scroll,
+.typespace-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ed-border-strong) transparent;
+}
+
+@supports not (scrollbar-color: auto) {
+  #workspace-scroll,
+  .typespace-scroll {
+    scrollbar-width: auto;
+  }
+
+  #workspace-scroll::-webkit-scrollbar,
+  .typespace-scroll::-webkit-scrollbar {
+    width: 7px;
+  }
+
+  #workspace-scroll::-webkit-scrollbar-track,
+  .typespace-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  #workspace-scroll::-webkit-scrollbar-thumb,
+  .typespace-scroll::-webkit-scrollbar-thumb {
+    background: var(--ed-border);
+    border-radius: 999px;
+  }
+
+  #workspace-scroll::-webkit-scrollbar-thumb:hover,
+  .typespace-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--ed-border-strong);
+  }
+}

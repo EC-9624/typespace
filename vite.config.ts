@@ -1,7 +1,11 @@
+import path from "node:path"
 import tailwindcss from "@tailwindcss/vite"
 import { defineConfig } from "vite"
 
+const rootDir = import.meta.dirname
+
 export default defineConfig({
+  root: path.resolve(rootDir, "apps/web"),
   plugins: [tailwindcss()],
   server: {
     host: true,
@@ -13,6 +17,8 @@ export default defineConfig({
     },
   },
   build: {
+    outDir: path.resolve(rootDir, "dist"),
+    emptyOutDir: true,
     rolldownOptions: {
       output: {
         manualChunks(id) {

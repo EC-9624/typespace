@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      const raw = localStorage.getItem("typespace_studio_v2");
+      const parsed = raw ? JSON.parse(raw) : null;
+      const theme = parsed && (parsed.theme === "dark" || parsed.theme === "light") ? parsed.theme : null;
+      if (theme) {
+        document.documentElement.setAttribute("data-theme", theme);
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.setAttribute("content", theme);
+      }
+    } catch {}
+  </script>
+  <title>Typespace</title>
+</head>
+<body class="m-0 p-0 antialiased">
+  <div id="app"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

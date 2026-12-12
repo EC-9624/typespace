@@ -136,8 +136,8 @@ const table = sqliteTable("session", {
 
 ### Testing
 
-- **Co-locate 1:1 with the module under test** (`export.ts` → `export.test.ts`, `block-commands.ts` → `block-commands.test.ts`, `sidebar.ts` → `sidebar.test.ts`). Test files must respect the same layer boundaries as production code (e.g., `src/shared/**/*.test.ts` never imports from `src/client/editor/` or `src/client/ui/`).
-- **Cover every exported runtime symbol**: Each behavioral module's `*.test.ts` file should contain a `describe("<exportedSymbol>", ...)` block for every exported runtime function, `Layer`, `Mount`, or `Html.component` (thin declaration/wiring files and HTTP route handlers are covered via `tsc`, contract suites, and `src/server/http/router.test.ts`).
+- **Co-locate 1:1 with the module under test** (`export.ts` → `export.test.ts`, `block-commands.ts` → `block-commands.test.ts`, `sidebar.ts` → `sidebar.test.ts`). Test files must respect the same layer boundaries as production code (e.g., `packages/shared/src/**/*.test.ts` never imports from `apps/web/src/editor/` or `apps/web/src/ui/`).
+- **Cover every exported runtime symbol**: Each behavioral module's `*.test.ts` file should contain a `describe("<exportedSymbol>", ...)` block for every exported runtime function, `Layer`, `Mount`, or `Html.component` (thin declaration/wiring files and HTTP route handlers are covered via `tsc`, contract suites, and `apps/server/src/http/router.test.ts`).
 - **One behavior per test, grouped by `describe`**: Keep each test focused on a single capability (Arrange → Act → Assert). Avoid kitchen-sink tests that chain unrelated scenarios in a single `it` block.
 - **Prefer small fixture builders over copy-paste setup**: Extract lightweight local builders (`makeStory`, `makeDoc`, `makeState`) so splitting tests stays concise.
 - **Use `it(...)` for pure synchronous code and `it.effect(...)` for Effects**: Do not wrap pure synchronous assertions in `Effect.sync`.

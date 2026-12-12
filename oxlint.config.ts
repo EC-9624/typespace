@@ -13,6 +13,8 @@ export default defineConfig({
     ".pi/**",
     ".roo/**",
     ".windsurf/**",
+    "apps/native/**",
+    "contracts/**",
     "dist/**",
     "tools/oxlint/anti-slop/**",
   ],

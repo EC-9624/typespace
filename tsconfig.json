@@ -23,6 +23,13 @@
       }
     ]
   },
-  "include": ["src/**/*.ts", "vite.config.ts", "vitest.config.ts", "oxlint.config.ts"],
-  "exclude": ["node_modules", "dist", "tools/oxlint/anti-slop"]
+  "include": [
+    "packages/*/src/**/*.ts",
+    "apps/*/src/**/*.ts",
+    "scripts/**/*.ts",
+    "vite.config.ts",
+    "vitest.config.ts",
+    "oxlint.config.ts"
+  ],
+  "exclude": ["node_modules", "dist", "apps/native", "tools/oxlint/anti-slop"]
 }

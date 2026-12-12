@@ -1,0 +1,17 @@
+{
+  "name": "@typespace/server",
+  "version": "0.1.0-beta.1",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./http/router": "./src/http/router.ts",
+    "./repos/in-memory-server-repo": "./src/repos/in-memory-server-repo.ts"
+  },
+  "scripts": {
+    "start": "bun run src/index.ts"
+  },
+  "dependencies": {
+    "@typespace/shared": "workspace:*"
+  }
+}

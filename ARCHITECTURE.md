@@ -1,7 +1,7 @@
 # Typespace — Full-Stack System Design & Database Architecture
 
 > [!NOTE]
-> **Unified Stack**: **Effect 4.2** (`effect@4.2.0`) end-to-end — **`effect/ui` + `effect/ui/kit`** on the frontend, **Vanilla ProseMirror** as an isolated Effect-managed editor island, **Effect `HttpApi`** on the server, **SQLite (`bun:sqlite` + `drizzle-orm/bun-sqlite`)** for persistence, and **local / R2-compatible media storage**. Zero React, zero TipTap.
+> **Status (`0.1.0-beta.1`) & Unified Stack**: Typespace is currently in **beta** as a multi-client monorepo. **Effect 4.2** (`effect@4.2.0`) powers the web app (`apps/web/`, `effect/ui` + Vanilla ProseMirror island) and server (`apps/server/`, `effect/http-api` + SQLite `bun:sqlite` + Drizzle), while **Rust + GPUI + `prosemirror-rs`** powers the native desktop app (`apps/native/`). Both clients share schemas and contracts from `packages/shared/` and `contracts/`. Zero React, zero TipTap.
 
 ---
 
@@ -9,20 +9,28 @@
 
 ```mermaid
 flowchart TB
-    subgraph Client["Web Client (Vite + effect/ui + Vanilla ProseMirror Island)"]
+    subgraph WebClient["Web Client (Vite + effect/ui + Vanilla ProseMirror Island)"]
       SHELL["2-Zone effect/ui Shell<br/>(Sidebar · Header · Canvas · Popovers)"]
       PM["EditorEngine Service<br/>(Vanilla ProseMirror Island in Custom Element)"]
-      BUF["Local Storage Sync / Buffer<br/>(localStorage + HttpApi Sync)"]
+      BUF["WorkspaceSync & Events Client<br/>(localStorage buffer · HttpApi · SSE)"]
       SHELL <-->|"Stream<EditorEvent> / Command"| PM
-      SHELL --> BUF
+      SHELL <--> BUF
     end
 
-    subgraph Server["Effect 4.2 Backend (Bun + effect/httpapi)"]
+    subgraph NativeClient["Native Desktop Client (Rust + GPUI + prosemirror-rs)"]
+      NSHELL["GPUI Shell & ProseEditor<br/>(Sidebar · Header · Canvas · Search)"]
+      NSYNC["HttpSync & SSE Subscriber<br/>(workspace.json crash buffer · media-cache/)"]
+      NSHELL <--> NSYNC
+    end
+
+    subgraph Server["Effect 4.2 Backend (Bun + effect/http-api)"]
       API["Schema-First HttpApi Router<br/>(Auto-Typed Client + OpenAPI)"]
+      SSE["WorkspaceEventsService & SSE Route<br/>(PubSub · GET /api/workspaces/:wsId/events)"]
       PAGESVC["Page & Folder Repository<br/>(Optimistic Lock · Soft Delete)"]
       MEDIASVC["Media Upload Service<br/>(MIME & Size Validation · Binary Serving)"]
       API --> PAGESVC
       API --> MEDIASVC
+      API -->|"WorkspaceChangeEvent"| SSE
     end
 
     subgraph Data["Persistence Tier"]
@@ -30,8 +38,12 @@ flowchart TB
       OBJ[("Media Storage<br/>(Local disk / In-memory)")]
     end
 
-    SHELL -->|"Typed HttpApiClient"| API
-    SHELL -->|"PUT /api/media/upload/:id"| MEDIASVC
+    BUF -->|"HttpApi + x-typespace-client-id"| API
+    BUF -->|"PUT /api/media/upload/:id"| MEDIASVC
+    SSE -.->|"SSE workspace_change"| BUF
+    NSYNC -->|"HTTP/1.1 + x-typespace-client-id"| API
+    NSYNC -->|"PUT /api/media/upload/:id"| MEDIASVC
+    SSE -.->|"SSE workspace_change"| NSYNC
     PAGESVC --> PG
     MEDIASVC --> OBJ
 ```
@@ -117,20 +129,21 @@ erDiagram
 
 ---
 
-## 3. Effect `HttpApi` Contract (Shared Schema, Zero Drift)
+## 3. Effect `HttpApi` Contract & Live SSE Stream (Shared Schema, Zero Drift)
 
-Because Effect 4.2 ships schema-first `HttpApi`, the backend route definitions automatically generate the frontend `HttpApiClient`—if an AI agent changes a field in a request or response `Schema`, both server and client fail TypeScript compilation immediately.
+Because Effect 4.2 ships schema-first `HttpApi`, the backend route definitions automatically generate the frontend `HttpApiClient` and deterministic cross-client contract artifacts (`contracts/openapi.json` and `contracts/prosemirror-schema.json`, regenerated with `bun run contracts:generate` and enforced in CI via `bun run contracts:check`). If a field changes in a request or response `Schema`, TypeScript compilation and contract checks catch drift immediately.
 
 | Endpoint | Request / Behavior | Response / Typed Errors |
 | :--- | :--- | :--- |
 | `GET /api/workspaces/:wsId/tree` | Loads folders + lightweight page metadata (omits `draft_doc` JSON for fast initial paint) | `{ folders, pages }` |
+| `GET /api/workspaces/:wsId/events` | Server-Sent Events (SSE) stream protected by optional Bearer auth; emits `event: connected`, `event: workspace_change` (`WorkspaceChangeEvent` JSON), and periodic `: keepalive` comments (25s) | `text/event-stream; charset=utf-8` |
 | `GET /api/pages/:id` | Loads full page including `draft_doc` & `draft_version` | `PageRecord` \| `PageNotFoundError` |
-| `POST /api/pages` | Creates new page in optional `folderId` | `PageRecord` |
-| `PATCH /api/pages/:id` | Debounced autosave (`expectedVersion`, optional `folderId`, `title`, `draftDoc`) | `{ id, draftVersion, updatedAt }` \| `VersionConflictError (409)` |
-| `DELETE /api/pages/:id` | Sets `deleted_at = NOW()` (soft delete) | `{ deletedAt }` |
+| `POST /api/pages` | Creates new page in optional `folderId` (attaches optional `x-typespace-client-id`) | `PageRecord` |
+| `PATCH /api/pages/:id` | Debounced autosave (`expectedVersion`, optional `folderId`, `title`, `sortOrder`, `draftDoc`) | `{ id, draftVersion, updatedAt }` \| `VersionConflictError (409)` |
+| `DELETE /api/pages/:id` | Sets `deleted_at = NOW()` (soft delete) | `{ id, deletedAt }` |
 | `POST /api/pages/:id/restore` | Clears `deleted_at` (powers Undo Toast) | `PageMeta` |
 | `POST /api/folders` / `PATCH` / `DELETE` | Create, rename, toggle open, reorder, or delete folder (deleting a folder atomically sets `pages.folder_id = NULL` inside a SQL transaction) | `FolderRecord` \| `FolderNotFoundError` |
-| `POST /api/media/presign` | Validates MIME (`image/jpeg, png, webp, avif, gif`) & `byteSize <= 10MB`, inserts asset, returns upload/public URL | `{ assetId, uploadUrl, publicUrl }` \| `InvalidMediaError` |
+| `POST /api/media/presign` | Validates MIME (`image/jpeg, png, webp, avif, gif`) & `byteSize <= 10MB`, inserts asset, returns upload/public URL | `{ assetId, storageKey, uploadUrl, publicUrl }` \| `InvalidMediaError` |
 | `PUT /api/media/upload/:id` | Validates image magic bytes & size, writes binary object | `204 No Content` |
 | `POST /api/media/:id/confirm` | Verifies uploaded payload exists, marks `ready` (unconfirmed assets are rejected by `GET /media/*` and swept by orphan cleanup) | `MediaAssetRecord` \| `InvalidMediaError` |
 | `GET /media/:wsId/:filename` | Serves confirmed (`ready`) stored binary image | Binary image response |
@@ -167,27 +180,35 @@ sequenceDiagram
     end
 ```
 
-### B. Direct Image Upload
-1. User inserts `/image` or drops/picks a file in the image node view Pill.
-2. Client shows instant preview while running image upload through `ClientMediaService`.
-3. Server validates MIME/size, accepts binary `PUT /api/media/upload/:id`, confirms the asset, and ProseMirror updates the `image_block` node attribute cleanly.
+### B. Direct Image Upload & Native Media Cache
+1. User inserts `/image` or drops/picks a file in the image node view Pill (web) or pastes/imports an image (native).
+2. Both web (`ClientMediaService`) and native (`MediaClient`) run the 3-step pipeline: `POST /api/media/presign` → binary `PUT /api/media/upload/:id` (with server magic-byte validation) → `POST /api/media/:id/confirm`.
+3. On native desktop, uploaded and remotely fetched `/media/...` images are also written to `<app_data_dir>/media-cache/` with in-flight download deduplication and offline local-storage fallback.
+
+### C. Live Cross-Client SSE Sync
+1. Every client generates a per-session `clientId` and sends it in the `x-typespace-client-id` request header on mutations.
+2. After any successful page (`page_created`, `page_saved`, `page_deleted`, `page_restored`) or folder (`folder_created`, `folder_updated`, `folder_deleted`) mutation, `apps/server` publishes a `WorkspaceChangeEvent` (`{ type, workspaceId, entityId, version, clientId, timestamp }`) to `WorkspaceEventsService` (backed by an Effect `PubSub`).
+3. Connected clients subscribe to `GET /api/workspaces/:wsId/events` (with optional `Authorization: Bearer <token>` and `idleTimeout: 0` on `Bun.serve`). The server subscribes eagerly before emitting `event: connected`, streams matching `event: workspace_change` frames, and sends `: keepalive` comments every 25 seconds.
+4. Both web (`WorkspaceEventsClient`) and native (`sync/events.rs`) ignore events matching their own `clientId`, refresh the workspace immediately when idle, defer remote refreshes while local debounced edits or saves are in flight (preserving optimistic-lock `409` conflict handling), and run a catch-up refresh after reconnecting with bounded exponential backoff. Header connection chrome stays silent while connected or in local mode and calmly surfaces `Reconnecting…` / `Offline` only when disconnected.
 
 ---
 
-## 5. Swappable Effect `Layer` Strategy (Local-First Now → SQLite Later)
+## 5. Swappable Effect `Layer` Strategy & Native Sync Config
 
-Because UI `Command`s depend only on Effect `Context.Service` interfaces (`WorkspaceSyncService`, `ClientMediaService`, `EditorEngineService`), the app works locally on Day 1 and swaps in HTTP + SQLite persistence by composing `Layer`s in `main.ts`:
+Because web UI `Command`s and `Subscription`s depend only on Effect `Context.Service` interfaces (`WorkspaceSyncService`, `WorkspaceEventsClient`, `ClientMediaService`, `EditorEngineService`), the web app works locally on Day 1 and swaps in HTTP + SQLite + SSE sync by composing `Layer`s in `apps/web/src/main.ts`:
 
 ```text
 Day 1 (Local-First / Zero Infra):
-  AppLayer = LocalWorkspaceSync + LocalMediaClient + EditorEngineBrowserLayer
+  AppLayer = LocalWorkspaceSync + NoopWorkspaceEvents + LocalMediaClient + EditorEngineBrowserLayer
 
-Day 2 (Full-Stack SQLite Server):
-  AppLayer = HttpWorkspaceSync  + HttpMediaClient  + EditorEngineBrowserLayer
+Day 2 (Full-Stack SQLite Server + Live SSE):
+  AppLayer = HttpWorkspaceSync  + HttpWorkspaceEvents + HttpMediaClient  + EditorEngineBrowserLayer
 
 CI / Automated Tests (Browser-Free):
-  TestLayer = InMemoryWorkspaceStorage + MockMediaClient + EditorEngineHeadlessLayer
+  TestLayer = InMemoryWorkspaceStorage + TestWorkspaceEvents + MockMediaClient + EditorEngineHeadlessLayer
 ```
+
+On **Native Desktop (`apps/native/`)**, `SyncConfig` (`src/config.rs`) reads `<app_data_dir>/config.json` overlaid with `TYPESPACE_API_URL`, `TYPESPACE_API_TOKEN`, and `TYPESPACE_WORKSPACE_ID` (defaulting to `00000000-0000-4000-8000-000000000001`). When `api_url` is unset, `apps/native` uses `LocalSync` (`workspace.json`) silently; when set, it switches to `HttpSync` (backed by the local `workspace.json` crash buffer), `MediaClient` (`media-cache/`), and the background SSE subscriber.
 
 ---
 
@@ -196,71 +217,88 @@ CI / Automated Tests (Browser-Free):
 ```text
 typespace/
 ├── DESIGN.md                         # Canonical Typespace Design System
-├── package.json                      # Pinned effect@4.2.0 + prosemirror-* + vite + tailwind
+├── package.json                      # Root Bun workspace (v0.1.0-beta.1) + root scripts
 ├── tsconfig.json                     # strict: true, exactOptionalPropertyTypes: true
-├── native/                           # Native Rust desktop app (GPUI + prosemirror-rs)
-│   ├── Cargo.toml                    # GPUI, gpui_platform, prosemirror-rs
-│   ├── rust-toolchain.toml           # Pinned Rust 1.100.0 toolchain
-│   └── src/
-│       ├── main.rs                   # GPUI window bootstrap & keyboard bindings
-│       ├── schema.rs                 # Wire-compatible Typespace ProseMirror schema
-│       ├── workspace.rs              # Pure WorkspaceData, onboarding seeds & atomic JSON persistence
-│       ├── theme.rs / icons.rs       # Warm Alabaster / Soft Obsidian tokens & Lucide SVG atlas
-│       ├── text_input.rs             # Reusable single-line IME/selection input
-│       ├── editor/                   # ProseEditor, commands, overlays, image_view, media
-│       └── shell/                    # App shell, sidebar, header, Cmd+K search palette
-└── src/
-    ├── shared/                       # 100% Pure Effect + Schema, tokens & icon paths (zero DOM/SQL)
-    │   ├── domain/
-    │   │   ├── document.ts           # TypespaceDoc, Block schemas, seed notes/folders
-    │   │   ├── workspace.ts          # WorkspaceSyncService & domain errors
-    │   │   └── export.ts             # Pure TypespaceDoc -> Markdown exporter
-    │   ├── api/
-    │   │   ├── contracts.ts          # Shared DTOs (WorkspaceTree, PageRecord, SavePageInput, ...)
-    │   │   └── typespace-api.ts      # Shared client-safe HttpApi contract
-    │   ├── icons/icon-paths.ts       # Pure SVG path definitions shared by UI & NodeViews
-    │   └── styles/tokens.css         # Typespace Light/Dark CSS tokens
-    ├── client/
-    │   ├── main.ts                   # Frontend entry point mounting AppShell
-    │   ├── styles/app.css            # Memo canvas and ProseMirror block styles
-    │   ├── services/                 # Swappable Frontend Effect Services & Layers
-    │   │   ├── api-client.ts         # Typed HttpApiClient connecting to src/server
-    │   │   ├── local-storage-workspace.ts # Day 1 zero-infra localStorage persistence
-    │   │   ├── workspace-sync.ts     # HttpApi sync layer + localStorage buffer + conflict handling
-    │   │   └── media-client.ts       # ClientMediaService (presign + binary upload)
-    │   ├── editor/                   # Isolated Vanilla ProseMirror Island (zero ui/ imports)
-    │   │   ├── schema.ts             # ProseMirror Schema synced 1:1 with shared/domain/document.ts
-    │   │   ├── contract.ts           # EditorEngineService tag, EditorAction & EditorEvent unions
-    │   │   ├── commands/             # mark-commands, media-commands, block-commands
-    │   │   ├── plugins.ts            # Input rules (#, >, [], ---, ```), slash trigger, keymap
-    │   │   ├── drag-drop.ts          # Block drag/drop reordering plugin
-    │   │   ├── node-views/           # dom-icons, shared, checklist-view, image-view
-    │   │   ├── engine-browser.ts     # Scoped browserLayer EditorView engine
-    │   │   └── engine-headless.ts    # Deterministic headless testLayer engine
-    │   └── ui/                       # Pure effect/ui + effect/ui/html Components
-    │       ├── icons.ts              # Declarative 14px SVG stroke icon registry
-    │       ├── mount/                # editor-mount.ts, a11y-mount.ts, theme-mount.ts DOM bridges
-    │       ├── features/             # Stateful Html.component features
-    │       │   ├── sidebar/          # sidebar.ts, sidebar-view.ts (Folders, Drag-to-Reorder, ContextMenu, Theme)
-    │       │   ├── header/           # Scroll-reactive bar, Breadcrumb, collapsed Search fallback, transient save status
-    │       │   ├── editor-overlays/  # Selection Bubble, Slash Picker, Block Gutter & Action Menu
-    │       │   ├── search-palette/   # Workspace quick search palette (Cmd+K)
-    │       │   └── undo-toast/       # Timed undo notification toast
-    │       └── shell/                # app-model.ts, shortcuts.ts, app-shell.ts & app-shell-view.ts
-    └── server/                       # Effect 4.2 Backend (HttpApi + Drizzle/bun:sqlite)
-        ├── index.ts                  # Bun entrypoint
-        ├── services.ts               # ServerRepoService & MediaService interfaces
-        ├── db/
-        │   ├── client.ts             # bun:sqlite + Drizzle client layer (WAL, busy_timeout, user_version migrations)
-        │   ├── schema.ts             # Drizzle sqliteTable schema (snake_case)
-        │   └── migrations/           # 001_init.sql, 002_page_sort_order.sql
-        ├── features/                 # Vertical feature slices
-        │   ├── workspaces/handler.ts
-        │   ├── pages/handler.ts
-        │   ├── folders/handler.ts
-        │   └── media/                # handler.ts, media-service.ts
-        ├── http/router.ts            # Combined HttpApi + raw media binary router
-        └── repos/                    # repo-helpers.ts, drizzle-{pages,folders,server-repo}.ts, in-memory-server-repo.ts, server-repo.contract.ts
+├── contracts/                        # Deterministically generated cross-client contracts
+│   ├── openapi.json                  # OpenAPI 3.1 spec from TypespaceApi
+│   └── prosemirror-schema.json       # Canonical ProseMirror node/mark spec (shared by web & native)
+├── scripts/
+│   └── generate-contracts.ts         # Generator & drift checker (contracts:generate / contracts:check)
+├── packages/
+│   └── shared/                       # @typespace/shared — 100% Pure Effect + Schema, tokens & icon paths (zero DOM/SQL)
+│       ├── package.json
+│       └── src/
+│           ├── domain/
+│           │   ├── document.ts       # TypespaceDoc, Block schemas, seed notes/folders
+│           │   ├── prosemirror-spec.ts # Canonical framework-agnostic ProseMirror node & mark spec
+│           │   ├── workspace.ts      # WorkspaceSyncService & domain errors
+│           │   └── export.ts         # Pure TypespaceDoc -> Markdown exporter
+│           ├── api/
+│           │   ├── contracts.ts      # Shared DTOs (WorkspaceTree, PageRecord, SavePageInput, ...)
+│           │   └── typespace-api.ts  # Shared client-safe HttpApi contract
+│           ├── icons/icon-paths.ts   # Pure SVG path definitions shared by UI & NodeViews
+│           └── styles/tokens.css     # Typespace Light/Dark CSS tokens
+└── apps/
+    ├── native/                       # Native Rust desktop app (GPUI + prosemirror-rs, v0.1.0-beta.1)
+    │   ├── Cargo.toml                # GPUI, gpui_platform, prosemirror-rs
+    │   ├── rust-toolchain.toml       # Pinned Rust 1.100.0 toolchain
+    │   └── src/
+    │       ├── main.rs               # GPUI window bootstrap & keyboard bindings
+    │       ├── config.rs             # SyncConfig (config.json + TYPESPACE_API_* env overlay)
+    │       ├── schema.rs             # Embeds contracts/prosemirror-schema.json via include_str!
+    │       ├── workspace.rs          # Pure WorkspaceData, onboarding seeds & atomic JSON persistence
+    │       ├── sync/                 # LocalSync, HttpSync, HTTP/1.1 transport, MediaClient, SSE events
+    │       ├── theme.rs / icons.rs   # Warm Alabaster / Soft Obsidian tokens & Lucide SVG atlas
+    │       ├── text_input.rs         # Reusable single-line IME/selection input
+    │       ├── editor/               # ProseEditor, commands, overlays, image_view, media
+    │       └── shell/                # App shell, sidebar, header, Cmd+K search palette
+    ├── web/                          # @typespace/web — Vite + effect/ui + Vanilla ProseMirror SPA
+    │   ├── package.json
+    │   ├── index.html
+    │   └── src/
+    │       ├── main.ts               # Frontend entry point mounting AppShell
+    │       ├── styles/app.css        # Memo canvas and ProseMirror block styles
+    │       ├── services/             # Swappable Frontend Effect Services & Layers
+    │       │   ├── api-client.ts     # Typed HttpApiClient + x-typespace-client-id & Bearer headers
+    │       │   ├── local-storage-workspace.ts # Day 1 zero-infra localStorage persistence
+    │       │   ├── workspace-sync.ts # HttpApi sync layer + localStorage buffer + conflict handling
+    │       │   ├── workspace-events.ts # WorkspaceEventsClient (SSE stream, echo filter, backoff)
+    │       │   └── media-client.ts   # ClientMediaService (presign + binary upload)
+    │       ├── editor/               # Isolated Vanilla ProseMirror Island (zero ui/ imports)
+    │       │   ├── schema.ts         # ProseMirror Schema derived from @typespace/shared/domain/prosemirror-spec
+    │       │   ├── contract.ts       # EditorEngineService tag, EditorAction & EditorEvent unions
+    │       │   ├── commands/         # mark-commands, media-commands, block-commands
+    │       │   ├── plugins.ts        # Input rules (#, >, [], ---, ```), slash trigger, keymap
+    │       │   ├── drag-drop.ts      # Block drag/drop reordering plugin
+    │       │   ├── node-views/       # dom-icons, shared, checklist-view, image-view
+    │       │   ├── engine-browser.ts # Scoped browserLayer EditorView engine
+    │       │   └── engine-headless.ts # Deterministic headless testLayer engine
+    │       └── ui/                   # Pure effect/ui + effect/ui/html Components
+    │           ├── icons.ts          # Declarative 14px SVG stroke icon registry
+    │           ├── mount/            # editor-mount.ts, a11y-mount.ts, theme-mount.ts DOM bridges
+    │           ├── features/         # Stateful Html.component features
+    │           │   ├── sidebar/      # sidebar.ts, sidebar-view.ts (Folders, Drag-to-Reorder, ContextMenu, Theme)
+    │           │   ├── header/       # Scroll-reactive bar, Breadcrumb, collapsed Search fallback, transient save status
+    │           │   ├── editor-overlays/ # Selection Bubble, Slash Picker, Block Gutter & Action Menu
+    │           │   ├── search-palette/ # Workspace quick search palette (Cmd+K)
+    │           │   └── undo-toast/   # Timed undo notification toast
+    │           └── shell/            # app-model.ts, shortcuts.ts, app-shell.ts & app-shell-view.ts
+    └── server/                       # @typespace/server — Effect 4.2 Backend (HttpApi + Drizzle/bun:sqlite)
+        ├── package.json
+        └── src/
+            ├── index.ts              # Bun entrypoint
+            ├── services.ts           # ServerRepoService & MediaService interfaces
+            ├── db/
+            │   ├── client.ts         # bun:sqlite + Drizzle client layer (WAL, busy_timeout, user_version migrations)
+            │   ├── schema.ts         # Drizzle sqliteTable schema (snake_case)
+            │   └── migrations/       # 001_init.sql, 002_page_sort_order.sql
+            ├── features/             # Vertical feature slices
+            │   ├── workspaces/       # handler.ts, events-service.ts (PubSub), events-routes.ts (SSE)
+            │   ├── pages/handler.ts
+            │   ├── folders/handler.ts
+            │   └── media/            # handler.ts, media-service.ts
+            ├── http/router.ts        # Combined HttpApi + raw media binary + SSE router
+            └── repos/                # repo-helpers.ts, drizzle-{pages,folders,server-repo}.ts, in-memory-server-repo.ts, server-repo.contract.ts
 ```
 
 ---

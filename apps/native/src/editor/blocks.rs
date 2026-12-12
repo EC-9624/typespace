@@ -7,8 +7,7 @@ use prosemirror_rs::model::Node;
 use prosemirror_rs::EditorState;
 use serde_json::Value;
 
-use crate::text_input::{byte_to_utf16, utf16_to_byte};
-use crate::theme::ThemePalette;
+use typespace_ui::{ThemePalette, byte_to_utf16, utf16_to_byte};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkKind {

@@ -4,11 +4,11 @@ use gpui::{prelude::*, *};
 
 use crate::editor::ProseEditor;
 use crate::editor::media::{ImageResizeState, ResizeSide};
-use crate::icons::{Icon, icon};
-use crate::text_input::TextInput;
-use crate::theme::ThemePalette;
-use crate::theme_tokens::{RADIUS_PILL, RADIUS_XL};
-use crate::ui::{ButtonVariant, IconButtonSurface, button, floating_pill, icon_button};
+use typespace_ui::theme_tokens::{RADIUS_PILL, RADIUS_XL};
+use typespace_ui::{
+    ButtonVariant, Icon, IconButtonSurface, TextInput, ThemePalette, button, floating_pill, icon,
+    icon_button,
+};
 
 pub struct ImageBlockProps<'a> {
     pub row_index: usize,
@@ -63,7 +63,7 @@ fn render_empty_image_bar(
                     ButtonVariant::Ghost,
                     palette,
                 )
-                .py_0p5()
+                .py(px(2.))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.submit_image_url_input(window, cx);
                 }))
@@ -79,7 +79,6 @@ fn render_empty_image_bar(
                 .icon_size(px(12.))
                 .muted(true)
                 .tooltip("Cancel")
-                .build()
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.cancel_inline_input(window, cx);
                 })),
@@ -150,7 +149,6 @@ fn render_empty_image_bar(
                         .icon_size(px(12.))
                         .muted(true)
                         .tooltip("Remove block")
-                        .build()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.delete_block(row_index, cx);
                         })),
@@ -186,48 +184,51 @@ fn render_loaded_image(props: ImageBlockProps<'_>, cx: &mut Context<ProseEditor>
     let inner_w = (display_w - px(2.)).max(px(160.));
     let is_resizing = props.live_resize.is_some();
 
-    let action_pill = floating_pill(palette)
+    let action_pill = div()
         .absolute()
         .top_2p5()
         .right_2p5()
-        .p_0p5()
-        .gap_0p5()
         .opacity(0.0)
         .group_hover("image-card", |s| s.opacity(1.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
-            div()
-                .id(SharedString::from(format!("img-replace-{row_index}")))
-                .cursor_pointer()
-                .h(px(20.))
-                .px_2()
-                .rounded(px(RADIUS_PILL))
-                .flex()
-                .items_center()
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.bubble_ink)
-                .hover(move |s| s.bg(palette.bubble_hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.clear_image_src(node_pos, cx);
-                }))
-                .child("Replace"),
-        )
-        .child(
-            icon_button(
-                SharedString::from(format!("img-rm-{row_index}")),
-                Icon::Close,
-                palette,
-            )
-            .size(px(20.))
-            .icon_size(px(11.))
-            .surface(IconButtonSurface::Bubble)
-            .pill()
-            .tooltip("Remove image")
-            .build()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.delete_block(row_index, cx);
-            })),
+            floating_pill(palette)
+                .px(px(2.))
+                .py(px(2.))
+                .gap(px(2.))
+                .stop_propagation()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("img-replace-{row_index}")))
+                        .cursor_pointer()
+                        .h(px(20.))
+                        .px_2()
+                        .rounded(px(RADIUS_PILL))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.bubble_ink)
+                        .hover(move |s| s.bg(palette.bubble_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.clear_image_src(node_pos, cx);
+                        }))
+                        .child("Replace"),
+                )
+                .child(
+                    icon_button(
+                        SharedString::from(format!("img-rm-{row_index}")),
+                        Icon::Close,
+                        palette,
+                    )
+                    .size(px(20.))
+                    .icon_size(px(11.))
+                    .surface(IconButtonSurface::Bubble)
+                    .pill()
+                    .tooltip("Remove image")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.delete_block(row_index, cx);
+                    })),
+                ),
         );
 
     let resize_handle = |side: ResizeSide, id_suffix: &'static str| {
@@ -413,8 +414,8 @@ fn render_size_pill(width_pct: u8, palette: ThemePalette) -> impl IntoElement {
         .justify_center()
         .child(
             floating_pill(palette)
-                .px_2()
-                .py_0p5()
+                .px(px(8.))
+                .py(px(2.))
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .child(format!("{width_pct}%")),

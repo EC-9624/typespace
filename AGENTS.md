@@ -1,6 +1,6 @@
 # Typespace — Agent & Engineering Guide
 
-Typespace (`0.1.0-beta.1`, active beta) is a minimalist, modular WYSIWYG personal memo and productivity workspace organized as a multi-client monorepo: **Web** (`apps/web/`, Effect 4.2 `effect/ui` + Vanilla ProseMirror + Tailwind CSS), **Server** (`apps/server/`, Bun + Effect `HttpApi` + Drizzle/SQLite), **Native Desktop** (`apps/native/`, Rust + GPUI + `prosemirror-rs`), **Shared Core** (`packages/shared/`), and generated cross-client schemas (`contracts/`). Zero React, zero TipTap.
+Typespace (`0.1.0-beta.1`, active beta) is a minimalist, modular WYSIWYG personal memo and productivity workspace organized as a multi-client monorepo: **Web** (`apps/web/`, Effect 4.2 `effect/ui` + Vanilla ProseMirror + Tailwind CSS), **Web UI Library** (`packages/ui/`, `@typespace/ui`), **Server** (`apps/server/`, Bun + Effect `HttpApi` + Drizzle/SQLite), **Native UI Library** (`crates/typespace-ui/`, reusable GPUI `RenderOnce` crate), **Native Desktop** (`apps/native/`, Rust + GPUI + `prosemirror-rs`), **Shared Core** (`packages/shared/`), and cross-client schemas & behavioral parity fixtures (`contracts/`). Zero React, zero TipTap.
 
 ## Required Reading Before Editing
 
@@ -18,16 +18,26 @@ bun run check
 ```
 
 This runs:
-- `bun run contracts:check` — verifies `contracts/openapi.json` and `contracts/prosemirror-schema.json` match `packages/shared/`
+- `bun run contracts:check` — verifies `contracts/{openapi,prosemirror-schema,design-tokens}.json`, `packages/ui/src/styles/tokens.css`, and `crates/typespace-ui/src/{theme_tokens,icons_generated}.rs` match `packages/shared/`
 - `bun run lint` — Oxlint with vendored `anti-slop`, `anti-slop-effect`, and style-guide rules
 - `bun run typecheck` — `tsc --noEmit` (`strict: true`, `exactOptionalPropertyTypes: true`)
-- `bun run test` — `@effect/vitest` deterministic test suite
+- `bun run test` — `@effect/vitest` deterministic test suite (including `packages/shared/src/domain/parity.test.ts` against `contracts/parity-fixtures.json`)
 
-Whenever you change `packages/shared/src/api/typespace-api.ts` or `packages/shared/src/domain/prosemirror-spec.ts`, regenerate the contract files with `bun run contracts:generate`.
+For Rust / GPUI changes, also run from the repo root (pinned via root `rust-toolchain.toml`):
+
+```bash
+cargo test --workspace --locked --offline
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --locked --offline
+# Run the desktop app: cargo run -p typespace-gpui
+```
+
+Whenever you change `packages/shared/src/api/typespace-api.ts`, `packages/shared/src/domain/prosemirror-spec.ts`, `packages/shared/src/design/tokens.ts`, or `packages/shared/src/icons/icon-paths.ts`, regenerate the contract files with `bun run contracts:generate`.
 
 ## Architectural Invariants
 
 - Keep `packages/shared/` 100% pure `effect` + `Schema` (zero DOM, zero ProseMirror, zero SQL imports).
+- Keep `packages/ui/` (`@typespace/ui`) and `crates/typespace-ui/` (`typespace-ui`) standalone with zero imports from `apps/*`, and keep GPUI primitives encapsulated behind `#[derive(IntoElement)]` / `RenderOnce` components.
+- Keep `contracts/parity-fixtures.json` passing in both TS (`packages/shared/src/domain/parity.test.ts`) and Rust (`apps/native/src/schema.rs`).
 - Keep ProseMirror strictly isolated inside `apps/web/src/editor/` (zero imports from `apps/web/src/ui/`); communicate with `apps/web/src/ui/` only via typed `EditorAction` commands and `Stream<EditorEvent>` subscriptions.
 - Never add static Word/Google Docs top formatting toolbars or decorative counters (`xxx words`, `xx blocks`).
 - Use `tools/oxlint/anti-slop` as vendored project rules; do not disable rules without an explicit `SAFETY:` justification where required.

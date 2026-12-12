@@ -16,22 +16,17 @@ import {
   SlashPickerInfo,
 } from "../../../editor/contract.ts"
 
-import { type IconName, renderIcon } from "../../icons.ts"
-
 import {
   MountAutoFocus,
   MountMenuFocus,
   MountScrollActiveOption,
   MountToolbarFocus,
-} from "../../mount/a11y-mount.ts"
-
-import { uiButton } from "../../primitives/button.ts"
-
-import { floatingPill } from "../../primitives/floating-pill.ts"
-
-import { iconButton } from "../../primitives/icon-button.ts"
-
-import { menuRow, menuSectionLabel, popoverSurface } from "../../primitives/popover.ts"
+} from "@typespace/ui/a11y-mount"
+import { uiButton } from "@typespace/ui/button"
+import { floatingPill } from "@typespace/ui/floating-pill"
+import { iconButton } from "@typespace/ui/icon-button"
+import { type IconName, renderIcon } from "@typespace/ui/icons"
+import { menuRow, menuSectionLabel, popoverSurface } from "@typespace/ui/popover"
 
 const SlashGroup = Schema.Literals(["Text", "Modular"])
 

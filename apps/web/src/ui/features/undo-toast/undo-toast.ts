@@ -1,7 +1,7 @@
 import type { Html } from "effect/ui/html"
-import { renderIcon } from "../../icons.ts"
-import { floatingPill } from "../../primitives/floating-pill.ts"
-import { iconButton } from "../../primitives/icon-button.ts"
+import { floatingPill } from "@typespace/ui/floating-pill"
+import { iconButton } from "@typespace/ui/icon-button"
+import { renderIcon } from "@typespace/ui/icons"
 
 export interface UndoToastProps<Msg> {
   readonly visible: boolean

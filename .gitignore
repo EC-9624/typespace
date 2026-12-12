@@ -12,4 +12,5 @@ data/
 .env.*
 .DS_Store
 .zed/
+/target/
 apps/native/target/

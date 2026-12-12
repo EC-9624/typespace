@@ -6,13 +6,11 @@ use gpui::{prelude::*, *};
 use crate::editor::ProseEditor;
 use crate::editor::blocks::{BlockKind, MarkKind};
 use crate::editor::commands::SlashBlockOption;
-use crate::icons::{Icon, icon};
-use crate::text_input::TextInput;
-use crate::theme::ThemePalette;
-use crate::theme_tokens::{MOTION_POP_IN_MS, RADIUS_MD, RADIUS_SM};
-use crate::ui::{
-    ButtonVariant, IconButtonSurface, MenuRowTone, button, floating_pill, floating_pill_divider,
-    icon_button, menu_divider, menu_row, menu_section_label, popover_surface,
+use typespace_ui::theme_tokens::{MOTION_POP_IN_MS, RADIUS_MD, RADIUS_SM};
+use typespace_ui::{
+    ButtonVariant, Icon, IconButtonSurface, MenuRowTone, TextInput, ThemePalette, button,
+    floating_pill, floating_pill_divider, icon, icon_button, menu_divider, menu_row,
+    menu_section_label, popover,
 };
 
 /// Anchor a floating overlay above `target` with a crisp GPUI fade-in animation.
@@ -70,7 +68,7 @@ pub fn render_block_menu(
     let can_move_up = block_index > 0;
     let can_move_down = block_index + 1 < block_count;
 
-    let mut menu = popover_surface("block-handle-menu", palette).w(px(212.));
+    let mut menu = popover("block-handle-menu", palette).w(px(212.));
 
     if is_textblock {
         menu = menu.child(menu_section_label("TURN INTO", palette));
@@ -91,7 +89,6 @@ pub fn render_block_menu(
                     MenuRowTone::Secondary
                 })
                 .checked(active)
-                .build()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.convert_block(block_index, option, window, cx);
                 })),
@@ -105,7 +102,6 @@ pub fn render_block_menu(
         menu = menu.child(
             menu_row("bm-up", "Move up", palette)
                 .icon(Icon::ArrowUp)
-                .build()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.move_block_to(block_index, block_index - 1, cx);
                 })),
@@ -116,7 +112,6 @@ pub fn render_block_menu(
         menu = menu.child(
             menu_row("bm-down", "Move down", palette)
                 .icon(Icon::ArrowDown)
-                .build()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.move_block_to(block_index, block_index + 1, cx);
                 })),
@@ -126,7 +121,6 @@ pub fn render_block_menu(
     menu.child(
         menu_row("bm-dup", "Duplicate", palette)
             .icon(Icon::Duplicate)
-            .build()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.duplicate_block(block_index, cx);
             })),
@@ -136,7 +130,6 @@ pub fn render_block_menu(
         menu_row("bm-del", "Delete", palette)
             .icon(Icon::Trash)
             .tone(MenuRowTone::Danger)
-            .build()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.delete_block(block_index, cx);
             })),
@@ -163,12 +156,12 @@ pub fn render_selection_bubble(
 ) -> impl IntoElement {
     let mut row = floating_pill(palette)
         .id("selection-bubble")
-        .gap_0p5()
-        .px_1p5()
-        .py_1()
+        .gap(px(2.))
+        .px(px(6.))
+        .py(px(4.))
         .rounded(px(RADIUS_MD))
         .shadow_lg()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        .stop_propagation();
 
     for &mark in MarkKind::FORMAT_BAR {
         let is_active = active_marks.contains(&mark);
@@ -207,7 +200,6 @@ pub fn render_selection_bubble(
             .surface(IconButtonSurface::Bubble)
             .active(has_link)
             .tooltip("Link")
-            .build()
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_link_editor(window, cx);
             })),
@@ -242,7 +234,7 @@ pub fn render_slash_menu(
     palette: ThemePalette,
     cx: &mut Context<ProseEditor>,
 ) -> impl IntoElement {
-    let mut menu = popover_surface("slash-menu", palette).w(px(236.));
+    let mut menu = popover("slash-menu", palette).w(px(236.));
 
     if options.is_empty() {
         return menu.child(
@@ -269,9 +261,8 @@ pub fn render_slash_menu(
             .tone(MenuRowTone::Secondary)
             .active(selected)
             .shortcut(option.shortcut())
-            .build()
-            .px_2p5()
-            .py_1p5()
+            .px(px(10.))
+            .py(px(6.))
             .rounded(px(RADIUS_MD))
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 this.set_slash_index(idx, cx);
@@ -331,9 +322,9 @@ pub fn render_active_link_pill(
         .child(div().w(px(1.)).h(px(12.)).bg(palette.border))
         .child(
             button("link-pill-unlink", ButtonVariant::Danger, palette)
-                .px_1p5()
-                .py_0p5()
-                .gap_1()
+                .px(px(6.))
+                .py(px(2.))
+                .gap(px(4.))
                 .font_weight(FontWeight::NORMAL)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.remove_link(range.clone(), cx);

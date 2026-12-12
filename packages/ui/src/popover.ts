@@ -1,7 +1,7 @@
 import type { View } from "effect/ui"
 import type { Html } from "effect/ui/html"
 import type { IconOptions } from "@typespace/shared/icons/icon-paths"
-import { type IconName, renderIcon } from "../icons.ts"
+import { type IconName, renderIcon } from "./icons.ts"
 
 export interface PopoverSurfaceOptions {
   readonly role?: "menu" | "listbox" | "dialog"

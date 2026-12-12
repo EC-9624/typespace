@@ -1,12 +1,15 @@
 use gpui::{
-    AppContext, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext, ClickEvent, Context, ElementId, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, Render, RenderOnce, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::floating_pill::floating_pill;
 use crate::icons::{Icon, icon};
 use crate::theme::ThemePalette;
 use crate::theme_tokens::{ICON_SIZE, RADIUS_PILL, RADIUS_SM};
-use crate::ui::floating_pill;
+
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconButtonSurface {
@@ -51,6 +54,8 @@ pub fn icon_button_colors(
     }
 }
 
+/// Encapsulated quiet icon trigger button (`RenderOnce`).
+#[derive(IntoElement)]
 pub struct IconButton {
     id: ElementId,
     kind: Icon,
@@ -61,31 +66,38 @@ pub struct IconButton {
     active: bool,
     muted: bool,
     pill: bool,
+    disabled: bool,
+    stop_propagation: bool,
     hover_bg: Option<Hsla>,
     tooltip: Option<SharedString>,
+    on_click: Option<ClickHandler>,
 }
 
-/// Start building a quiet icon trigger button. Call `.build()` to obtain a composable `Stateful<Div>`.
-///
-/// Hover styling is configured internally by `.build()`; use `.hover_bg(...)` before `.build()`
-/// instead of chaining `.hover(...)` on the returned `Stateful<Div>`.
+/// Build an encapsulated quiet icon trigger button.
 pub fn icon_button(id: impl Into<ElementId>, kind: Icon, palette: ThemePalette) -> IconButton {
-    IconButton {
-        id: id.into(),
-        kind,
-        palette,
-        size: px(26.),
-        icon_size: px(ICON_SIZE),
-        surface: IconButtonSurface::Ghost,
-        active: false,
-        muted: false,
-        pill: false,
-        hover_bg: None,
-        tooltip: None,
-    }
+    IconButton::new(id, kind, palette)
 }
 
 impl IconButton {
+    pub fn new(id: impl Into<ElementId>, kind: Icon, palette: ThemePalette) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            palette,
+            size: px(26.),
+            icon_size: px(ICON_SIZE),
+            surface: IconButtonSurface::Ghost,
+            active: false,
+            muted: false,
+            pill: false,
+            disabled: false,
+            stop_propagation: false,
+            hover_bg: None,
+            tooltip: None,
+            on_click: None,
+        }
+    }
+
     pub fn size(mut self, size: Pixels) -> Self {
         self.size = size;
         self
@@ -116,6 +128,16 @@ impl IconButton {
         self
     }
 
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn stop_propagation(mut self) -> Self {
+        self.stop_propagation = true;
+        self
+    }
+
     pub fn hover_bg(mut self, color: Hsla) -> Self {
         self.hover_bg = Some(color);
         self
@@ -126,7 +148,17 @@ impl IconButton {
         self
     }
 
-    pub fn build(self) -> Stateful<Div> {
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for IconButton {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let colors = icon_button_colors(self.surface, self.active, self.muted, self.palette);
         let hover_bg = self.hover_bg.unwrap_or(colors.hover_bg);
         let radius = if self.pill {
@@ -134,20 +166,33 @@ impl IconButton {
         } else {
             px(RADIUS_SM)
         };
+
         let mut el = div()
             .id(self.id)
-            .cursor_pointer()
+            .flex_shrink_0()
             .w(self.size)
             .h(self.size)
             .rounded(radius)
             .flex()
             .items_center()
             .justify_center()
-            .hover(move |s| s.bg(hover_bg))
             .child(icon(self.kind, self.icon_size, colors.icon));
 
         if let Some(active_bg) = colors.active_bg {
             el = el.bg(active_bg);
+        }
+
+        if self.stop_propagation {
+            el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        }
+
+        if self.disabled {
+            el = el.cursor_default().opacity(0.5);
+        } else {
+            el = el.cursor_pointer().hover(move |s| s.bg(hover_bg));
+            if let Some(handler) = self.on_click {
+                el = el.on_click(move |event, window, cx| handler(event, window, cx));
+            }
         }
 
         if let Some(tip) = self.tooltip {
@@ -170,10 +215,10 @@ struct TooltipView {
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         floating_pill(self.palette)
-            .px_2()
-            .py_0p5()
+            .px(px(8.))
+            .py(px(2.))
             .rounded(px(RADIUS_SM))
-            .text_xs()
+            .text_size(px(12.))
             .child(self.label.clone())
     }
 }
@@ -213,17 +258,5 @@ mod tests {
         let active = icon_button_colors(IconButtonSurface::Bubble, true, false, palette);
         assert_eq!(active.icon, palette.accent);
         assert_eq!(active.active_bg, Some(palette.bubble_hover));
-    }
-
-    #[test]
-    fn icon_button_build_with_hover_bg_override_sets_hover_once() {
-        let palette = ThemePalette::light();
-        let _built = super::icon_button("folder-add-test", crate::icons::Icon::Plus, palette)
-            .size(gpui::px(20.))
-            .icon_size(gpui::px(12.))
-            .muted(true)
-            .hover_bg(palette.subtle)
-            .tooltip("New page in folder")
-            .build();
     }
 }

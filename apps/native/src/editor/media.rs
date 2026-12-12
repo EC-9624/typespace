@@ -11,7 +11,7 @@ use crate::editor::commands::{
 };
 use crate::editor::{InlineInput, ProseEditor};
 use crate::sync::media::{MediaClient, is_supported_image_extension};
-use crate::text_input::{TextInput, TextInputEvent};
+use typespace_ui::{TextInput, TextInputEvent};
 use crate::workspace::{import_media_file, save_media_bytes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

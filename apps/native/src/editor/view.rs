@@ -11,8 +11,7 @@ use crate::editor::blocks::{BlockKind, BlockRow};
 use crate::editor::image_view::{ImageBlockProps, render_image_block};
 use crate::editor::media::ImageResizeState;
 use crate::editor::{BlockLayoutEntry, InlineInput, LayoutCache, ProseEditor, RowBoundsCache};
-use crate::icons::{Icon, icon};
-use crate::theme::ThemePalette;
+use typespace_ui::{Icon, ThemePalette, icon};
 
 /// Payload carried by GPUI drag-and-drop when reordering a block via its `⋮⋮` handle.
 #[derive(Clone, Debug)]

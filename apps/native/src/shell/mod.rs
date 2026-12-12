@@ -17,10 +17,10 @@ use crate::sync::events::{
 };
 use crate::sync::media::MediaClient;
 use crate::sync::{SyncSaveOutcome, VersionConflict, WorkspaceSync, create_workspace_sync};
-use crate::text_input::{TextInput, TextInputEvent};
-use crate::theme::ThemePalette;
-use crate::theme_tokens::{MOTION_SIDEBAR_MS, RADIUS_XL, SIDEBAR_WIDTH};
-use crate::ui::{ButtonVariant, button, floating_pill};
+use typespace_ui::theme_tokens::{MOTION_SIDEBAR_MS, RADIUS_XL, SIDEBAR_WIDTH};
+use typespace_ui::{
+    ButtonVariant, TextInput, TextInputEvent, ThemePalette, button, floating_pill,
+};
 use crate::workspace::{DropPosition, Page, WorkspaceData, media_cache_dir, now_millis};
 
 actions!(
@@ -867,7 +867,7 @@ impl Render for AppShell {
                         )
                         .child(
                             button("toast-undo-btn", ButtonVariant::Accent, palette)
-                                .py_0p5()
+                                .py(px(2.))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.undo_delete(window, cx);
                                 }))
@@ -891,12 +891,15 @@ impl Render for AppShell {
                 .flex()
                 .justify_center()
                 .child(
-                    floating_pill(palette)
-                        .px_3p5()
-                        .py_2()
-                        .rounded(px(RADIUS_XL))
-                        .shadow_lg()
-                        .child(inner)
+                    div()
+                        .child(
+                            floating_pill(palette)
+                                .px(px(14.))
+                                .py(px(8.))
+                                .rounded(px(RADIUS_XL))
+                                .shadow_lg()
+                                .child(inner),
+                        )
                         .with_animation(
                             SharedString::from(format!("toast-enter-{toast_seq}")),
                             Animation::new(Duration::from_millis(160))

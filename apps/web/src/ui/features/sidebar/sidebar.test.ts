@@ -3,7 +3,7 @@ import { Effect, Predicate, Schema } from "effect"
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { Folder, FolderId, Page, PageId, TypespaceDoc } from "@typespace/shared/domain/document"
-import { MountAutoFocus, MountMenuFocus } from "../../mount/a11y-mount.ts"
+import { MountAutoFocus, MountMenuFocus } from "@typespace/ui/a11y-mount"
 import {
   CopyPageMarkdown,
   FOLDER_DRAG_MIME,

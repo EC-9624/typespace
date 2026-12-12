@@ -11,7 +11,8 @@
     "preview": "vite preview --config ../../vite.config.ts"
   },
   "dependencies": {
-    "@typespace/shared": "workspace:*"
+    "@typespace/shared": "workspace:*",
+    "@typespace/ui": "workspace:*"
   },
   "devDependencies": {
     "@typespace/server": "workspace:*"

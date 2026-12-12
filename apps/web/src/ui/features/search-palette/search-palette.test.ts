@@ -3,7 +3,7 @@ import { Effect } from "effect"
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { Folder, FolderId, Page, PageId, TypespaceDoc } from "@typespace/shared/domain/document"
-import { MountModalTrap, MountScrollActiveOption } from "../../mount/a11y-mount.ts"
+import { MountModalTrap, MountScrollActiveOption } from "@typespace/ui/a11y-mount"
 import { SearchPalette, SearchPaletteEvents, searchPages } from "./search-palette.ts"
 
 const folderNotes = Folder.make({ id: FolderId.make("fld-1"), name: "Field Notes", isOpen: true })

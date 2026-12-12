@@ -31,10 +31,10 @@ use crate::editor::media::ImageResizeState;
 use crate::editor::view::{BlockRenderCtx, GutterRenderProps};
 use crate::schema::{empty_doc, typespace_schema};
 use crate::sync::media::MediaClient;
-use crate::text_input::{
-    TextInput, TextInputEvent, byte_to_utf16, step_offset, utf16_to_byte, word_bounds_at,
+use typespace_ui::{
+    TextInput, TextInputEvent, ThemePalette, byte_to_utf16, step_offset, utf16_to_byte,
+    word_bounds_at,
 };
-use crate::theme::ThemePalette;
 
 #[derive(Clone, Debug)]
 pub enum EditorEvent {

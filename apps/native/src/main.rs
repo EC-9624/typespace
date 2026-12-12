@@ -1,14 +1,8 @@
 mod config;
 mod editor;
-mod icons;
-mod icons_generated;
 mod schema;
 mod shell;
 mod sync;
-mod text_input;
-mod theme;
-mod theme_tokens;
-mod ui;
 mod workspace;
 
 use gpui::{prelude::*, *};

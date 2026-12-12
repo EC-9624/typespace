@@ -13,7 +13,7 @@ import {
   MountMenuFocus,
   MountScrollActiveOption,
   MountToolbarFocus,
-} from "../../mount/a11y-mount.ts"
+} from "@typespace/ui/a11y-mount"
 import {
   EditorOverlays,
   EditorOverlaysEvents,

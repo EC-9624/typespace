@@ -10,7 +10,7 @@ use crate::sync::http_transport::HttpClient;
 use crate::sync::{
     PageVersion, SyncError, SyncLoadResult, SyncSaveOutcome, VersionConflict, WorkspaceSync,
 };
-use crate::theme::ThemeMode;
+use typespace_ui::ThemeMode;
 use crate::workspace::{Folder, Page, WorkspaceData, next_id, now_millis};
 
 pub const SORT_ORDER_STEP: i64 = 1024;

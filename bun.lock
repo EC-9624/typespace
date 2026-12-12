@@ -41,6 +41,7 @@
       "version": "0.1.0-beta.1",
       "dependencies": {
         "@typespace/shared": "workspace:*",
+        "@typespace/ui": "workspace:*",
       },
       "devDependencies": {
         "@typespace/server": "workspace:*",
@@ -49,6 +50,13 @@
     "packages/shared": {
       "name": "@typespace/shared",
       "version": "0.1.0-beta.1",
+    },
+    "packages/ui": {
+      "name": "@typespace/ui",
+      "version": "0.1.0-beta.1",
+      "dependencies": {
+        "@typespace/shared": "workspace:*",
+      },
     },
   },
   "packages": {
@@ -249,6 +257,8 @@
     "@typespace/server": ["@typespace/server@workspace:apps/server"],
 
     "@typespace/shared": ["@typespace/shared@workspace:packages/shared"],
+
+    "@typespace/ui": ["@typespace/ui@workspace:packages/ui"],
 
     "@typespace/web": ["@typespace/web@workspace:apps/web"],
 

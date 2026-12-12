@@ -1,6 +1,6 @@
 import type { View } from "effect/ui"
 import type { Html } from "effect/ui/html"
-import { MountModalTrap } from "../mount/a11y-mount.ts"
+import { MountModalTrap } from "./a11y-mount.ts"
 
 export interface ModalShellOptions<Msg, C extends View.Children<Msg>> {
   readonly label: string

@@ -8,15 +8,11 @@ import { Folder, FolderId, Page, PageId, Theme } from "@typespace/shared/domain/
 
 import { exportPageToMarkdown } from "@typespace/shared/domain/export"
 
-import { renderIcon } from "../../icons.ts"
-
-import { MountAutoFocus, MountMenuFocus } from "../../mount/a11y-mount.ts"
-
-import { uiButton } from "../../primitives/button.ts"
-
-import { iconButton } from "../../primitives/icon-button.ts"
-
-import { menuRow, menuSectionLabel, popoverSurface } from "../../primitives/popover.ts"
+import { MountAutoFocus, MountMenuFocus } from "@typespace/ui/a11y-mount"
+import { uiButton } from "@typespace/ui/button"
+import { iconButton } from "@typespace/ui/icon-button"
+import { renderIcon } from "@typespace/ui/icons"
+import { menuRow, menuSectionLabel, popoverSurface } from "@typespace/ui/popover"
 
 export const DropPosition = Schema.Literals(["before", "after"])
 

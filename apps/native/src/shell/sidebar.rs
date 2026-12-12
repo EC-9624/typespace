@@ -1,14 +1,12 @@
 use gpui::{prelude::*, *};
 
-use crate::icons::{Icon, icon};
 use crate::shell::{AppShell, OpenMenu};
-use crate::theme::{ThemeMode, ThemePalette};
-use crate::theme_tokens::{RADIUS_MD, SIDEBAR_WIDTH};
-use crate::ui::{
-    ButtonVariant, MenuRowTone, button, icon_button, menu_divider, menu_row, menu_section_label,
-    popover_surface,
-};
 use crate::workspace::{DropPosition, Page};
+use typespace_ui::theme_tokens::{RADIUS_MD, SIDEBAR_WIDTH};
+use typespace_ui::{
+    ButtonVariant, Icon, MenuRowTone, ThemeMode, ThemePalette, button, icon, icon_button,
+    menu_divider, menu_row, menu_section_label, popover,
+};
 
 /// Payload carried by GPUI drag-and-drop when dragging a sidebar page row.
 #[derive(Clone, Debug)]
@@ -132,8 +130,7 @@ pub fn render_sidebar(
                 .muted(true)
                 .hover_bg(palette.subtle)
                 .tooltip("New page in folder")
-                .build()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .stop_propagation()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.create_page(Some(folder_id_add.clone()), String::new(), window, cx);
                 })),
@@ -288,7 +285,6 @@ pub fn render_sidebar(
                             icon_button("btn-new-folder", Icon::FolderPlus, palette)
                                 .size(px(24.))
                                 .tooltip("New folder")
-                                .build()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.create_folder(cx);
                                 })),
@@ -297,7 +293,6 @@ pub fn render_sidebar(
                             icon_button("btn-new-page", Icon::Plus, palette)
                                 .size(px(24.))
                                 .tooltip("New page (⌘N)")
-                                .build()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.create_page(None, String::new(), window, cx);
                                 })),
@@ -308,9 +303,9 @@ pub fn render_sidebar(
         .child(
             div().px_2p5().pb_3().child(
                 button("sidebar-search-btn", ButtonVariant::Subtle, palette)
-                    .w_full()
-                    .px_2p5()
-                    .py_1p5()
+                    .full_width()
+                    .px(px(10.))
+                    .py(px(6.))
                     .rounded(px(RADIUS_MD))
                     .justify_between()
                     .font_weight(FontWeight::NORMAL)
@@ -350,10 +345,10 @@ pub fn render_sidebar(
                 .border_color(palette.border)
                 .child(
                     button("btn-theme-toggle", ButtonVariant::Ghost, palette)
-                        .w_full()
-                        .py_1p5()
+                        .full_width()
+                        .py(px(6.))
                         .rounded(px(RADIUS_MD))
-                        .gap_2()
+                        .gap(px(8.))
                         .font_weight(FontWeight::NORMAL)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_theme(cx);
@@ -483,9 +478,7 @@ fn render_page_row(
             .muted(true)
             .active(is_menu_open)
             .tooltip("Page actions")
-            .build()
-            .flex_shrink_0()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .stop_propagation()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_page_menu(&menu_page_id, cx);
             })),
@@ -569,17 +562,16 @@ fn render_page_action_menu(
     let id_root = page.id.clone();
     let current_folder = page.folder_id.as_deref();
 
-    let mut menu = popover_surface(
+    let mut menu = popover(
         SharedString::from(format!("page-menu-pop-{}", page.id)),
         palette,
     )
-    .mx_1()
-    .mt_1()
-    .mb_1p5()
+    .mx(px(4.))
+    .mt(px(4.))
+    .mb(px(6.))
     .child(
         menu_row("mi-Rename", "Rename", palette)
             .icon(Icon::Edit)
-            .build()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.start_rename_page(&id_rename, window, cx);
             })),
@@ -587,7 +579,6 @@ fn render_page_action_menu(
     .child(
         menu_row("mi-Copy Markdown", "Copy Markdown", palette)
             .icon(Icon::Copy)
-            .build()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.copy_page_markdown(&id_copy, cx);
             })),
@@ -595,7 +586,6 @@ fn render_page_action_menu(
     .child(
         menu_row("mi-Duplicate", "Duplicate", palette)
             .icon(Icon::Duplicate)
-            .build()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.duplicate_page(&id_dup, window, cx);
             })),
@@ -610,7 +600,6 @@ fn render_page_action_menu(
                 MenuRowTone::Secondary
             })
             .checked(current_folder.is_none())
-            .build()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.move_page_to_folder(&id_root, None, cx);
             })),
@@ -633,7 +622,6 @@ fn render_page_action_menu(
                 MenuRowTone::Secondary
             })
             .checked(is_current)
-            .build()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.move_page_to_folder(&pid, Some(fid.clone()), cx);
             })),
@@ -644,7 +632,6 @@ fn render_page_action_menu(
         menu_row("mi-Delete", "Delete", palette)
             .icon(Icon::Trash)
             .tone(MenuRowTone::Danger)
-            .build()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.delete_page(&id_del, window, cx);
             })),

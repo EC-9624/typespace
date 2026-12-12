@@ -12,7 +12,6 @@
     "./domain/workspace": "./src/domain/workspace.ts",
     "./api/contracts": "./src/api/contracts.ts",
     "./api/typespace-api": "./src/api/typespace-api.ts",
-    "./icons/icon-paths": "./src/icons/icon-paths.ts",
-    "./styles/tokens.css": "./src/styles/tokens.css"
+    "./icons/icon-paths": "./src/icons/icon-paths.ts"
   }
 }

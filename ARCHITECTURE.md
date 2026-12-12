@@ -1,7 +1,7 @@
 # Typespace — Full-Stack System Design & Database Architecture
 
 > [!NOTE]
-> **Status (`0.1.0-beta.1`) & Unified Stack**: Typespace is currently in **beta** as a multi-client monorepo. **Effect 4.2** (`effect@4.2.0`) powers the web app (`apps/web/`, `effect/ui` + Vanilla ProseMirror island) and server (`apps/server/`, `effect/http-api` + SQLite `bun:sqlite` + Drizzle), while **Rust + GPUI + `prosemirror-rs`** powers the native desktop app (`apps/native/`). Both clients share schemas and contracts from `packages/shared/` and `contracts/`. Zero React, zero TipTap.
+> **Status (`0.1.0-beta.1`) & Unified Stack**: Typespace is currently in **beta** as a multi-client monorepo. **Effect 4.2** (`effect@4.2.0`) powers the web app (`apps/web/`, `effect/ui` + Vanilla ProseMirror island), web UI library (`packages/ui/`), and server (`apps/server/`, `effect/http-api` + SQLite `bun:sqlite` + Drizzle), while **Rust + GPUI + `prosemirror-rs`** powers the native UI crate (`crates/typespace-ui/`) and native desktop app (`apps/native/`). Both clients share schemas, design tokens, icons, and behavioral parity fixtures from `packages/shared/` and `contracts/`. Zero React, zero TipTap.
 
 ---
 
@@ -131,7 +131,7 @@ erDiagram
 
 ## 3. Effect `HttpApi` Contract & Live SSE Stream (Shared Schema, Zero Drift)
 
-Because Effect 4.2 ships schema-first `HttpApi`, the backend route definitions automatically generate the frontend `HttpApiClient` and deterministic cross-client contract artifacts (`contracts/openapi.json` and `contracts/prosemirror-schema.json`, regenerated with `bun run contracts:generate` and enforced in CI via `bun run contracts:check`). If a field changes in a request or response `Schema`, TypeScript compilation and contract checks catch drift immediately.
+Because Effect 4.2 ships schema-first `HttpApi`, the backend route definitions automatically generate the frontend `HttpApiClient` and deterministic cross-client contract artifacts (`contracts/openapi.json`, `contracts/prosemirror-schema.json`, `contracts/design-tokens.json`, `packages/ui/src/styles/tokens.css`, and `crates/typespace-ui/src/{theme_tokens,icons_generated}.rs`, regenerated with `bun run contracts:generate` and enforced in CI via `bun run contracts:check`). Behavioral parity across TypeScript and Rust (Markdown export, plain-text extraction, and seed workspace IDs/folders) is locked down by `contracts/parity-fixtures.json` and asserted in both Vitest (`packages/shared/src/domain/parity.test.ts`) and Cargo tests (`apps/native/src/schema.rs`). If a field changes in a request or response `Schema`, TypeScript compilation and contract checks catch drift immediately.
 
 | Endpoint | Request / Behavior | Response / Typed Errors |
 | :--- | :--- | :--- |
@@ -217,47 +217,66 @@ On **Native Desktop (`apps/native/`)**, `SyncConfig` (`src/config.rs`) reads `<a
 ```text
 typespace/
 ├── DESIGN.md                         # Canonical Typespace Design System
+├── Cargo.toml                        # Root Cargo workspace (crates/typespace-ui + apps/native)
+├── Cargo.lock                        # Shared Rust lockfile for offline --locked builds
+├── rust-toolchain.toml               # Pinned Rust 1.100.0 toolchain
 ├── package.json                      # Root Bun workspace (v0.1.0-beta.1) + root scripts
 ├── tsconfig.json                     # strict: true, exactOptionalPropertyTypes: true
-├── contracts/                        # Deterministically generated cross-client contracts
+├── contracts/                        # Cross-client contracts & behavioral parity fixtures
 │   ├── openapi.json                  # OpenAPI 3.1 spec from TypespaceApi
-│   └── prosemirror-schema.json       # Canonical ProseMirror node/mark spec (shared by web & native)
+│   ├── prosemirror-schema.json       # Canonical ProseMirror node/mark spec (shared by web & native)
+│   ├── design-tokens.json            # Canonical Warm Alabaster / Soft Obsidian tokens
+│   └── parity-fixtures.json          # Deterministic Markdown/plain-text/seed fixtures verified in TS & Rust
 ├── scripts/
 │   └── generate-contracts.ts         # Generator & drift checker (contracts:generate / contracts:check)
 ├── packages/
-│   └── shared/                       # @typespace/shared — 100% Pure Effect + Schema, tokens & icon paths (zero DOM/SQL)
-│       ├── package.json
+│   ├── shared/                       # @typespace/shared — 100% Pure Effect + Schema, tokens & icon paths (zero DOM/SQL)
+│   │   ├── package.json
+│   │   └── src/
+│   │       ├── design/tokens.ts      # Canonical design tokens source of truth
+│   │       ├── domain/
+│   │       │   ├── document.ts       # TypespaceDoc, Block schemas, seed notes/folders
+│   │       │   ├── prosemirror-spec.ts # Canonical framework-agnostic ProseMirror node & mark spec
+│   │       │   ├── workspace.ts      # WorkspaceSyncService & domain errors
+│   │       │   ├── export.ts         # Pure TypespaceDoc -> Markdown exporter
+│   │       │   └── parity.test.ts    # Verifies contracts/parity-fixtures.json in TS
+│   │       ├── api/
+│   │       │   ├── contracts.ts      # Shared DTOs (WorkspaceTree, PageRecord, SavePageInput, ...)
+│   │       │   └── typespace-api.ts  # Shared client-safe HttpApi contract
+│   │       └── icons/icon-paths.ts   # Pure SVG path definitions shared by UI & NodeViews
+│   └── ui/                           # @typespace/ui — Reusable effect/ui primitives, icons, a11y mounts & CSS tokens
+│       ├── package.json              # Direct leaf exports (zero barrels, zero apps/* imports)
 │       └── src/
-│           ├── domain/
-│           │   ├── document.ts       # TypespaceDoc, Block schemas, seed notes/folders
-│           │   ├── prosemirror-spec.ts # Canonical framework-agnostic ProseMirror node & mark spec
-│           │   ├── workspace.ts      # WorkspaceSyncService & domain errors
-│           │   └── export.ts         # Pure TypespaceDoc -> Markdown exporter
-│           ├── api/
-│           │   ├── contracts.ts      # Shared DTOs (WorkspaceTree, PageRecord, SavePageInput, ...)
-│           │   └── typespace-api.ts  # Shared client-safe HttpApi contract
-│           ├── icons/icon-paths.ts   # Pure SVG path definitions shared by UI & NodeViews
-│           └── styles/tokens.css     # Typespace Light/Dark CSS tokens
+│           ├── button.ts / icon-button.ts / popover.ts / floating-pill.ts / status-pill.ts / modal-shell.ts
+│           ├── icons.ts              # Declarative 14px SVG stroke icon registry
+│           ├── a11y-mount.ts         # Reusable focus/trap/menu/toolbar a11y mounts
+│           └── styles/tokens.css     # Generated Typespace Light/Dark CSS tokens
+├── crates/
+│   └── typespace-ui/                 # typespace-ui — Standalone GPUI component library (zero apps/* deps)
+│       ├── Cargo.toml
+│       └── src/
+│           ├── lib.rs                # Public exports for tokens, icons, TextInput & RenderOnce primitives
+│           ├── theme.rs / theme_tokens.rs # Warm Alabaster / Soft Obsidian palette & generated GPUI tokens
+│           ├── icons.rs / icons_generated.rs # Generated Lucide SVG icon atlas
+│           ├── text_input.rs         # Reusable single-line IME/selection GPUI TextInput
+│           └── button.rs / icon_button.rs / popover.rs / floating_pill.rs / status_pill.rs / modal_shell.rs
 └── apps/
-    ├── native/                       # Native Rust desktop app (GPUI + prosemirror-rs, v0.1.0-beta.1)
-    │   ├── Cargo.toml                # GPUI, gpui_platform, prosemirror-rs
-    │   ├── rust-toolchain.toml       # Pinned Rust 1.100.0 toolchain
+    ├── native/                       # typespace-gpui — Native Rust desktop app (GPUI + prosemirror-rs, v0.1.0-beta.1)
+    │   ├── Cargo.toml                # Consumes typespace-ui, GPUI, gpui_platform, prosemirror-rs
     │   └── src/
     │       ├── main.rs               # GPUI window bootstrap & keyboard bindings
     │       ├── config.rs             # SyncConfig (config.json + TYPESPACE_API_* env overlay)
-    │       ├── schema.rs             # Embeds contracts/prosemirror-schema.json via include_str!
+    │       ├── schema.rs             # Embeds contracts/prosemirror-schema.json & verifies parity-fixtures.json
     │       ├── workspace.rs          # Pure WorkspaceData, onboarding seeds & atomic JSON persistence
     │       ├── sync/                 # LocalSync, HttpSync, HTTP/1.1 transport, MediaClient, SSE events
-    │       ├── theme.rs / icons.rs   # Warm Alabaster / Soft Obsidian tokens & Lucide SVG atlas
-    │       ├── text_input.rs         # Reusable single-line IME/selection input
     │       ├── editor/               # ProseEditor, commands, overlays, image_view, media
-    │       └── shell/                # App shell, sidebar, header, Cmd+K search palette
+    │       └── shell/                # App shell, sidebar (with drag-and-drop), header, Cmd+K search palette
     ├── web/                          # @typespace/web — Vite + effect/ui + Vanilla ProseMirror SPA
     │   ├── package.json
     │   ├── index.html
     │   └── src/
     │       ├── main.ts               # Frontend entry point mounting AppShell
-    │       ├── styles/app.css        # Memo canvas and ProseMirror block styles
+    │       ├── styles/app.css        # Memo canvas, ProseMirror styles & @source for packages/ui/src
     │       ├── services/             # Swappable Frontend Effect Services & Layers
     │       │   ├── api-client.ts     # Typed HttpApiClient + x-typespace-client-id & Bearer headers
     │       │   ├── local-storage-workspace.ts # Day 1 zero-infra localStorage persistence
@@ -273,8 +292,7 @@ typespace/
     │       │   ├── node-views/       # dom-icons, shared, checklist-view, image-view
     │       │   ├── engine-browser.ts # Scoped browserLayer EditorView engine
     │       │   └── engine-headless.ts # Deterministic headless testLayer engine
-    │       └── ui/                   # Pure effect/ui + effect/ui/html Components
-    │           ├── icons.ts          # Declarative 14px SVG stroke icon registry
+    │       └── ui/                   # Pure effect/ui + effect/ui/html Features (consuming @typespace/ui)
     │           ├── mount/            # editor-mount.ts, a11y-mount.ts, theme-mount.ts DOM bridges
     │           ├── features/         # Stateful Html.component features
     │           │   ├── sidebar/      # sidebar.ts, sidebar-view.ts (Folders, Drag-to-Reorder, ContextMenu, Theme)

@@ -19,9 +19,9 @@ interface ContractTarget {
 
 const rootDir = path.resolve(import.meta.dirname, "..")
 const contractsDir = path.join(rootDir, "contracts")
-const tokensCssPath = path.join(rootDir, "packages/shared/src/styles/tokens.css")
-const nativeThemeTokensPath = path.join(rootDir, "apps/native/src/theme_tokens.rs")
-const nativeIconsGeneratedPath = path.join(rootDir, "apps/native/src/icons_generated.rs")
+const tokensCssPath = path.join(rootDir, "packages/ui/src/styles/tokens.css")
+const nativeThemeTokensPath = path.join(rootDir, "crates/typespace-ui/src/theme_tokens.rs")
+const nativeIconsGeneratedPath = path.join(rootDir, "crates/typespace-ui/src/icons_generated.rs")
 
 const targets: ReadonlyArray<ContractTarget> = [
   {

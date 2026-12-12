@@ -10,7 +10,7 @@ import { MountProseMirror } from "../mount/editor-mount.ts"
 
 import { MountThemeSync } from "../mount/theme-mount.ts"
 
-import { uiButton } from "../primitives/button.ts"
+import { uiButton } from "@typespace/ui/button"
 
 import { AppMessage, type AppModel, findActivePage } from "./app-model.ts"
 

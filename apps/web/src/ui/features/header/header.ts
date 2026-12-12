@@ -2,8 +2,8 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { Folder, Page } from "@typespace/shared/domain/document"
-import { iconButton } from "../../primitives/icon-button.ts"
-import { statusPill } from "../../primitives/status-pill.ts"
+import { iconButton } from "@typespace/ui/icon-button"
+import { statusPill } from "@typespace/ui/status-pill"
 
 export const SaveStatus = Schema.Literals(["idle", "saved", "saving", "error"])
 

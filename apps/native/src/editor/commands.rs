@@ -6,7 +6,7 @@ use prosemirror_rs::{EditorState, History, Selection, commands};
 use serde_json::{Value, json};
 
 use crate::editor::blocks::{MarkKind, block_plain_text, block_text_before};
-use crate::text_input::{byte_to_utf16, step_offset, utf16_to_byte};
+use typespace_ui::{byte_to_utf16, step_offset, utf16_to_byte};
 
 /// Slash command target kinds available in the `/` block picker and `Turn into` menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

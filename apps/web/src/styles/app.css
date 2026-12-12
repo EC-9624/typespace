@@ -1,5 +1,6 @@
 @import "tailwindcss";
-@import "@typespace/shared/styles/tokens.css";
+@source "../../../../packages/ui/src";
+@import "@typespace/ui/styles/tokens.css";
 
 html,
 body,

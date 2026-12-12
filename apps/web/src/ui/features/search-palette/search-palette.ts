@@ -6,15 +6,11 @@ import { Html } from "effect/ui/html"
 
 import { Folder, Page, PageId, extractPlainText } from "@typespace/shared/domain/document"
 
-import { renderIcon } from "../../icons.ts"
-
-import { MountScrollActiveOption } from "../../mount/a11y-mount.ts"
-
-import { uiButton } from "../../primitives/button.ts"
-
-import { iconButton } from "../../primitives/icon-button.ts"
-
-import { modalShell } from "../../primitives/modal-shell.ts"
+import { MountScrollActiveOption } from "@typespace/ui/a11y-mount"
+import { uiButton } from "@typespace/ui/button"
+import { iconButton } from "@typespace/ui/icon-button"
+import { renderIcon } from "@typespace/ui/icons"
+import { modalShell } from "@typespace/ui/modal-shell"
 
 export interface SearchHit {
   readonly page: Page

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::config::default_workspace_id;
 use crate::schema::empty_doc;
-use crate::theme::ThemeMode;
+use typespace_ui::ThemeMode;
 
 fn default_draft_version() -> i64 {
     1

@@ -1,11 +1,9 @@
 use gpui::{prelude::*, *};
 
-use crate::icons::{Icon, icon};
 use crate::schema::plain_text_from_doc;
 use crate::shell::AppShell;
-use crate::theme::ThemePalette;
-use crate::theme_tokens::RADIUS_MD;
-use crate::ui::modal_shell;
+use typespace_ui::theme_tokens::RADIUS_MD;
+use typespace_ui::{Icon, TextInput, ThemePalette, icon, modal_shell};
 
 #[derive(Clone, Debug)]
 pub enum PaletteRow {
@@ -66,7 +64,7 @@ pub fn build_palette_rows(shell: &AppShell, query: &str) -> Vec<PaletteRow> {
 }
 
 pub fn render_search_palette(
-    search_input: &Entity<crate::text_input::TextInput>,
+    search_input: &Entity<TextInput>,
     rows: &[PaletteRow],
     active_index: usize,
     palette: ThemePalette,
@@ -226,11 +224,11 @@ pub fn render_search_palette(
         "search-palette-card",
         px(520.),
         palette,
-        cx.listener(|this, _, window, cx| {
-            this.close_search_palette(window, cx);
-        }),
-        content,
     )
+    .on_dismiss(cx.listener(|this, _, window, cx| {
+        this.close_search_palette(window, cx);
+    }))
+    .child(content)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

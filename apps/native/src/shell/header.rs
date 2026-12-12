@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use gpui::{prelude::*, *};
 
-use crate::icons::{Icon, icon};
 use crate::shell::{AppShell, SaveVisual};
 use crate::sync::events::SseConnectionState;
-use crate::theme::ThemePalette;
-use crate::theme_tokens::HEADER_HEIGHT;
-use crate::ui::{ButtonVariant, StatusTone, button, icon_button, status_pill};
+use typespace_ui::theme_tokens::HEADER_HEIGHT;
+use typespace_ui::{
+    ButtonVariant, Icon, StatusTone, ThemePalette, button, icon, icon_button, status_pill,
+};
 
 pub fn render_header(
     shell: &AppShell,
@@ -35,7 +35,6 @@ pub fn render_header(
             icon_button("header-toggle-sidebar", Icon::Sidebar, palette)
                 .icon_size(px(15.))
                 .tooltip("Toggle sidebar (⌘\\)")
-                .build()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_sidebar(cx);
                 })),
@@ -44,7 +43,7 @@ pub fn render_header(
     if !sidebar_open {
         left = left.child(
             button("header-search-fallback", ButtonVariant::Subtle, palette)
-                .border_0()
+                .borderless()
                 .font_weight(FontWeight::NORMAL)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_search_palette(window, cx);
@@ -89,7 +88,7 @@ pub fn render_header(
             ))
             .child(
                 button("header-conflict-reload", ButtonVariant::Subtle, palette)
-                    .py_0p5()
+                    .py(px(2.))
                     .border_color(palette.border_strong)
                     .text_color(palette.ink)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -158,7 +157,8 @@ fn render_flash(
     tone: StatusTone,
     palette: ThemePalette,
 ) -> AnyElement {
-    status_pill(label, Some(Icon::Check), tone, palette)
+    div()
+        .child(status_pill(label, Some(Icon::Check), tone, palette))
         .with_animation(
             SharedString::from(format!("{id_prefix}-{seq}")),
             Animation::new(Duration::from_millis(2200)),

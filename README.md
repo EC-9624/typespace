@@ -2,7 +2,7 @@
 
 > **Beta (`0.1.0-beta.1`)**: Typespace is under active beta development across its web, server, and native desktop clients.
 
-A minimalist, modular WYSIWYG personal memo and productivity workspace organized as a multi-client monorepo — available as a **web app** in [`apps/web/`](apps/web/) built with **Effect 4.2** (`effect/ui`), **Vanilla ProseMirror**, **Tailwind CSS**, and **Bun** (with an optional SQLite server in [`apps/server/`](apps/server/)), plus a **native desktop app** in [`apps/native/`](apps/native/) built with **Rust**, **GPUI**, and **[prosemirror-rs](https://github.com/EC-9624/prosemirror-rs)** sharing the same design system, canonical [`contracts/`](contracts/), and ProseMirror document schema from [`packages/shared/`](packages/shared/).
+A minimalist, modular WYSIWYG personal memo and productivity workspace organized as a multi-client monorepo — available as a **web app** in [`apps/web/`](apps/web/) built with **Effect 4.2** (`effect/ui`), **Vanilla ProseMirror**, **Tailwind CSS**, and **Bun** (with an optional SQLite server in [`apps/server/`](apps/server/)), plus a **native desktop app** in [`apps/native/`](apps/native/) built with **Rust**, **GPUI**, and **[prosemirror-rs](https://github.com/EC-9624/prosemirror-rs)** sharing the same design system, reusable UI libraries ([`packages/ui/`](packages/ui/) for web and [`crates/typespace-ui/`](crates/typespace-ui/) for GPUI), canonical [`contracts/`](contracts/) (including cross-client [`parity-fixtures.json`](contracts/parity-fixtures.json)), and ProseMirror document schema from [`packages/shared/`](packages/shared/).
 
 ### Highlights
 - **Canvas-first, zero static toolbar** — inline formatting lives in a floating selection bubble; blocks live behind `/`, Markdown shortcuts (`# `, `## `, `> `, `[] `, `---`, ```` ``` ````), and a hover-revealed `+` / `⋮⋮` gutter.
@@ -26,7 +26,7 @@ bun install
 | **Full-stack dev** | `bun run dev:fullstack` | Bun HTTP server (`:3001`) + Vite (`:5173`, `VITE_API_MODE=http`) |
 | **SQLite server** | `DATABASE_PATH=data/typespace.db bun run server` | Persistent SQLite (`bun:sqlite` + Drizzle) + local disk media (`data/media`) |
 | **Full check gate** | `bun run check` | Contract drift check + Oxlint (`anti-slop` + style rules) + `tsc --noEmit` + Vitest suite |
-| **Contracts** | `bun run contracts:generate` / `bun run contracts:check` | Regenerate or verify `contracts/openapi.json` and `contracts/prosemirror-schema.json` against `packages/shared` |
+| **Contracts** | `bun run contracts:generate` / `bun run contracts:check` | Regenerate or verify `contracts/{openapi,prosemirror-schema,design-tokens}.json`, `packages/ui/src/styles/tokens.css`, and `crates/typespace-ui/src/{theme_tokens,icons_generated}.rs` |
 | **Production build** | `bun run build` | Bundles client into `dist/` (can be served by setting `STATIC_DIR=dist`) |
 
 Optional server environment variables (`apps/server/src/index.ts`):
@@ -39,13 +39,12 @@ Optional server environment variables (`apps/server/src/index.ts`):
 
 ### Native Desktop App (Rust + GPUI + `prosemirror-rs`)
 
-Requires Rust (`apps/native/rust-toolchain.toml` pins `1.100.0` via `rustup`).
+Requires Rust (root [`rust-toolchain.toml`](rust-toolchain.toml) pins `1.100.0` via `rustup`). The root Cargo workspace includes [`crates/typespace-ui/`](crates/typespace-ui/) (encapsulated GPUI `RenderOnce` components, tokens, icons, and `TextInput`) and [`apps/native/`](apps/native/) (`typespace-gpui`).
 
 ```bash
-cd apps/native
-cargo run          # Launch the GPU-accelerated desktop app
-cargo test         # Run native unit tests
-cargo clippy --all-targets
+cargo run -p typespace-gpui                                     # Launch the GPU-accelerated desktop app
+cargo test --workspace --locked --offline                       # Run typespace-ui + native unit & parity tests
+cargo clippy --workspace --all-targets --locked --offline
 ```
 
 Workspace data (`workspace.json`) and imported images persist locally under your OS app data directory (`~/Library/Application Support/TypespaceGPUI/` on macOS, `~/.config/typespace-gpui/` on Linux).
@@ -55,7 +54,7 @@ Workspace data (`workspace.json`) and imported images persist locally under your
 By default `apps/native` runs in local-only mode. To sync with a running `apps/server` instance (with live cross-client SSE updates alongside the web app), pass environment variables or create `config.json` in your OS app data directory:
 
 ```bash
-TYPESPACE_API_URL=http://127.0.0.1:3001 cargo run
+TYPESPACE_API_URL=http://127.0.0.1:3001 cargo run -p typespace-gpui
 # Optional: TYPESPACE_API_TOKEN=secret TYPESPACE_WORKSPACE_ID=00000000-0000-4000-8000-000000000001
 ```
 

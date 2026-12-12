@@ -32,100 +32,183 @@ pub fn empty_doc() -> Value {
 }
 
 /// Extract searchable plain text from a ProseMirror JSON document.
+/// Mirrors `extractPlainText` in `packages/shared/src/domain/document.ts`.
 pub fn plain_text_from_doc(doc: &Value) -> String {
+    let Some(blocks) = doc.get("content").and_then(Value::as_array) else {
+        return String::new();
+    };
     let mut parts = Vec::new();
-    collect_text(doc, &mut parts);
-    parts.join(" ")
+    for block in blocks {
+        let text = block_plain_text_value(block);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    parts.join("\n")
 }
 
-fn collect_text(node: &Value, out: &mut Vec<String>) {
-    if let Some(text) = node.get("text").and_then(Value::as_str) {
-        if !text.trim().is_empty() {
-            out.push(text.to_owned());
-        }
-        return;
-    }
-    if let Some(children) = node.get("content").and_then(Value::as_array) {
-        for child in children {
-            collect_text(child, out);
-        }
+fn block_plain_text_value(node: &Value) -> String {
+    let block_type = node.get("type").and_then(Value::as_str).unwrap_or("");
+    match block_type {
+        "image_block" => node
+            .pointer("/attrs/caption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned(),
+        "horizontal_rule" => String::new(),
+        _ => raw_text(node).trim().to_owned(),
     }
 }
 
 /// Serialize a Typespace ProseMirror JSON document to clean Markdown.
+/// Mirrors `exportPageToMarkdown` in `packages/shared/src/domain/export.ts`.
 pub fn doc_to_markdown(title: &str, doc: &Value) -> String {
-    let mut lines = Vec::new();
     let trimmed_title = title.trim();
-    if !trimmed_title.is_empty() {
-        lines.push(format!("# {trimmed_title}"));
-        lines.push(String::new());
-    }
+    let heading = if trimmed_title.is_empty() {
+        "# Untitled".to_owned()
+    } else {
+        format!("# {trimmed_title}")
+    };
 
+    let mut lines = vec![heading, String::new()];
     if let Some(blocks) = doc.get("content").and_then(Value::as_array) {
         for block in blocks {
-            let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
-            match block_type {
-                "paragraph" => {
-                    lines.push(inline_markdown(block));
-                    lines.push(String::new());
-                }
-                "heading" => {
-                    let level = block
-                        .pointer("/attrs/level")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1);
-                    let prefix = if level == 2 { "##" } else { "#" };
-                    lines.push(format!("{prefix} {}", inline_markdown(block)));
-                    lines.push(String::new());
-                }
-                "blockquote" => {
-                    lines.push(format!("> {}", inline_markdown(block)));
-                    lines.push(String::new());
-                }
-                "callout" => {
-                    lines.push(format!("> [!NOTE] {}", inline_markdown(block)));
-                    lines.push(String::new());
-                }
-                "checklist_item" => {
-                    let checked = block
-                        .pointer("/attrs/checked")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let box_mark = if checked { "x" } else { " " };
-                    lines.push(format!("- [{box_mark}] {}", inline_markdown(block)));
-                }
-                "code_block" => {
-                    let lang = block
-                        .pointer("/attrs/language")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    lines.push(format!("```{}", lang.to_lowercase()));
-                    lines.push(raw_text(block));
-                    lines.push("```".to_owned());
-                    lines.push(String::new());
-                }
-                "horizontal_rule" => {
-                    lines.push("---".to_owned());
-                    lines.push(String::new());
-                }
-                "image_block" => {
-                    let src = block
-                        .pointer("/attrs/src")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let caption = block
-                        .pointer("/attrs/caption")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    lines.push(format!("![{caption}]({src})"));
-                    lines.push(String::new());
-                }
-                _ => {}
-            }
+            lines.push(render_markdown_block(block));
         }
     }
 
-    lines.join("\n").trim_end().to_owned()
+    collapse_excess_newlines(&lines.join("\n\n"))
+        .trim()
+        .to_owned()
+}
+
+fn render_markdown_block(block: &Value) -> String {
+    let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+    let inline = inline_markdown(block);
+
+    match block_type {
+        "paragraph" => inline.replace('\n', "  \n"),
+        "heading" => {
+            let level = block
+                .pointer("/attrs/level")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            if level == 2 {
+                format!("## {inline}")
+            } else {
+                format!("# {inline}")
+            }
+        }
+        "blockquote" => inline
+            .split('\n')
+            .map(|line| {
+                if line.is_empty() {
+                    ">".to_owned()
+                } else {
+                    format!("> {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "callout" => {
+            let mut split = inline.split('\n');
+            let first = split.next().unwrap_or("");
+            let head = if first.is_empty() {
+                "> **Note:**".to_owned()
+            } else {
+                format!("> **Note:** {first}")
+            };
+            let mut out = vec![head];
+            for line in split {
+                if line.is_empty() {
+                    out.push(">".to_owned());
+                } else {
+                    out.push(format!("> {line}"));
+                }
+            }
+            out.join("\n")
+        }
+        "checklist_item" => {
+            let checked = block
+                .pointer("/attrs/checked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let prefix = if checked { "- [x]" } else { "- [ ]" };
+            format!("{prefix} {inline}")
+        }
+        "code_block" => {
+            let language = block
+                .pointer("/attrs/language")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("```{language}\n{}\n```", raw_text(block))
+        }
+        "horizontal_rule" => "---".to_owned(),
+        "image_block" => {
+            let src = sanitize_url(block.pointer("/attrs/src").and_then(Value::as_str));
+            let caption = block
+                .pointer("/attrs/caption")
+                .and_then(Value::as_str)
+                .unwrap_or("Image");
+            format!("![{caption}]({src})")
+        }
+        _ => String::new(),
+    }
+}
+
+fn sanitize_url(raw: Option<&str>) -> &str {
+    let Some(raw) = raw else {
+        return "";
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let normalized: String = trimmed
+        .chars()
+        .filter(|ch| (*ch as u32) > 32)
+        .collect::<String>()
+        .to_lowercase();
+
+    if normalized.starts_with("javascript:")
+        || normalized.starts_with("vbscript:")
+        || normalized.starts_with("data:text/html")
+    {
+        return "";
+    }
+
+    if normalized.starts_with("http://")
+        || normalized.starts_with("https://")
+        || normalized.starts_with("mailto:")
+        || normalized.starts_with("data:image/")
+        || normalized.starts_with("blob:")
+        || normalized.starts_with('/')
+        || normalized.starts_with("./")
+        || normalized.starts_with("../")
+        || normalized.starts_with('#')
+    {
+        return trimmed;
+    }
+
+    ""
+}
+
+fn collapse_excess_newlines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut consecutive_newlines = 0usize;
+    for ch in input.chars() {
+        if ch == '\n' {
+            consecutive_newlines += 1;
+            if consecutive_newlines <= 2 {
+                out.push('\n');
+            }
+        } else {
+            consecutive_newlines = 0;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn raw_text(node: &Value) -> String {
@@ -149,7 +232,7 @@ fn inline_markdown(node: &Value) -> String {
     };
     for child in children {
         if child.get("type").and_then(Value::as_str) == Some("hard_break") {
-            out.push_str("  \n");
+            out.push('\n');
             continue;
         }
         let Some(text) = child.get("text").and_then(Value::as_str) else {
@@ -163,14 +246,17 @@ fn inline_markdown(node: &Value) -> String {
                     "code" => format!("`{rendered}`"),
                     "bold" => format!("**{rendered}**"),
                     "italic" => format!("*{rendered}*"),
+                    "underline" => format!("<u>{rendered}</u>"),
                     "strike" => format!("~~{rendered}~~"),
                     "highlight" => format!("=={rendered}=="),
                     "link" => {
-                        let href = mark
-                            .pointer("/attrs/href")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        format!("[{rendered}]({href})")
+                        let safe_href =
+                            sanitize_url(mark.pointer("/attrs/href").and_then(Value::as_str));
+                        if safe_href.is_empty() {
+                            rendered
+                        } else {
+                            format!("[{rendered}]({safe_href})")
+                        }
                     }
                     _ => rendered,
                 };
@@ -185,11 +271,132 @@ fn inline_markdown(node: &Value) -> String {
 mod tests {
     use super::*;
     use prosemirror_rs::EditorState;
+    use serde::Deserialize;
+
+    const PARITY_FIXTURES_JSON: &str =
+        include_str!("../../../contracts/parity-fixtures.json");
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ParityFixtures {
+        version: u32,
+        markdown_export: Vec<MarkdownExportFixture>,
+        plain_text: Vec<PlainTextFixture>,
+        seed_workspace: SeedWorkspaceFixture,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MarkdownExportFixture {
+        name: String,
+        title: String,
+        doc: Value,
+        expected_markdown: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlainTextFixture {
+        name: String,
+        doc: Value,
+        expected_tokens: Vec<String>,
+        expect_empty: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SeedWorkspaceFixture {
+        default_workspace_id: String,
+        folders: Vec<SeedFolderFixture>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SeedFolderFixture {
+        id: String,
+        name: String,
+        is_open: bool,
+    }
+
+    fn load_parity_fixtures() -> ParityFixtures {
+        let fixtures: ParityFixtures =
+            serde_json::from_str(PARITY_FIXTURES_JSON).expect("valid parity-fixtures.json");
+        assert_eq!(fixtures.version, 1);
+        fixtures
+    }
 
     #[test]
     fn schema_compiles_and_validates_empty_doc() {
         let schema = typespace_schema();
         let state = EditorState::new(schema, &empty_doc(), None).expect("empty doc valid");
         assert_eq!(state.doc().child_count(), 1);
+    }
+
+    #[test]
+    fn parity_fixtures_markdown_export_matches_canonical_ts() {
+        let schema = typespace_schema();
+        let fixtures = load_parity_fixtures();
+        assert!(!fixtures.markdown_export.is_empty());
+
+        for fixture in &fixtures.markdown_export {
+            EditorState::new(schema.clone(), &fixture.doc, None).unwrap_or_else(|err| {
+                panic!(
+                    "markdownExport fixture '{}' failed schema validation: {err}",
+                    fixture.name
+                )
+            });
+
+            let actual = doc_to_markdown(&fixture.title, &fixture.doc);
+            assert_eq!(
+                actual, fixture.expected_markdown,
+                "markdownExport parity drift in fixture '{}'",
+                fixture.name
+            );
+        }
+    }
+
+    #[test]
+    fn parity_fixtures_plain_text_matches_canonical_ts() {
+        let fixtures = load_parity_fixtures();
+        assert!(!fixtures.plain_text.is_empty());
+
+        for fixture in &fixtures.plain_text {
+            let actual = plain_text_from_doc(&fixture.doc);
+            assert_eq!(
+                actual.trim().is_empty(),
+                fixture.expect_empty,
+                "plainText emptiness mismatch in fixture '{}' (actual: {actual:?})",
+                fixture.name
+            );
+            for token in &fixture.expected_tokens {
+                assert!(
+                    actual.contains(token),
+                    "plainText fixture '{}' missing expected token {token:?} in {actual:?}",
+                    fixture.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parity_fixtures_seed_workspace_matches_canonical_ts() {
+        let fixtures = load_parity_fixtures();
+        let seed = crate::workspace::WorkspaceData::seed();
+
+        assert_eq!(
+            crate::config::DEFAULT_WORKSPACE_ID,
+            fixtures.seed_workspace.default_workspace_id
+        );
+        assert_eq!(
+            seed.workspace_id,
+            fixtures.seed_workspace.default_workspace_id
+        );
+        assert_eq!(seed.folders.len(), fixtures.seed_workspace.folders.len());
+
+        for (actual, expected) in seed.folders.iter().zip(&fixtures.seed_workspace.folders) {
+            assert_eq!(actual.id, expected.id);
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.is_open, expected.is_open);
+        }
     }
 }

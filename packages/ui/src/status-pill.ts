@@ -1,6 +1,6 @@
 import type { View } from "effect/ui"
 import type { Html } from "effect/ui/html"
-import { type IconName, renderIcon } from "../icons.ts"
+import { type IconName, renderIcon } from "./icons.ts"
 
 export type StatusPillTone = "muted" | "accent" | "warning"
 

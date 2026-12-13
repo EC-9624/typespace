@@ -1,26 +1,25 @@
-import { Mount, type View } from "effect/ui"
+import { Mount } from "effect/ui"
 
 import { Html } from "effect/ui/html"
 
+import { WorkspaceView } from "@typespace/shared/domain/views"
+
 import { renderUndoToast } from "../features/undo-toast/undo-toast.ts"
 
-import { MountDocumentTitle, MountTitleField, MountViewportMode } from "../mount/a11y-mount.ts"
-
-import { MountProseMirror } from "../mount/editor-mount.ts"
+import { MountDocumentTitle, MountViewportMode } from "../mount/a11y-mount.ts"
 
 import { MountThemeSync } from "../mount/theme-mount.ts"
 
-import { uiButton } from "@typespace/ui/button"
+import { type WorkspaceViewSlot, renderWorkspaceView } from "../views/view-registry.ts"
 
-import { AppMessage, type AppModel, findActivePage } from "./app-model.ts"
-
-type AppViewSlot = View.Child<typeof AppMessage.Type> | false | null | undefined
+import { AppMessage, type AppModel, findActivePage, findPageById } from "./app-model.ts"
 
 interface AppShellViewSlots {
-  readonly sidebar: () => AppViewSlot
-  readonly header: () => AppViewSlot
-  readonly editorOverlays: () => AppViewSlot
-  readonly searchPalette: () => AppViewSlot
+  readonly sidebar: () => WorkspaceViewSlot
+  readonly header: () => WorkspaceViewSlot
+  readonly directoryView: () => WorkspaceViewSlot
+  readonly editorOverlays: () => WorkspaceViewSlot
+  readonly searchPalette: () => WorkspaceViewSlot
 }
 
 export function renderAppShellView(
@@ -28,9 +27,18 @@ export function renderAppShellView(
   model: AppModel,
   slots: AppShellViewSlots,
 ) {
-  const activePage = findActivePage(model)
   const modalActive = model.searchOpen
   const sidebarInert = !model.sidebarOpen || modalActive
+  const isDirectoryView = WorkspaceView.guards.Directory(model.activeView)
+
+  const documentTitle = WorkspaceView.match(model.activeView, {
+    Directory: (dir) => {
+      if (dir.folderId === null) return "Workspace"
+
+      return model.folders.find((folder) => folder.id === dir.folderId)?.name ?? "Workspace"
+    },
+    File: (file) => (findPageById(model.pages, file.pageId) ?? findActivePage(model)).title,
+  })
 
   return h.div
     .attr("id", "editor-root")
@@ -43,7 +51,7 @@ export function renderAppShellView(
         .attr("aria-hidden", modalActive ? "true" : undefined)
         .attr("inert", modalActive ? "" : undefined)
         .class("typespace-skip-link")
-        .children("Skip to note"),
+        .children(isDirectoryView ? "Skip to directory" : "Skip to note"),
       h.div
         .key("sidebar-backdrop")
         .attr("data-open", model.sidebarOpen ? "true" : "false")
@@ -71,78 +79,16 @@ export function renderAppShellView(
         .attr("aria-hidden", modalActive ? "true" : undefined)
         .attr("inert", modalActive ? "" : undefined)
         .class("flex-1 min-w-0 h-full overflow-y-auto flex flex-col scroll-smooth")
-        .onMount(MountDocumentTitle({ title: activePage.title }))
+        .onMount(MountDocumentTitle({ title: documentTitle }))
         .on("scroll", (payload) => AppMessage.ScrolledWorkspace({ top: payload.top }))
         .children(
           slots.header(),
-          h.div
-            .class("w-full max-w-[720px] mx-auto pl-12 pr-5 sm:pl-14 sm:pr-6 md:pl-16 md:pr-10 pt-8 md:pt-10")
-            .children(
-              h.main
-                .attr("id", "editor-main")
-                .attr("tabindex", "-1")
-                .class("min-w-0")
-                .children(
-                  model.conflict !== null &&
-                    model.conflict.pageId === activePage.id &&
-                    renderConflictBanner(h),
-                  h.div
-                    .class("mb-7 md:mb-8")
-                    .children(
-                      h.textarea
-                        .key(`page-title-${activePage.id}`)
-                        .attr("rows", "1")
-                        .attr("aria-label", "Page title")
-                        .attr("placeholder", "Untitled")
-                        .class(
-                          "typespace-title-input w-full bg-transparent text-[30px] sm:text-[32px] md:text-[38px] font-bold tracking-[-0.03em] leading-[1.16] text-[var(--ed-ink)] placeholder:text-[var(--ed-ink-muted)] caret-[var(--ed-accent)] focus:outline-none",
-                        )
-                        .onMount(
-                          MountTitleField({
-                            value: activePage.title,
-                            focusSeq: model.titleFocusSeq,
-                          }),
-                        )
-                        .value(activePage.title)
-                        .on("input", (payload) =>
-                          AppMessage.ChangedPageTitle({
-                            value: payload.value.replace(/[\r\n]+/g, " "),
-                          }),
-                        )
-                        .on(
-                          "keydown",
-                          (payload) => {
-                            if (payload.composing) return undefined
-
-                            if (payload.key === "Enter" || payload.key === "ArrowDown") {
-                              return AppMessage.FocusedEditorStart()
-                            }
-
-                            return undefined
-                          },
-                          { preventDefault: true },
-                        ),
-                    ),
-                  h.div
-                    .class("relative")
-                    .children(
-                      h.div
-                        .attr("data-testid", "prosemirror-host")
-                        .class("relative")
-                        .onMount(
-                          MountProseMirror({
-                            pageId: activePage.id,
-                            initialDoc: activePage.doc,
-                          }).pipe(Mount.map((event) => AppMessage.ReceivedEditorEvent({ event }))),
-                        ),
-                      slots.editorOverlays(),
-                    ),
-                  h.div
-                    .attr("aria-hidden", "true")
-                    .class("h-[42vh] w-full cursor-text")
-                    .on("click", () => AppMessage.ClickedCanvasTail()),
-                ),
-            ),
+          renderWorkspaceView({
+            h,
+            model,
+            directoryView: slots.directoryView,
+            editorOverlays: slots.editorOverlays,
+          }),
         ),
       slots.searchPalette(),
       renderUndoToast(h, {
@@ -152,32 +98,5 @@ export function renderAppShellView(
         onUndo: () => AppMessage.ClickedUndoDelete(),
         onDismiss: () => AppMessage.DismissedUndoToast(),
       }),
-    )
-}
-
-function renderConflictBanner(h: Html.H<typeof AppMessage.Type>) {
-  return h.div
-    .attr("role", "alert")
-    .class(
-      "mb-6 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--ed-border)] bg-[var(--ed-elevated)] px-3.5 py-2 text-xs text-[var(--ed-ink)]",
-    )
-    .children(
-      h.span
-        .class("text-[var(--ed-ink-2)]")
-        .children("Updated in another tab. Choose which copy to keep."),
-      h.div
-        .class("flex items-center gap-1.5")
-        .children(
-          uiButton(h, {
-            variant: "subtle",
-            size: "xs",
-            onClick: () => AppMessage.ResolvedConflictReload(),
-          }).children("Reload latest"),
-          uiButton(h, {
-            variant: "accent",
-            size: "xs",
-            onClick: () => AppMessage.ResolvedConflictKeepLocal(),
-          }).children("Keep local copy"),
-        ),
     )
 }

@@ -15,9 +15,8 @@ pub fn render_header(
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let sidebar_open = shell.data.sidebar_open;
-    let active_page = shell.data.active_page();
-    let folder_name = active_page.and_then(|p| shell.data.folder_name(p.folder_id.as_deref()));
-    let page_title = active_page.map_or("Untitled", crate::workspace::Page::display_title);
+    let breadcrumbs = shell.data.breadcrumb_segments();
+    let crumb_count = breadcrumbs.len();
 
     // When the sidebar is collapsed on macOS, add left padding so the toggle button clears traffic lights.
     let left_pad = if !sidebar_open && cfg!(target_os = "macos") {
@@ -29,7 +28,7 @@ pub fn render_header(
     let mut left = div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap_1p5()
         .min_w_0()
         .child(
             icon_button("header-toggle-sidebar", Icon::Sidebar, palette)
@@ -53,25 +52,41 @@ pub fn render_header(
         );
     }
 
-    if let Some(folder) = folder_name {
-        left = left
-            .child(
-                div()
-                    .text_xs()
+    for (idx, segment) in breadcrumbs.into_iter().enumerate() {
+        let is_last = idx + 1 == crumb_count;
+        let label = segment.label().to_owned();
+        if !is_last
+            && let Some(target_folder_id) = segment.directory_target()
+        {
+            left = left
+                .child(
+                    button(
+                        SharedString::from(format!("header-crumb-{idx}")),
+                        ButtonVariant::Ghost,
+                        palette,
+                    )
+                    .px(px(5.))
+                    .py(px(2.))
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(palette.ink_muted)
-                    .child(folder.to_owned()),
-            )
-            .child(div().text_xs().text_color(palette.ink_muted).child("/"));
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_directory(target_folder_id.clone(), cx);
+                    }))
+                    .child(label),
+                )
+                .child(div().text_xs().text_color(palette.ink_muted).child("/"));
+        } else {
+            left = left.child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.ink)
+                    .truncate()
+                    .child(label),
+            );
+        }
     }
-
-    left = left.child(
-        div()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.ink)
-            .truncate()
-            .child(page_title.to_owned()),
-    );
 
     // Silent-on-idle status indicator: completely quiet in local mode when idle,
     // and calm / subtle in HTTP sync mode (Synced flash, Reconnecting/Offline, or Conflict reload).

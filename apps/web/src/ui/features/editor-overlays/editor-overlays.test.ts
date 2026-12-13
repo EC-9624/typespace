@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest"
+import { describe, it } from "@effect/vitest"
 import { Effect } from "effect"
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
@@ -14,12 +14,7 @@ import {
   MountScrollActiveOption,
   MountToolbarFocus,
 } from "@typespace/ui/a11y-mount"
-import {
-  EditorOverlays,
-  EditorOverlaysEvents,
-  SLASH_ITEMS,
-  filterSlashItems,
-} from "./editor-overlays.ts"
+import { EditorOverlays, EditorOverlaysEvents } from "./editor-overlays.ts"
 
 const sampleBubble = SelectionBubbleInfo.make({
   from: 1,
@@ -48,17 +43,28 @@ const sampleActiveBlock = ActiveBlockInfo.make({
   isEmpty: false,
 })
 
-describe("filterSlashItems", () => {
-  it("returns all items when query is empty or whitespace", () => {
-    expect(filterSlashItems("")).toEqual(SLASH_ITEMS)
-    expect(filterSlashItems("   ")).toEqual(SLASH_ITEMS)
-  })
+describe("EditorOverlays", () => {
+  it.effect("renders grouped BLOCK_REGISTRY categories in the slash picker", () =>
+    Effect.gen(function* () {
+      const scene = yield* HtmlScene.make(EditorOverlays, {
+        bubble: null,
+        slash: sampleSlash,
+        activeBlock: null,
+        shortcutsEnabled: true,
+      })
 
-  it("matches by label, description, kind, and keywords case-insensitively", () => {
-    expect(filterSlashItems("TODO").map((item) => item.kind)).toEqual(["checklist_item"])
-    expect(filterSlashItems("blockquote").map((item) => item.kind)).toEqual(["blockquote"])
-    expect(filterSlashItems("photo").map((item) => item.kind)).toEqual(["image_block"])
-  })
+      scene
+        .expectMount(MountScrollActiveOption({ activeIndex: 0 }))
+        .expect(Locator.text("Text"))
+        .toExist()
+        .expect(Locator.text("Structure"))
+        .toExist()
+        .expect(Locator.text("Media"))
+        .toExist()
+        .click(HtmlLocator.role("option", { name: /Checklist/ }))
+        .emitted(EditorOverlaysEvents.SelectedSlashItem({ kind: "checklist_item", from: 2, to: 3 }))
+    }).pipe(Effect.scoped),
+  )
 })
 
 describe("EditorOverlays selection bubble", () => {

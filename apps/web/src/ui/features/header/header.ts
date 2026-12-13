@@ -1,7 +1,8 @@
 import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
-import { Folder, Page } from "@typespace/shared/domain/document"
+import { FolderId, PageId } from "@typespace/shared/domain/document"
+import type { BreadcrumbSegment } from "@typespace/shared/domain/filesystem"
 import { iconButton } from "@typespace/ui/icon-button"
 import { statusPill } from "@typespace/ui/status-pill"
 
@@ -13,9 +14,32 @@ export const ConnectionStatus = Schema.Literals(["silent", "connected", "reconne
 
 export type ConnectionStatus = typeof ConnectionStatus.Type
 
+const RootBreadcrumbSchema = Schema.Struct({
+  kind: Schema.Literal("root"),
+  label: Schema.String,
+  folderId: Schema.Null,
+})
+
+const FolderBreadcrumbSchema = Schema.Struct({
+  kind: Schema.Literal("folder"),
+  label: Schema.String,
+  folderId: FolderId,
+})
+
+const FileBreadcrumbSchema = Schema.Struct({
+  kind: Schema.Literal("file"),
+  label: Schema.String,
+  pageId: PageId,
+})
+
+const BreadcrumbSegmentSchema = Schema.Union([
+  RootBreadcrumbSchema,
+  FolderBreadcrumbSchema,
+  FileBreadcrumbSchema,
+])
+
 const HeaderProps = Schema.Struct({
-  page: Page,
-  folders: Schema.Array(Folder),
+  breadcrumbs: Schema.Array(BreadcrumbSegmentSchema),
   scrolled: Schema.Boolean,
   sidebarOpen: Schema.Boolean,
   saveStatus: SaveStatus,
@@ -28,12 +52,14 @@ const HeaderMessage = UiSchema.TaggedEnum({
   ClickedToggleSidebar: {},
   ClickedOpenSearch: {},
   ClickedRetrySave: {},
+  ClickedDirectorySegment: { folderId: Schema.NullOr(FolderId) },
 })
 
 export const HeaderEvents = UiSchema.TaggedEnum({
   ToggledSidebar: {},
   OpenedSearch: {},
   RetriedSave: {},
+  SelectedDirectory: { folderId: Schema.NullOr(FolderId) },
 })
 
 export const Header = Html.component({
@@ -48,16 +74,11 @@ export const Header = Html.component({
     ClickedToggleSidebar: ($) => $.emit(HeaderEvents.ToggledSidebar()),
     ClickedOpenSearch: ($) => $.emit(HeaderEvents.OpenedSearch()),
     ClickedRetrySave: ($) => $.emit(HeaderEvents.RetriedSave()),
+    ClickedDirectorySegment: ($, payload) =>
+      $.emit(HeaderEvents.SelectedDirectory({ folderId: payload.folderId })),
   },
   view: (h) => {
     const props = h.props
-
-    const folder =
-      props.page.folderId !== null
-        ? props.folders.find((item) => item.id === props.page.folderId)
-        : undefined
-
-    const pageTitle = props.page.title.trim().length > 0 ? props.page.title : "Untitled"
 
     return h.header
       .class(
@@ -86,18 +107,7 @@ export const Header = Html.component({
                 className: "active:scale-[0.96]",
                 onClick: () => HeaderMessage.ClickedOpenSearch(),
               }).key("header-search"),
-            h.nav
-              .attr("aria-label", "Breadcrumb")
-              .class("flex items-center gap-1.5 text-xs min-w-0 ml-1")
-              .children(
-                folder !== undefined &&
-                  h.span
-                    .class("hidden sm:inline text-[var(--ed-ink-muted)] truncate max-w-[140px]")
-                    .children(folder.name),
-                folder !== undefined &&
-                  h.span.class("hidden sm:inline text-[var(--ed-ink-muted)] shrink-0").children("/"),
-                h.span.class("font-medium text-[var(--ed-ink-2)] truncate").children(pageTitle),
-              ),
+            renderBreadcrumbs(h, props.breadcrumbs),
           ),
         h.div
           .key("header-right")
@@ -111,6 +121,58 @@ export const Header = Html.component({
       )
   },
 })
+
+function renderBreadcrumbs(
+  h: Html.H<typeof HeaderMessage.Type>,
+  breadcrumbs: ReadonlyArray<BreadcrumbSegment>,
+) {
+  return h.nav
+    .attr("aria-label", "Breadcrumb")
+    .class("min-w-0 ml-1")
+    .children(
+      h.ol
+        .class("flex items-center gap-1 text-xs min-w-0 list-none m-0 p-0 overflow-hidden")
+        .children(
+          ...breadcrumbs.map((segment, index) => {
+            const isLast = index === breadcrumbs.length - 1
+            const itemKey = breadcrumbSegmentKey(segment)
+
+            return h.li
+              .key(itemKey)
+              .class("inline-flex items-center gap-1 min-w-0", isLast ? "shrink" : "shrink-0")
+              .children(
+                index > 0 &&
+                  h.span
+                    .attr("aria-hidden", "true")
+                    .class("text-[var(--ed-ink-muted)]/70 shrink-0 select-none")
+                    .children("/"),
+                isLast || segment.kind === "file"
+                  ? h.span
+                      .attr("aria-current", isLast ? "page" : undefined)
+                      .class("font-medium text-[var(--ed-ink-2)] truncate")
+                      .children(segment.label)
+                  : h.button
+                      .attr("type", "button")
+                      .class(
+                        "text-[var(--ed-ink-muted)] hover:text-[var(--ed-ink)] hover:underline underline-offset-2 rounded px-1 py-0.5 -mx-0.5 truncate max-w-[140px] transition-colors cursor-pointer",
+                      )
+                      .on("click", () =>
+                        HeaderMessage.ClickedDirectorySegment({ folderId: segment.folderId }),
+                      )
+                      .children(segment.label),
+              )
+          }),
+        ),
+    )
+}
+
+function breadcrumbSegmentKey(segment: BreadcrumbSegment): string {
+  if (segment.kind === "root") return "crumb-root"
+
+  if (segment.kind === "folder") return `crumb-folder-${segment.folderId}`
+
+  return `crumb-file-${segment.pageId}`
+}
 
 function renderConnectionIndicator(
   h: Html.H<typeof HeaderMessage.Type>,

@@ -45,6 +45,20 @@ export const ICONS = {
     circle(9, 18, 1),
     circle(15, 18, 1),
   ],
+  list: [
+    path("M3 6h.01"),
+    path("M3 12h.01"),
+    path("M3 18h.01"),
+    path("M8 6h13"),
+    path("M8 12h13"),
+    path("M8 18h13"),
+  ],
+  grid: [
+    rect(3, 3, 7, 7, 1),
+    rect(14, 3, 7, 7, 1),
+    rect(14, 14, 7, 7, 1),
+    rect(3, 14, 7, 7, 1),
+  ],
 
   // Files & folders
   folder: [

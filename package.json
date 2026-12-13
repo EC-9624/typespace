@@ -21,10 +21,11 @@
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "typecheck": "tsc --noEmit",
+    "diagnostics": "effect-tsgo diagnostics --project tsconfig.json",
     "test": "bun --bun vitest run",
     "test:coverage": "bun --bun vitest run --coverage",
     "test:watch": "bun --bun vitest",
-    "check": "bun run contracts:check && bun run lint && bun run typecheck && bun run test"
+    "check": "bun run contracts:check && bun run lint && bun run typecheck && bun run diagnostics && bun run test"
   },
   "dependencies": {
     "drizzle-orm": "^0.45.4",

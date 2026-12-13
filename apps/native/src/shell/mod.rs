@@ -1,3 +1,4 @@
+mod directory_view;
 mod header;
 mod search_palette;
 mod sidebar;
@@ -21,7 +22,10 @@ use typespace_ui::theme_tokens::{MOTION_SIDEBAR_MS, RADIUS_XL, SIDEBAR_WIDTH};
 use typespace_ui::{
     ButtonVariant, TextInput, TextInputEvent, ThemePalette, button, floating_pill,
 };
-use crate::workspace::{DropPosition, Page, WorkspaceData, media_cache_dir, now_millis};
+use crate::workspace::{
+    DirectoryLayout, DropPosition, FileKind, Page, WorkspaceData, WorkspaceView, media_cache_dir,
+    now_millis,
+};
 
 actions!(
     typespace,
@@ -38,6 +42,7 @@ actions!(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenMenu {
     Page(String),
+    Folder(String),
 }
 
 #[derive(Clone, Debug)]
@@ -64,8 +69,14 @@ pub struct SearchPaletteState {
     _sub: Subscription,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameTarget {
+    Page(String),
+    Folder(String),
+}
+
 pub struct RenameState {
-    pub page_id: String,
+    pub target: RenameTarget,
     pub input: Entity<TextInput>,
     _sub: Subscription,
 }
@@ -177,8 +188,10 @@ impl AppShell {
             }),
         );
 
-        let editor_focus = editor.read(cx).focus_handle(cx);
-        window.focus(&editor_focus, cx);
+        if matches!(data.active_view, WorkspaceView::File { .. }) {
+            let editor_focus = editor.read(cx).focus_handle(cx);
+            window.focus(&editor_focus, cx);
+        }
 
         let (connection_state, init_load_task, sse_sub, sse_task) =
             Self::spawn_remote_sync(&sync, config, cx);
@@ -283,11 +296,36 @@ impl AppShell {
     fn apply_remote_workspace(&mut self, mut remote: WorkspaceData, cx: &mut Context<Self>) {
         remote.theme = self.data.theme;
         remote.sidebar_open = self.data.sidebar_open;
+        remote.directory_layout = self.data.directory_layout;
         if remote.pages.iter().any(|p| p.id == self.data.active_page_id) {
             remote.active_page_id = self.data.active_page_id.clone();
         } else if let Some(first) = remote.pages.first() {
             remote.active_page_id = first.id.clone();
         }
+        remote.active_view = match &self.data.active_view {
+            WorkspaceView::Directory { folder_id: None } => {
+                WorkspaceView::Directory { folder_id: None }
+            }
+            WorkspaceView::Directory {
+                folder_id: Some(fid),
+            } => {
+                if remote.folders.iter().any(|f| f.id == *fid) {
+                    WorkspaceView::Directory {
+                        folder_id: Some(fid.clone()),
+                    }
+                } else {
+                    WorkspaceView::Directory { folder_id: None }
+                }
+            }
+            WorkspaceView::File { page_id } => {
+                let target_id = if remote.pages.iter().any(|p| p.id == *page_id) {
+                    page_id.clone()
+                } else {
+                    remote.active_page_id.clone()
+                };
+                WorkspaceView::File { page_id: target_id }
+            }
+        };
 
         let prev_active = self.data.active_page().cloned();
         let next_active = remote.active_page().cloned();
@@ -538,15 +576,152 @@ impl AppShell {
     }
 
     pub fn create_folder(&mut self, cx: &mut Context<Self>) {
-        self.data.create_folder();
+        self.create_folder_in(None, cx);
+    }
+
+    pub fn create_folder_in(&mut self, parent_id: Option<String>, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.cancel_rename(cx);
+        self.data.create_folder_in(parent_id);
+        self.persist_now(cx);
+        cx.notify();
+    }
+
+    pub fn select_directory(&mut self, folder_id: Option<String>, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.cancel_rename(cx);
+        if let Some(ref fid) = folder_id
+            && !self.data.folders.iter().any(|f| f.id == *fid)
+        {
+            return;
+        }
+        let next_view = WorkspaceView::Directory { folder_id };
+        if self.data.active_view == next_view {
+            return;
+        }
+        if self.save_task.is_some() {
+            self.persist_now(cx);
+        }
+        self.data.active_view = next_view;
+        self.canvas_scroll.set_offset(point(px(0.), px(0.)));
         self.schedule_debounced_save(cx);
         cx.notify();
+    }
+
+    pub fn set_directory_layout(&mut self, layout: DirectoryLayout, cx: &mut Context<Self>) {
+        if self.data.directory_layout == layout {
+            return;
+        }
+        self.data.directory_layout = layout;
+        self.schedule_debounced_save(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_folder_menu(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        if matches!(&self.open_menu, Some(OpenMenu::Folder(id)) if id == folder_id) {
+            self.open_menu = None;
+        } else {
+            self.open_menu = Some(OpenMenu::Folder(folder_id.to_owned()));
+        }
+        cx.notify();
+    }
+
+    pub fn start_rename_folder(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        let Some(folder) = self.data.folders.iter().find(|f| f.id == folder_id) else {
+            return;
+        };
+        let palette = self.palette();
+        let initial = folder.name.clone();
+        let fid = folder_id.to_owned();
+        let input = cx.new(|cx| {
+            let mut ti = TextInput::new(
+                "sidebar-rename-folder-input",
+                "Folder name",
+                initial,
+                px(12.),
+                FontWeight::MEDIUM,
+                palette,
+                cx,
+            );
+            ti.select_all(cx);
+            ti
+        });
+        let sub = cx.subscribe_in(&input, window, move |this, input, event, window, cx| {
+            match event {
+                TextInputEvent::Submit => {
+                    let next_name = input.read(cx).text().trim().to_owned();
+                    this.commit_rename_folder(&fid, next_name, cx);
+                    if matches!(this.data.active_view, WorkspaceView::File { .. }) {
+                        this.focus_editor(window, cx);
+                    }
+                }
+                TextInputEvent::Escape => {
+                    this.cancel_rename(cx);
+                    if matches!(this.data.active_view, WorkspaceView::File { .. }) {
+                        this.focus_editor(window, cx);
+                    }
+                }
+                _ => {}
+            }
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        self.rename = Some(RenameState {
+            target: RenameTarget::Folder(folder_id.to_owned()),
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn commit_rename_folder(&mut self, folder_id: &str, next_name: String, cx: &mut Context<Self>) {
+        let changed = self.data.rename_folder(folder_id, next_name);
+        self.rename = None;
+        if changed {
+            self.persist_now(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn move_folder_to(
+        &mut self,
+        folder_id: &str,
+        target_parent_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        self.cancel_rename(cx);
+        if self.data.move_folder(folder_id, target_parent_id) {
+            self.persist_now(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.cancel_rename(cx);
+        let Some(name) = self.data.folder_name(Some(folder_id)).map(str::to_owned) else {
+            return;
+        };
+        if self.data.delete_folder(folder_id) {
+            self.persist_now(cx);
+            self.show_toast(Toast::Notice(format!("Deleted folder \"{name}\"")), 2600, cx);
+        }
     }
 
     pub fn select_page(&mut self, page_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
         self.cancel_rename(cx);
-        if self.data.active_page_id == page_id {
+        let target_view = WorkspaceView::File {
+            page_id: page_id.to_owned(),
+        };
+        if self.data.active_view == target_view && self.data.active_page_id == page_id {
             return;
         }
         // Flush any pending edit before switching pages.
@@ -557,6 +732,7 @@ impl AppShell {
             return;
         };
         self.data.active_page_id = page.id.clone();
+        self.data.active_view = target_view;
         self.load_page_into_views(&page, cx);
         self.focus_editor(window, cx);
         self.schedule_debounced_save(cx);
@@ -637,7 +813,7 @@ impl AppShell {
         let handle = input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         self.rename = Some(RenameState {
-            page_id: page_id.to_owned(),
+            target: RenameTarget::Page(page_id.to_owned()),
             input,
             _sub: sub,
         });
@@ -725,7 +901,9 @@ impl AppShell {
 
         if active_changed && let Some(next_page) = self.data.active_page().cloned() {
             self.load_page_into_views(&next_page, cx);
-            self.focus_editor(window, cx);
+            if matches!(self.data.active_view, WorkspaceView::File { .. }) {
+                self.focus_editor(window, cx);
+            }
         }
 
         self.persist_now(cx);
@@ -840,8 +1018,41 @@ impl AppShell {
 
     pub fn close_search_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.take().is_some() {
-            self.focus_editor(window, cx);
+            if matches!(self.data.active_view, WorkspaceView::File { .. }) {
+                self.focus_editor(window, cx);
+            }
             cx.notify();
+        }
+    }
+
+    fn render_file_view(&self, page_id: &str) -> AnyElement {
+        let kind = self
+            .data
+            .pages
+            .iter()
+            .find(|p| p.id == page_id)
+            .or_else(|| self.data.active_page())
+            .map_or(FileKind::Note, |p| p.kind);
+
+        match kind {
+            FileKind::Note => div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px_10()
+                .pt_10()
+                .pb_24()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(724.))
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        .child(div().pl(px(44.)).child(self.title_input.clone()))
+                        .child(self.editor.clone()),
+                )
+                .into_any_element(),
         }
     }
 
@@ -954,7 +1165,11 @@ impl Render for AppShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewPage, window, cx| {
-                this.create_page(None, String::new(), window, cx);
+                let target_folder = match &this.data.active_view {
+                    WorkspaceView::Directory { folder_id } => folder_id.clone(),
+                    WorkspaceView::File { .. } => None,
+                };
+                this.create_page(target_folder, String::new(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.toggle_theme(cx);
@@ -1023,29 +1238,20 @@ impl Render for AppShell {
                                     .size_full()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.canvas_scroll)
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .justify_center()
-                                            .px_10()
-                                            .pt_10()
-                                            .pb_24()
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .max_w(px(724.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_5()
-                                                    .child(
-                                                        div()
-                                                            .pl(px(44.))
-                                                            .child(self.title_input.clone()),
-                                                    )
-                                                    .child(self.editor.clone()),
-                                            ),
-                                    ),
+                                    .child(match &self.data.active_view {
+                                        WorkspaceView::Directory { folder_id } => {
+                                            directory_view::render_directory_view(
+                                                self,
+                                                folder_id.as_deref(),
+                                                palette,
+                                                cx,
+                                            )
+                                            .into_any_element()
+                                        }
+                                        WorkspaceView::File { page_id } => {
+                                            self.render_file_view(page_id)
+                                        }
+                                    }),
                             )
                             .child(render_vertical_scrollbar(
                                 self.canvas_scroll.clone(),

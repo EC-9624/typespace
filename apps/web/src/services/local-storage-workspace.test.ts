@@ -145,6 +145,43 @@ describe("LocalStorageWorkspaceLayer", () => {
     )
   })
 
+  it.effect("normalizes legacy stored snapshots missing folder parentId and page kind", () => {
+    const legacyPayload = JSON.stringify({
+      theme: "light",
+      folders: [{ id: "fld-legacy", name: "Legacy Folder", isOpen: true }],
+      pages: [
+        {
+          id: "page-legacy",
+          folderId: "fld-legacy",
+          title: "Legacy Note",
+          doc: { type: "doc", content: [{ type: "paragraph" }] },
+        },
+      ],
+      activePageId: "page-legacy",
+    })
+
+    const backing = new Map<string, string>([["typespace_studio_v2", legacyPayload]])
+
+    return withMockLocalStorage(
+      backing,
+      Effect.gen(function* () {
+        const store = yield* WorkspaceStorageService
+        const loaded = yield* store.load
+        const snapshot = Option.getOrThrow(loaded)
+
+        expect({
+          folderParentId: snapshot.folders[0]?.parentId,
+          pageKind: snapshot.pages[0]?.kind,
+          activePageId: snapshot.activePageId,
+        }).toEqual({
+          folderParentId: null,
+          pageKind: "note",
+          activePageId: "page-legacy",
+        })
+      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+    )
+  })
+
   it.effect("recovers to Option.none() on corrupted JSON or schema mismatch", () => {
     const backing = new Map<string, string>([["typespace_studio_v2", "{corrupted json"]])
 

@@ -6,9 +6,13 @@
   "type": "module",
   "exports": {
     "./design/tokens": "./src/design/tokens.ts",
+    "./domain/block-registry": "./src/domain/block-registry.ts",
     "./domain/document": "./src/domain/document.ts",
     "./domain/export": "./src/domain/export.ts",
+    "./domain/file-kinds": "./src/domain/file-kinds.ts",
+    "./domain/filesystem": "./src/domain/filesystem.ts",
     "./domain/prosemirror-spec": "./src/domain/prosemirror-spec.ts",
+    "./domain/views": "./src/domain/views.ts",
     "./domain/workspace": "./src/domain/workspace.ts",
     "./api/contracts": "./src/api/contracts.ts",
     "./api/typespace-api": "./src/api/typespace-api.ts",

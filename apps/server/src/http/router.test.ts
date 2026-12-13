@@ -190,6 +190,128 @@ describe("TypespaceApi HTTP transport", () => {
       expect(badMedia).toBeInstanceOf(InvalidMediaError)
     }).pipe(Effect.provide(TestGroupLayer)),
   )
+
+  it.effect("supports nested folder POST, PATCH parentId moves, cycle protection, and missing parent 404", () =>
+    Effect.gen(function* () {
+      const client = yield* HttpApiTest.groups(TypespaceApi, ["folders"])
+
+      const root = yield* client.folders.create({
+        payload: { workspaceId: defaultWorkspaceId, name: "Projects" },
+      })
+
+      const child = yield* client.folders.create({
+        payload: { workspaceId: defaultWorkspaceId, name: "Specs", parentId: root.id },
+      })
+
+      const other = yield* client.folders.create({
+        payload: { workspaceId: defaultWorkspaceId, name: "Archive" },
+      })
+
+      const cyclicAttempt = yield* client.folders.update({
+        params: { id: root.id },
+        payload: { parentId: child.id },
+      })
+
+      const movedUnderOther = yield* client.folders.update({
+        params: { id: child.id },
+        payload: { parentId: other.id },
+      })
+
+      const movedToRoot = yield* client.folders.update({
+        params: { id: child.id },
+        payload: { parentId: null },
+      })
+
+      const missingTarget = yield* Effect.flip(
+        client.folders.update({
+          params: { id: child.id },
+          payload: { parentId: FolderId.make("nonexistent-parent") },
+        }),
+      )
+
+      expect(missingTarget).toBeInstanceOf(FolderNotFoundError)
+      expect({
+        createdChildParentId: child.parentId,
+        cyclicRootParentId: cyclicAttempt.parentId,
+        movedUnderOtherParentId: movedUnderOther.parentId,
+        movedToRootParentId: movedToRoot.parentId,
+      }).toEqual({
+        createdChildParentId: root.id,
+        cyclicRootParentId: null,
+        movedUnderOtherParentId: other.id,
+        movedToRootParentId: null,
+      })
+    }).pipe(Effect.provide(TestGroupLayer)),
+  )
+
+  it.effect("reparents direct child folders and pages to deleted folder parent on DELETE", () =>
+    Effect.gen(function* () {
+      const client = yield* HttpApiTest.groups(TypespaceApi, ["workspaces", "pages", "folders"])
+
+      const root = yield* client.folders.create({
+        payload: { workspaceId: defaultWorkspaceId, name: "Projects" },
+      })
+
+      const middle = yield* client.folders.create({
+        payload: { workspaceId: defaultWorkspaceId, name: "Specs", parentId: root.id },
+      })
+
+      const leaf = yield* client.folders.create({
+        payload: { workspaceId: defaultWorkspaceId, name: "Drafts", parentId: middle.id },
+      })
+
+      const pageInMiddle = yield* client.pages.create({
+        payload: { workspaceId: defaultWorkspaceId, folderId: middle.id, title: "Spec Doc" },
+      })
+
+      yield* client.folders.remove({ params: { id: middle.id } })
+
+      const tree = yield* client.workspaces.getTree({ params: { wsId: defaultWorkspaceId } })
+
+      expect({
+        middleExists: tree.folders.some((folder) => folder.id === middle.id),
+        leafParentId: tree.folders.find((folder) => folder.id === leaf.id)?.parentId,
+        pageFolderId: tree.pages.find((page) => page.id === pageInMiddle.id)?.folderId,
+      }).toEqual({
+        middleExists: false,
+        leafParentId: root.id,
+        pageFolderId: root.id,
+      })
+    }).pipe(Effect.provide(TestGroupLayer)),
+  )
+
+  it.effect("round-trips page.kind across create, get, tree, and restore HTTP endpoints", () =>
+    Effect.gen(function* () {
+      const client = yield* HttpApiTest.groups(TypespaceApi, ["workspaces", "pages"])
+
+      const created = yield* client.pages.create({
+        payload: {
+          workspaceId: defaultWorkspaceId,
+          folderId: null,
+          kind: "note",
+          title: "Kind Round-Trip",
+        },
+      })
+
+      const fetched = yield* client.pages.get({ params: { id: created.id } })
+      const tree = yield* client.workspaces.getTree({ params: { wsId: defaultWorkspaceId } })
+
+      yield* client.pages.remove({ params: { id: created.id } })
+      const restored = yield* client.pages.restore({ params: { id: created.id } })
+
+      expect({
+        createdKind: created.kind,
+        fetchedKind: fetched.kind,
+        treeKind: tree.pages.find((page) => page.id === created.id)?.kind,
+        restoredKind: restored.kind,
+      }).toEqual({
+        createdKind: "note",
+        fetchedKind: "note",
+        treeKind: "note",
+        restoredKind: "note",
+      })
+    }).pipe(Effect.provide(TestGroupLayer)),
+  )
 })
 
 describe("TypespaceHttpLayer", () => {
@@ -864,7 +986,7 @@ function parseWorkspaceChangeFrame(frame: string) {
 
   return {
     event: eventLine.slice("event: ".length),
-    data: Schema.decodeUnknownSync(Schema.fromJsonString(WorkspaceChangeEvent))(
+    data: Schema.decodeSync(Schema.fromJsonString(WorkspaceChangeEvent))(
       dataLine.slice("data: ".length),
     ),
   }

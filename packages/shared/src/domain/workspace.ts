@@ -1,11 +1,14 @@
 import { Context, Effect, Option, Schema } from "effect"
 import { Folder, Page, PageId, Theme, TypespaceDoc } from "./document.ts"
+import { DirectoryLayout, WorkspaceView } from "./views.ts"
 
 export const WorkspaceSnapshot = Schema.Struct({
   theme: Theme,
   folders: Schema.Array(Folder),
   pages: Schema.Array(Page),
   activePageId: Schema.NullOr(PageId),
+  activeView: Schema.optionalKey(WorkspaceView),
+  directoryLayout: Schema.optionalKey(DirectoryLayout),
 })
 
 export interface WorkspaceSnapshot extends Schema.Schema.Type<typeof WorkspaceSnapshot> {}

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::config::default_workspace_id;
 use crate::schema::empty_doc;
-use typespace_ui::ThemeMode;
+use typespace_ui::{Icon, ThemeMode};
 
 fn default_draft_version() -> i64 {
     1
@@ -63,9 +64,97 @@ pub enum DropPosition {
     After,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    #[default]
+    Note,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileKindDescriptor {
+    pub kind: FileKind,
+    pub label: &'static str,
+    pub plural_label: &'static str,
+    pub icon: Icon,
+    pub placeholder_title: &'static str,
+    pub supports_markdown_export: bool,
+}
+
+pub const FILE_TYPE_REGISTRY: &[FileKindDescriptor] = &[FileKindDescriptor {
+    kind: FileKind::Note,
+    label: "Note",
+    plural_label: "Notes",
+    icon: Icon::File,
+    placeholder_title: "Untitled",
+    supports_markdown_export: true,
+}];
+
+impl FileKind {
+    pub fn descriptor(self) -> &'static FileKindDescriptor {
+        FILE_TYPE_REGISTRY
+            .iter()
+            .find(|descriptor| descriptor.kind == self)
+            .expect("every FileKind must be registered in FILE_TYPE_REGISTRY")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectoryLayout {
+    #[default]
+    List,
+    Grid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WorkspaceView {
+    Directory { folder_id: Option<String> },
+    File { page_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BreadcrumbSegment {
+    Root { label: String },
+    Folder { label: String, folder_id: String },
+    File { label: String, page_id: String },
+}
+
+impl BreadcrumbSegment {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Root { label } | Self::Folder { label, .. } | Self::File { label, .. } => label,
+        }
+    }
+
+    pub fn directory_target(&self) -> Option<Option<String>> {
+        match self {
+            Self::Root { .. } => Some(None),
+            Self::Folder { folder_id, .. } => Some(Some(folder_id.clone())),
+            Self::File { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SidebarTreeEntry<'a> {
+    Folder {
+        folder: &'a Folder,
+        depth: usize,
+        has_children: bool,
+    },
+    File {
+        page: &'a Page,
+        depth: usize,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Folder {
     pub id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
     pub name: String,
     pub is_open: bool,
     pub sort_order: i64,
@@ -75,6 +164,8 @@ pub struct Folder {
 pub struct Page {
     pub id: String,
     pub folder_id: Option<String>,
+    #[serde(default)]
+    pub kind: FileKind,
     pub title: String,
     pub doc: Value,
     pub sort_order: i64,
@@ -86,20 +177,57 @@ pub struct Page {
 impl Page {
     pub fn display_title(&self) -> &str {
         if self.title.trim().is_empty() {
-            "Untitled"
+            self.kind.descriptor().placeholder_title
         } else {
             self.title.as_str()
         }
     }
 }
 
+#[derive(Deserialize)]
+struct RawWorkspaceData {
+    #[serde(default = "default_workspace_id")]
+    workspace_id: String,
+    folders: Vec<Folder>,
+    pages: Vec<Page>,
+    active_page_id: String,
+    #[serde(default)]
+    active_view: Option<WorkspaceView>,
+    #[serde(default)]
+    directory_layout: DirectoryLayout,
+    theme: ThemeMode,
+    sidebar_open: bool,
+}
+
+impl From<RawWorkspaceData> for WorkspaceData {
+    fn from(raw: RawWorkspaceData) -> Self {
+        let active_view = raw.active_view.unwrap_or_else(|| WorkspaceView::File {
+            page_id: raw.active_page_id.clone(),
+        });
+        Self {
+            workspace_id: raw.workspace_id,
+            folders: raw.folders,
+            pages: raw.pages,
+            active_page_id: raw.active_page_id,
+            active_view,
+            directory_layout: raw.directory_layout,
+            theme: raw.theme,
+            sidebar_open: raw.sidebar_open,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "RawWorkspaceData")]
 pub struct WorkspaceData {
     #[serde(default = "default_workspace_id")]
     pub workspace_id: String,
     pub folders: Vec<Folder>,
     pub pages: Vec<Page>,
     pub active_page_id: String,
+    pub active_view: WorkspaceView,
+    #[serde(default)]
+    pub directory_layout: DirectoryLayout,
     pub theme: ThemeMode,
     pub sidebar_open: bool,
 }
@@ -112,12 +240,14 @@ impl WorkspaceData {
             folders: vec![
                 Folder {
                     id: "fld-notes".into(),
+                    parent_id: None,
                     name: "Notes".into(),
                     is_open: true,
                     sort_order: 0,
                 },
                 Folder {
                     id: "fld-projects".into(),
+                    parent_id: None,
                     name: "Projects".into(),
                     is_open: true,
                     sort_order: 1024,
@@ -127,6 +257,7 @@ impl WorkspaceData {
                 Page {
                     id: "page-1".into(),
                     folder_id: Some("fld-notes".into()),
+                    kind: FileKind::Note,
                     title: "Welcome to Typespace".into(),
                     doc: welcome_doc(),
                     sort_order: 0,
@@ -136,6 +267,7 @@ impl WorkspaceData {
                 Page {
                     id: "page-2".into(),
                     folder_id: Some("fld-projects".into()),
+                    kind: FileKind::Note,
                     title: "Project Brief".into(),
                     doc: project_brief_doc(),
                     sort_order: 1024,
@@ -145,6 +277,7 @@ impl WorkspaceData {
                 Page {
                     id: "page-3".into(),
                     folder_id: None,
+                    kind: FileKind::Note,
                     title: "Scratchpad".into(),
                     doc: empty_doc(),
                     sort_order: 2048,
@@ -153,6 +286,10 @@ impl WorkspaceData {
                 },
             ],
             active_page_id: "page-1".into(),
+            active_view: WorkspaceView::File {
+                page_id: "page-1".into(),
+            },
+            directory_layout: DirectoryLayout::List,
             theme: ThemeMode::Light,
             sidebar_open: true,
         }
@@ -182,6 +319,253 @@ impl WorkspaceData {
             .map(|f| f.name.as_str())
     }
 
+    pub fn folder_path_label(&self, folder_id: Option<&str>) -> Option<String> {
+        let id = folder_id?;
+        let ancestors = self.folder_ancestors(id);
+        if ancestors.is_empty() {
+            return None;
+        }
+        Some(
+            ancestors
+                .into_iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" / "),
+        )
+    }
+
+    /// Return the ancestor chain from root-most folder down to `folder_id` (inclusive).
+    /// Mirrors `getFolderAncestors` in `packages/shared/src/domain/filesystem.ts` and is cycle-safe.
+    pub fn folder_ancestors(&self, folder_id: &str) -> Vec<&Folder> {
+        let by_id: HashMap<&str, &Folder> =
+            self.folders.iter().map(|f| (f.id.as_str(), f)).collect();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut reversed: Vec<&Folder> = Vec::new();
+        let mut current = Some(folder_id);
+
+        while let Some(id) = current {
+            if !visited.insert(id) {
+                break;
+            }
+            let Some(&folder) = by_id.get(id) else {
+                break;
+            };
+            reversed.push(folder);
+            current = folder.parent_id.as_deref();
+        }
+
+        reversed.reverse();
+        reversed
+    }
+
+    /// Build clickable full-path breadcrumb segments for the current `active_view`.
+    /// Mirrors `getBreadcrumbSegments` in `packages/shared/src/domain/filesystem.ts`.
+    pub fn breadcrumb_segments(&self) -> Vec<BreadcrumbSegment> {
+        let mut segments = vec![BreadcrumbSegment::Root {
+            label: "Workspace".to_owned(),
+        }];
+
+        match &self.active_view {
+            WorkspaceView::Directory { folder_id } => {
+                if let Some(fid) = folder_id {
+                    for folder in self.folder_ancestors(fid) {
+                        segments.push(BreadcrumbSegment::Folder {
+                            label: folder.name.clone(),
+                            folder_id: folder.id.clone(),
+                        });
+                    }
+                }
+            }
+            WorkspaceView::File { page_id } => {
+                let Some(page) = self.pages.iter().find(|p| p.id == *page_id) else {
+                    return segments;
+                };
+                if let Some(fid) = &page.folder_id {
+                    for folder in self.folder_ancestors(fid) {
+                        segments.push(BreadcrumbSegment::Folder {
+                            label: folder.name.clone(),
+                            folder_id: folder.id.clone(),
+                        });
+                    }
+                }
+                segments.push(BreadcrumbSegment::File {
+                    label: page.display_title().to_owned(),
+                    page_id: page.id.clone(),
+                });
+            }
+        }
+
+        segments
+    }
+
+    /// Return direct child folders and direct child pages inside `folder_id` (`None` = root).
+    /// Mirrors `getDirectoryChildren` in `packages/shared/src/domain/filesystem.ts`.
+    pub fn directory_children(&self, folder_id: Option<&str>) -> (Vec<&Folder>, Vec<&Page>) {
+        let child_folders = self
+            .folders
+            .iter()
+            .filter(|f| f.parent_id.as_deref() == folder_id)
+            .collect();
+        let child_pages = self
+            .pages
+            .iter()
+            .filter(|p| p.folder_id.as_deref() == folder_id)
+            .collect();
+        (child_folders, child_pages)
+    }
+
+    /// Return all descendant folder IDs under `folder_id` (cycle-safe).
+    /// Mirrors `getDescendantFolderIds` in `packages/shared/src/domain/filesystem.ts`.
+    pub fn descendant_folder_ids(&self, folder_id: &str) -> HashSet<String> {
+        let mut children_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
+        for folder in &self.folders {
+            if let Some(pid) = folder.parent_id.as_deref() {
+                children_by_parent
+                    .entry(pid)
+                    .or_default()
+                    .push(folder.id.as_str());
+            }
+        }
+
+        let mut visited: HashSet<&str> = HashSet::from([folder_id]);
+        let mut descendants: HashSet<String> = HashSet::new();
+        let mut stack: Vec<&str> = vec![folder_id];
+
+        while let Some(current) = stack.pop() {
+            if let Some(children) = children_by_parent.get(current) {
+                for &child_id in children {
+                    if visited.insert(child_id) {
+                        descendants.insert(child_id.to_owned());
+                        stack.push(child_id);
+                    }
+                }
+            }
+        }
+
+        descendants
+    }
+
+    /// Return whether moving `folder_id` under `target_parent_id` (`None` = root) is valid.
+    /// Mirrors `canMoveFolderInto` in `packages/shared/src/domain/filesystem.ts`.
+    pub fn can_move_folder_into(&self, folder_id: &str, target_parent_id: Option<&str>) -> bool {
+        if !self.folders.iter().any(|f| f.id == folder_id) {
+            return false;
+        }
+        let Some(target) = target_parent_id else {
+            return true;
+        };
+        if target == folder_id {
+            return false;
+        }
+        if !self.folders.iter().any(|f| f.id == target) {
+            return false;
+        }
+        !self.descendant_folder_ids(folder_id).contains(target)
+    }
+
+    /// Flatten the folder & file hierarchy for the recursive sidebar tree (cycle-safe, respects `is_open`).
+    /// Mirrors `flattenSidebarTree` in `packages/shared/src/domain/filesystem.ts`.
+    pub fn flatten_sidebar_tree(&self) -> Vec<SidebarTreeEntry<'_>> {
+        let folder_ids: HashSet<&str> = self.folders.iter().map(|f| f.id.as_str()).collect();
+        let mut children_by_parent: HashMap<&str, Vec<&Folder>> = HashMap::new();
+        for folder in &self.folders {
+            if let Some(pid) = folder.parent_id.as_deref() {
+                children_by_parent.entry(pid).or_default().push(folder);
+            }
+        }
+        let mut pages_by_folder: HashMap<&str, Vec<&Page>> = HashMap::new();
+        for page in &self.pages {
+            if let Some(fid) = page.folder_id.as_deref() {
+                pages_by_folder.entry(fid).or_default().push(page);
+            }
+        }
+
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut entries: Vec<SidebarTreeEntry<'_>> = Vec::new();
+
+        fn visit_folder<'a>(
+            folder: &'a Folder,
+            depth: usize,
+            children_by_parent: &HashMap<&str, Vec<&'a Folder>>,
+            pages_by_folder: &HashMap<&str, Vec<&'a Page>>,
+            visited: &mut HashSet<&'a str>,
+            entries: &mut Vec<SidebarTreeEntry<'a>>,
+        ) {
+            if !visited.insert(folder.id.as_str()) {
+                return;
+            }
+            let child_folders: Vec<&'a Folder> = children_by_parent
+                .get(folder.id.as_str())
+                .map(|children| {
+                    children
+                        .iter()
+                        .copied()
+                        .filter(|child| !visited.contains(child.id.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let child_pages: &[&'a Page] = pages_by_folder
+                .get(folder.id.as_str())
+                .map_or(&[], Vec::as_slice);
+
+            entries.push(SidebarTreeEntry::Folder {
+                folder,
+                depth,
+                has_children: !child_folders.is_empty() || !child_pages.is_empty(),
+            });
+
+            if !folder.is_open {
+                return;
+            }
+
+            for child in child_folders {
+                visit_folder(
+                    child,
+                    depth + 1,
+                    children_by_parent,
+                    pages_by_folder,
+                    visited,
+                    entries,
+                );
+            }
+            for &page in child_pages {
+                entries.push(SidebarTreeEntry::File {
+                    page,
+                    depth: depth + 1,
+                });
+            }
+        }
+
+        for folder in &self.folders {
+            let is_top_level = folder
+                .parent_id
+                .as_deref()
+                .is_none_or(|pid| !folder_ids.contains(pid));
+            if is_top_level {
+                visit_folder(
+                    folder,
+                    0,
+                    &children_by_parent,
+                    &pages_by_folder,
+                    &mut visited,
+                    &mut entries,
+                );
+            }
+        }
+
+        for page in &self.pages {
+            let is_root_file = page
+                .folder_id
+                .as_deref()
+                .is_none_or(|fid| !folder_ids.contains(fid));
+            if is_root_file {
+                entries.push(SidebarTreeEntry::File { page, depth: 0 });
+            }
+        }
+
+        entries
+    }
+
     pub fn toggle_folder(&mut self, folder_id: &str) -> bool {
         if let Some(folder) = self.folders.iter_mut().find(|f| f.id == folder_id) {
             folder.is_open = !folder.is_open;
@@ -207,16 +591,92 @@ impl WorkspaceData {
         }
     }
 
-    pub fn create_folder(&mut self) -> &Folder {
+    pub fn create_folder_in(&mut self, parent_id: Option<String>) -> &Folder {
+        let valid_parent = parent_id.filter(|pid| self.folders.iter().any(|f| f.id == *pid));
+        let _ = self.open_folder_if_collapsed(valid_parent.as_deref());
         let count = self.folders.len() + 1;
         let next_order = next_sort_order(self.folders.iter().map(|f| f.sort_order));
         self.folders.push(Folder {
             id: next_id("fld"),
+            parent_id: valid_parent,
             name: format!("Folder {count}"),
             is_open: true,
             sort_order: next_order,
         });
         self.folders.last().expect("folder just pushed")
+    }
+
+    pub fn rename_folder(&mut self, folder_id: &str, name: String) -> bool {
+        let trimmed = name.trim();
+        let next_name = if trimmed.is_empty() {
+            "Untitled"
+        } else {
+            trimmed
+        };
+        if let Some(folder) = self.folders.iter_mut().find(|f| f.id == folder_id) {
+            if folder.name == next_name {
+                return false;
+            }
+            folder.name = next_name.to_owned();
+            return true;
+        }
+        false
+    }
+
+    pub fn move_folder(&mut self, folder_id: &str, target_parent_id: Option<String>) -> bool {
+        if !self.can_move_folder_into(folder_id, target_parent_id.as_deref()) {
+            return false;
+        }
+        let opened = self
+            .open_folder_if_collapsed(target_parent_id.as_deref())
+            .unwrap_or(false);
+        let Some(folder) = self.folders.iter_mut().find(|f| f.id == folder_id) else {
+            return false;
+        };
+        if folder.parent_id == target_parent_id {
+            return opened;
+        }
+        folder.parent_id = target_parent_id;
+        true
+    }
+
+    /// Delete `folder_id` and reparent both direct child folders and direct child pages to the
+    /// deleted folder's `parent_id`, matching `reparentChildrenOnFolderDelete`.
+    pub fn delete_folder(&mut self, folder_id: &str) -> bool {
+        let Some(idx) = self.folders.iter().position(|f| f.id == folder_id) else {
+            return false;
+        };
+        let target = self.folders.remove(idx);
+        let next_parent_id = if target.parent_id.as_deref() == Some(folder_id) {
+            None
+        } else {
+            target.parent_id
+        };
+
+        for folder in &mut self.folders {
+            if folder.parent_id.as_deref() == Some(folder_id) {
+                folder.parent_id = next_parent_id.clone();
+            }
+        }
+
+        let now = now_millis();
+        for page in &mut self.pages {
+            if page.folder_id.as_deref() == Some(folder_id) {
+                page.folder_id = next_parent_id.clone();
+                page.updated_at = now;
+            }
+        }
+
+        if matches!(
+            &self.active_view,
+            WorkspaceView::Directory { folder_id: Some(active_fid) } if active_fid == folder_id
+        ) {
+            self.active_view = WorkspaceView::Directory {
+                folder_id: next_parent_id,
+            };
+        }
+
+        true
     }
 
     pub fn create_page(&mut self, folder_id: Option<String>, title: String) -> &Page {
@@ -225,6 +685,7 @@ impl WorkspaceData {
         let page = Page {
             id: next_id("page"),
             folder_id,
+            kind: FileKind::Note,
             title,
             doc: empty_doc(),
             sort_order: next_order,
@@ -232,6 +693,9 @@ impl WorkspaceData {
             updated_at: now_millis(),
         };
         self.active_page_id = page.id.clone();
+        self.active_view = WorkspaceView::File {
+            page_id: page.id.clone(),
+        };
         self.pages.push(page);
         self.pages.last().expect("page just pushed")
     }
@@ -251,6 +715,7 @@ impl WorkspaceData {
         let copy = Page {
             id: next_id("page"),
             folder_id: orig.folder_id,
+            kind: orig.kind,
             title: if orig.title.trim().is_empty() {
                 "Untitled copy".into()
             } else {
@@ -390,6 +855,7 @@ impl WorkspaceData {
             self.pages.push(Page {
                 id: next_id("page"),
                 folder_id: None,
+                kind: FileKind::Note,
                 title: String::new(),
                 doc: empty_doc(),
                 sort_order: 0,
@@ -402,6 +868,11 @@ impl WorkspaceData {
         if active_changed {
             let next_idx = idx.min(self.pages.len() - 1);
             self.active_page_id = self.pages[next_idx].id.clone();
+        }
+        if matches!(&self.active_view, WorkspaceView::File { page_id } if page_id == &removed.id) {
+            self.active_view = WorkspaceView::File {
+                page_id: self.active_page_id.clone(),
+            };
         }
         Some((removed, idx, active_changed))
     }
@@ -425,6 +896,21 @@ impl WorkspaceData {
         }
         if !data.pages.iter().any(|p| p.id == data.active_page_id) {
             data.active_page_id = data.pages[0].id.clone();
+        }
+        match &data.active_view {
+            WorkspaceView::File { page_id }
+                if !data.pages.iter().any(|p| p.id == *page_id) =>
+            {
+                data.active_view = WorkspaceView::File {
+                    page_id: data.active_page_id.clone(),
+                };
+            }
+            WorkspaceView::Directory {
+                folder_id: Some(fid),
+            } if !data.folders.iter().any(|f| f.id == *fid) => {
+                data.active_view = WorkspaceView::Directory { folder_id: None };
+            }
+            _ => {}
         }
         Some(data)
     }
@@ -738,7 +1224,160 @@ mod tests {
             serde_json::from_value(legacy).expect("legacy workspace.json deserializes");
         assert_eq!(data.workspace_id, default_workspace_id());
         assert_eq!(data.pages[0].draft_version, 1);
+        assert_eq!(data.pages[0].kind, FileKind::Note);
         assert_eq!(data.folders[0].sort_order, 0);
+        assert_eq!(data.folders[0].parent_id, None);
+        assert_eq!(
+            data.active_view,
+            WorkspaceView::File {
+                page_id: "page-1".into()
+            }
+        );
+        assert_eq!(data.directory_layout, DirectoryLayout::List);
+    }
+
+    #[test]
+    fn workspace_view_and_directory_layout_roundtrip_and_filesystem_ops() {
+        let mut data = WorkspaceData::seed();
+        assert_eq!(FILE_TYPE_REGISTRY.len(), 1);
+        assert_eq!(FileKind::Note.descriptor().icon, Icon::File);
+
+        // Nested subfolder creation opens collapsed parent
+        assert!(data.toggle_folder("fld-projects"));
+        assert!(!data.folders.iter().find(|f| f.id == "fld-projects").unwrap().is_open);
+        let specs_id = data.create_folder_in(Some("fld-projects".into())).id.clone();
+        assert!(data.rename_folder(&specs_id, "Specs".into()));
+        assert!(data.folders.iter().find(|f| f.id == "fld-projects").unwrap().is_open);
+
+        let rfc_id = data.create_folder_in(Some(specs_id.clone())).id.clone();
+        assert!(data.rename_folder(&rfc_id, "RFCs".into()));
+        let brief_id = data
+            .create_page(Some(rfc_id.clone()), "Filesystem Spec".into())
+            .id
+            .clone();
+
+        // Ancestors & breadcrumbs
+        let ancestor_ids: Vec<&str> = data
+            .folder_ancestors(&rfc_id)
+            .into_iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(ancestor_ids, vec!["fld-projects", specs_id.as_str(), rfc_id.as_str()]);
+
+        assert_eq!(
+            data.breadcrumb_segments(),
+            vec![
+                BreadcrumbSegment::Root { label: "Workspace".into() },
+                BreadcrumbSegment::Folder {
+                    label: "Projects".into(),
+                    folder_id: "fld-projects".into()
+                },
+                BreadcrumbSegment::Folder {
+                    label: "Specs".into(),
+                    folder_id: specs_id.clone()
+                },
+                BreadcrumbSegment::Folder {
+                    label: "RFCs".into(),
+                    folder_id: rfc_id.clone()
+                },
+                BreadcrumbSegment::File {
+                    label: "Filesystem Spec".into(),
+                    page_id: brief_id.clone()
+                },
+            ]
+        );
+
+        // Directory view breadcrumbs & children
+        data.active_view = WorkspaceView::Directory {
+            folder_id: Some(specs_id.clone()),
+        };
+        data.directory_layout = DirectoryLayout::Grid;
+        assert_eq!(data.breadcrumb_segments().len(), 3);
+        let (subfolders, pages) = data.directory_children(Some(&specs_id));
+        assert_eq!(subfolders.len(), 1);
+        assert_eq!(subfolders[0].id, rfc_id);
+        assert!(pages.is_empty());
+
+        // Roundtrip serialization preserves active_view & directory_layout
+        let serialized = serde_json::to_value(&data).unwrap();
+        let roundtripped: WorkspaceData = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtripped.active_view, data.active_view);
+        assert_eq!(roundtripped.directory_layout, DirectoryLayout::Grid);
+
+        // Cycle protection & valid folder move
+        assert!(!data.can_move_folder_into("fld-projects", Some(&rfc_id)));
+        assert!(!data.move_folder("fld-projects", Some(rfc_id.clone())));
+        assert!(data.move_folder(&rfc_id, Some("fld-notes".into())));
+        assert_eq!(
+            data.folders.iter().find(|f| f.id == rfc_id).unwrap().parent_id,
+            Some("fld-notes".into())
+        );
+
+        // Flatten sidebar tree respects collapsed state & depths
+        assert!(data.toggle_folder(&rfc_id)); // collapse RFCs
+        let flattened = data.flatten_sidebar_tree();
+        assert!(flattened.iter().any(|entry| matches!(
+            entry,
+            SidebarTreeEntry::Folder { folder, depth: 1, has_children: true } if folder.id == rfc_id
+        )));
+        // Page inside collapsed RFCs must be hidden
+        assert!(!flattened.iter().any(|entry| matches!(
+            entry,
+            SidebarTreeEntry::File { page, .. } if page.id == brief_id
+        )));
+
+        // Delete active directory switches view to its parent & reparents children
+        let spec_note_id = data
+            .create_page(Some(specs_id.clone()), "Spec Overview".into())
+            .id
+            .clone();
+        let child_sub_id = data.create_folder_in(Some(specs_id.clone())).id.clone();
+        data.active_view = WorkspaceView::Directory {
+            folder_id: Some(specs_id.clone()),
+        };
+        assert!(data.delete_folder(&specs_id));
+        assert_eq!(
+            data.active_view,
+            WorkspaceView::Directory {
+                folder_id: Some("fld-projects".into())
+            }
+        );
+        assert_eq!(
+            data.folders.iter().find(|f| f.id == child_sub_id).unwrap().parent_id,
+            Some("fld-projects".into())
+        );
+        assert_eq!(
+            data.pages.iter().find(|p| p.id == spec_note_id).unwrap().folder_id,
+            Some("fld-projects".into())
+        );
+    }
+
+    #[test]
+    fn filesystem_tree_helpers_guard_against_corrupt_cycles() {
+        let mut data = WorkspaceData::seed();
+        data.folders = vec![
+            Folder {
+                id: "f1".into(),
+                parent_id: Some("f2".into()),
+                name: "One".into(),
+                is_open: true,
+                sort_order: 0,
+            },
+            Folder {
+                id: "f2".into(),
+                parent_id: Some("f1".into()),
+                name: "Two".into(),
+                is_open: true,
+                sort_order: 1024,
+            },
+        ];
+        let ancestors = data.folder_ancestors("f1");
+        assert_eq!(ancestors.len(), 2);
+        let descendants = data.descendant_folder_ids("f1");
+        assert!(descendants.contains("f2"));
+        let tree = data.flatten_sidebar_tree();
+        // Terminates cleanly without infinite recursion
+        assert!(tree.len() <= data.folders.len() + data.pages.len());
     }
 
     fn assert_strict_sort_orders(data: &WorkspaceData) {

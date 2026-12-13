@@ -6,8 +6,9 @@ A minimalist, modular WYSIWYG personal memo and productivity workspace organized
 
 ### Highlights
 - **Canvas-first, zero static toolbar** — inline formatting lives in a floating selection bubble; blocks live behind `/`, Markdown shortcuts (`# `, `## `, `> `, `[] `, `---`, ```` ``` ````), and a hover-revealed `+` / `⋮⋮` gutter.
-- **Modular blocks** — paragraphs, headings, interactive checklists, callouts, pull quotes, code blocks, dividers, and resizable image blocks (paste, drag-and-drop, file upload, or URL) with drag-to-reorder and a vertical `Turn into` menu.
-- **Calm workspace chrome** — collapsible folders, drag-to-reorder sidebar, `⌘K` quick search palette, silent-on-idle save indicator, Light (*Warm Alabaster*) / Dark (*Soft Obsidian*) themes, Markdown export, and instant delete with Undo toast.
+- **Modular blocks** — paragraphs, headings, interactive checklists, callouts, pull quotes, code blocks, dividers, and resizable image blocks (paste, drag-and-drop, file upload, or URL) driven by a shared declarative `BLOCK_REGISTRY` (`contracts/block-registry.json`) with drag-to-reorder and a vertical `Turn into` menu.
+- **Filesystem-like navigation & Directory View** — arbitrarily nested directories (`parentId`) with tree guides, split sidebar clicks (chevron toggles expand/collapse; folder row opens a calm List/Grid **Directory View** with `+ New Note`, `+ New Folder`, and subfolder drag-and-drop), root `Workspace` entry, clickable full-path breadcrumbs, `⌘K` quick search palette, silent-on-idle save indicator, Light (*Warm Alabaster*) / Dark (*Soft Obsidian*) themes, Markdown export, and instant delete with Undo toast.
+- **Extensible view & file-type architecture** — `WorkspaceView` router (`Directory` | `File`) and `FileKind` / `FILE_TYPE_REGISTRY` (`"note"` today, ready for future `canvas` or `database` file types) persisted end-to-end across SQLite, sync, and both clients.
 - **Local-first by default, live multi-client sync when connected** — zero backend required in the browser (`localStorage`) or native app (atomic `workspace.json`), with a swappable Effect `Layer` (web) and `SyncConfig` (native) for a shared Bun + Drizzle/SQLite server with live cross-client SSE sync.
 
 ---
@@ -25,8 +26,8 @@ bun install
 | **Local-first (default)** | `bun run dev` | Vite frontend backed by `localStorage` (zero backend required) |
 | **Full-stack dev** | `bun run dev:fullstack` | Bun HTTP server (`:3001`) + Vite (`:5173`, `VITE_API_MODE=http`) |
 | **SQLite server** | `DATABASE_PATH=data/typespace.db bun run server` | Persistent SQLite (`bun:sqlite` + Drizzle) + local disk media (`data/media`) |
-| **Full check gate** | `bun run check` | Contract drift check + Oxlint (`anti-slop` + style rules) + `tsc --noEmit` + Vitest suite |
-| **Contracts** | `bun run contracts:generate` / `bun run contracts:check` | Regenerate or verify `contracts/{openapi,prosemirror-schema,design-tokens}.json`, `packages/ui/src/styles/tokens.css`, and `crates/typespace-ui/src/{theme_tokens,icons_generated}.rs` |
+| **Full check gate** | `bun run check` | Contract drift check + Oxlint (`anti-slop` + style rules) + `tsc --noEmit` + `effect-tsgo diagnostics` + Vitest suite |
+| **Contracts** | `bun run contracts:generate` / `bun run contracts:check` | Regenerate or verify `contracts/{openapi,prosemirror-schema,design-tokens,block-registry}.json`, `packages/ui/src/styles/tokens.css`, and `crates/typespace-ui/src/{theme_tokens,icons_generated}.rs` |
 | **Production build** | `bun run build` | Bundles client into `dist/` (can be served by setting `STATIC_DIR=dist`) |
 
 Optional server environment variables (`apps/server/src/index.ts`):
@@ -129,12 +130,14 @@ New to Effect? See the official [Effect Docs](https://effect.website/docs) and [
    - Handle that tag in `update` (return `$.evolve(...)`, `.emit(...)`, or `.run(...)`).
    - Emit it from `.on("click", () => HeaderMessage.YourTag())` in `view`.
 2. **Add a ProseMirror command or block**
-   - Add the block schema to [document.ts](packages/shared/src/domain/document.ts), [prosemirror-spec.ts](packages/shared/src/domain/prosemirror-spec.ts), and [schema.ts](apps/web/src/editor/schema.ts), then run `bun run contracts:generate`.
+   - Add the block schema and registry entry to [document.ts](packages/shared/src/domain/document.ts), [prosemirror-spec.ts](packages/shared/src/domain/prosemirror-spec.ts), [block-registry.ts](packages/shared/src/domain/block-registry.ts), and [schema.ts](apps/web/src/editor/schema.ts), then run `bun run contracts:generate`.
    - Add an `EditorAction` case in [contract.ts](apps/web/src/editor/contract.ts) and implement the pure transaction in `apps/web/src/editor/commands/`.
-3. **Add a server endpoint**
+3. **Add a new file type or top-level workspace view**
+   - Add a `FileKind` literal and descriptor in [file-kinds.ts](packages/shared/src/domain/file-kinds.ts) (and register its renderer in [view-registry.ts](apps/web/src/ui/views/view-registry.ts) / `apps/native/src/shell/mod.rs`), or add a case to `WorkspaceView` in [views.ts](packages/shared/src/domain/views.ts).
+4. **Add a server endpoint**
    - Add request/response `Schema`s in [contracts.ts](packages/shared/src/api/contracts.ts) and declare the route in [typespace-api.ts](packages/shared/src/api/typespace-api.ts), then run `bun run contracts:generate`.
    - Implement the method on `ServerRepoService` (both Drizzle and InMemory) and bind the thin handler in `apps/server/src/features/`. The frontend `TypespaceApiClient` picks up the new typed endpoint automatically.
-4. **Add a test**
+5. **Add a test**
    - Pure logic → plain `it(...)`
    - Effect services / timers → `it.effect(...)` with explicit `Layer`s and `TestClock`
    - Component state machine → `Story.make(...)` ([app-shell.test.ts](apps/web/src/ui/shell/app-shell.test.ts))

@@ -106,6 +106,16 @@
                               }
                             ]
                           },
+                          "kind": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "enum": [
+                                  "note"
+                                ]
+                              }
+                            ]
+                          },
                           "title": {
                             "type": "string"
                           },
@@ -123,6 +133,7 @@
                           "id",
                           "workspaceId",
                           "folderId",
+                          "kind",
                           "title",
                           "sortOrder",
                           "draftVersion",
@@ -196,6 +207,16 @@
                         },
                         {
                           "type": "null"
+                        }
+                      ]
+                    },
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "note"
+                          ]
                         }
                       ]
                     },
@@ -365,6 +386,7 @@
                     "id",
                     "workspaceId",
                     "folderId",
+                    "kind",
                     "title",
                     "sortOrder",
                     "draftVersion",
@@ -758,6 +780,16 @@
                         }
                       ]
                     },
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "note"
+                          ]
+                        }
+                      ]
+                    },
                     "title": {
                       "type": "string"
                     },
@@ -924,6 +956,7 @@
                     "id",
                     "workspaceId",
                     "folderId",
+                    "kind",
                     "title",
                     "sortOrder",
                     "draftVersion",
@@ -969,6 +1002,16 @@
                       },
                       {
                         "type": "null"
+                      }
+                    ]
+                  },
+                  "kind": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "note"
+                        ]
                       }
                     ]
                   },
@@ -1182,6 +1225,16 @@
                         }
                       ]
                     },
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "note"
+                          ]
+                        }
+                      ]
+                    },
                     "title": {
                       "type": "string"
                     },
@@ -1199,6 +1252,7 @@
                     "id",
                     "workspaceId",
                     "folderId",
+                    "kind",
                     "title",
                     "sortOrder",
                     "draftVersion",
@@ -1451,6 +1505,17 @@
                   "name": {
                     "type": "string",
                     "minLength": 1
+                  },
+                  "parentId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "isOpen": {
                     "type": "boolean"

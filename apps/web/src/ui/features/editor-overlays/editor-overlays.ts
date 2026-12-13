@@ -17,6 +17,14 @@ import {
 } from "../../../editor/contract.ts"
 
 import {
+  BLOCK_REGISTRY,
+  type BlockCategory,
+  type BlockDescriptor,
+  TURN_INTO_BLOCK_IDS,
+  filterBlockRegistry,
+  getBlockDescriptor,
+} from "@typespace/shared/domain/block-registry"
+import {
   MountAutoFocus,
   MountMenuFocus,
   MountScrollActiveOption,
@@ -25,110 +33,22 @@ import {
 import { uiButton } from "@typespace/ui/button"
 import { floatingPill } from "@typespace/ui/floating-pill"
 import { iconButton } from "@typespace/ui/icon-button"
-import { type IconName, renderIcon } from "@typespace/ui/icons"
+import { renderIcon } from "@typespace/ui/icons"
 import { menuRow, menuSectionLabel, popoverSurface } from "@typespace/ui/popover"
 
-const SlashGroup = Schema.Literals(["Text", "Modular"])
-
-type SlashGroup = typeof SlashGroup.Type
-
-export interface SlashItem {
-  readonly kind: BlockKind
-  readonly group: SlashGroup
-  readonly label: string
-  readonly description: string
-  readonly shortcut: string
-  readonly keywords: ReadonlyArray<string>
-}
-
-export const SLASH_ITEMS: ReadonlyArray<SlashItem> = [
-  {
-    kind: "paragraph",
-    group: "Text",
-    label: "Text",
-    description: "Plain body paragraph",
-    shortcut: "P",
-    keywords: ["paragraph", "text", "prose", "body", "p"],
-  },
-  {
-    kind: "heading1",
-    group: "Text",
-    label: "Heading 1",
-    description: "Major section title",
-    shortcut: "#",
-    keywords: ["h1", "heading", "title", "section"],
-  },
-  {
-    kind: "heading2",
-    group: "Text",
-    label: "Heading 2",
-    description: "Subsection heading",
-    shortcut: "##",
-    keywords: ["h2", "subheading", "subtitle", "section"],
-  },
-  {
-    kind: "blockquote",
-    group: "Text",
-    label: "Pull Quote",
-    description: "Left-accented quote",
-    shortcut: ">",
-    keywords: ["quote", "blockquote", "pullquote"],
-  },
-  {
-    kind: "callout",
-    group: "Text",
-    label: "Callout",
-    description: "Highlighted editorial note",
-    shortcut: "Note",
-    keywords: ["callout", "note", "aside", "info", "tip"],
-  },
-  {
-    kind: "checklist_item",
-    group: "Modular",
-    label: "Checklist",
-    description: "Interactive task item",
-    shortcut: "[]",
-    keywords: ["checklist", "todo", "task", "checkbox", "list"],
-  },
-  {
-    kind: "code_block",
-    group: "Modular",
-    label: "Code Block",
-    description: "Monospace code snippet",
-    shortcut: "```",
-    keywords: ["code", "snippet", "pre", "typescript"],
-  },
-  {
-    kind: "horizontal_rule",
-    group: "Modular",
-    label: "Divider",
-    description: "Subtle section rule",
-    shortcut: "---",
-    keywords: ["divider", "hr", "line", "separator", "rule"],
-  },
-  {
-    kind: "image_block",
-    group: "Modular",
-    label: "Image",
-    description: "Resizable visual frame",
-    shortcut: "Img",
-    keywords: ["image", "photo", "picture", "media", "figure"],
-  },
+const SLASH_CATEGORIES: ReadonlyArray<{
+  readonly category: BlockCategory
+  readonly title: string
+}> = [
+  { category: "text", title: "Text" },
+  { category: "structure", title: "Structure" },
+  { category: "media", title: "Media" },
 ]
 
-const TURN_INTO_ITEMS: ReadonlyArray<{ readonly kind: BlockKind; readonly label: string }> = [
-  { kind: "paragraph", label: "Paragraph" },
-  { kind: "heading1", label: "Heading 1" },
-  { kind: "heading2", label: "Heading 2" },
-  { kind: "checklist_item", label: "Checklist" },
-  { kind: "callout", label: "Callout" },
-  { kind: "blockquote", label: "Quote" },
-  { kind: "code_block", label: "Code Block" },
-]
+const TURN_INTO_DESCRIPTORS: ReadonlyArray<BlockDescriptor> =
+  TURN_INTO_BLOCK_IDS.map(getBlockDescriptor)
 
-const TEXT_CONVERTIBLE_KINDS: ReadonlySet<BlockKind> = new Set(
-  TURN_INTO_ITEMS.map((item) => item.kind),
-)
+const TEXT_CONVERTIBLE_KINDS: ReadonlySet<BlockKind> = new Set(TURN_INTO_BLOCK_IDS)
 
 export const EditorOverlaysEvents = UiSchema.TaggedEnum({
   ToggledMark: { mark: MarkName },
@@ -142,18 +62,6 @@ export const EditorOverlaysEvents = UiSchema.TaggedEnum({
   DuplicatedBlock: { blockIndex: Schema.Finite },
   DeletedBlock: { blockIndex: Schema.Finite },
 })
-
-const BLOCK_ICONS: Record<BlockKind, IconName> = {
-  paragraph: "paragraph",
-  heading1: "heading1",
-  heading2: "heading2",
-  blockquote: "blockquote",
-  callout: "callout",
-  checklist_item: "checklist",
-  code_block: "code",
-  horizontal_rule: "divider",
-  image_block: "image",
-}
 
 const EditorOverlaysProps = Schema.Struct({
   bubble: Schema.NullOr(SelectionBubbleInfo),
@@ -204,17 +112,17 @@ export const EditorOverlays = Html.component({
   message: EditorOverlaysMessage,
   events: EditorOverlaysEvents,
 }).make({
-  subscriptions: ({ props, model }) => {
-    if (!props.shortcutsEnabled) return []
+  subscriptions: (ctx) => {
+    if (!ctx.props.shortcutsEnabled) return []
 
-    const hasSlash = props.slash !== null
+    const hasSlash = ctx.props.slash !== null
 
     const hasDismissibleOverlay =
-      isLinkEditorOpen(props, model) ||
-      isActiveLinkEditorOpen(props, model) ||
-      isBlockMenuOpen(props, model) ||
-      isBubbleVisible(props, model) ||
-      isActiveLinkVisible(props, model)
+      isLinkEditorOpen(ctx.props, ctx.model) ||
+      isActiveLinkEditorOpen(ctx.props, ctx.model) ||
+      isBlockMenuOpen(ctx.props, ctx.model) ||
+      isBubbleVisible(ctx.props, ctx.model) ||
+      isActiveLinkVisible(ctx.props, ctx.model)
 
     if (!hasSlash && !hasDismissibleOverlay) return []
 
@@ -299,7 +207,7 @@ export const EditorOverlays = Html.component({
 
       if (slash === null) return $.model
 
-      const count = filterSlashItems(slash.query).length
+      const count = orderedSlashBlocks(slash.query).length
 
       if (count === 0) return $.model
 
@@ -316,7 +224,7 @@ export const EditorOverlays = Html.component({
 
       if (slash === null) return $.model
 
-      const items = filterSlashItems(slash.query)
+      const items = orderedSlashBlocks(slash.query)
       const currentIndex = resolveSlashActiveIndex($.props, $.model)
       const picked = items[currentIndex] ?? items[0]
 
@@ -328,7 +236,7 @@ export const EditorOverlays = Html.component({
 
       return $.evolve({ slashQueryKey: null, slashActiveIndex: 0 }).emit(
         EditorOverlaysEvents.SelectedSlashItem({
-          kind: picked.kind,
+          kind: picked.id,
           from: slash.from,
           to: slash.to,
         }),
@@ -425,17 +333,11 @@ export const EditorOverlays = Html.component({
   },
 })
 
-export function filterSlashItems(query: string): ReadonlyArray<SlashItem> {
-  const normalized = query.trim().toLowerCase()
+function orderedSlashBlocks(query: string): ReadonlyArray<BlockDescriptor> {
+  const matched = query.trim().length === 0 ? BLOCK_REGISTRY : filterBlockRegistry(query)
 
-  if (normalized.length === 0) return SLASH_ITEMS
-
-  return SLASH_ITEMS.filter(
-    (item) =>
-      item.label.toLowerCase().includes(normalized) ||
-      item.description.toLowerCase().includes(normalized) ||
-      item.kind.toLowerCase().includes(normalized) ||
-      item.keywords.some((kw) => kw.includes(normalized)),
+  return SLASH_CATEGORIES.flatMap((section) =>
+    matched.filter((entry) => entry.category === section.category),
   )
 }
 
@@ -722,28 +624,46 @@ function renderSlashPicker(
   slash: SlashPickerInfo,
   activeIndex: number,
 ) {
-  const items = filterSlashItems(slash.query)
+  const items = orderedSlashBlocks(slash.query)
   const indexed = items.map((item, idx) => ({ item, idx }))
-  const textEntries = indexed.flatMap((entry) => (entry.item.group === "Text" ? [entry] : []))
-  const modularEntries = indexed.flatMap((entry) => (entry.item.group === "Modular" ? [entry] : []))
   const placeAbove = slash.placement === "above"
 
-  const renderItemRow = (entry: { readonly item: SlashItem; readonly idx: number }) =>
-    preserveSelection(menuRow(h, {
-      label: entry.item.label,
-      description: entry.item.description,
-      icon: BLOCK_ICONS[entry.item.kind],
-      iconBox: true,
-      role: "option",
-      active: entry.idx === activeIndex,
-      hint: entry.item.shortcut,
-      onClick: EditorOverlaysMessage.SelectedSlashItem({ kind: entry.item.kind }),
-      onPointerEnter: EditorOverlaysMessage.HoveredSlashItem({ index: entry.idx }),
-    }).key(entry.item.kind))
+  const renderItemRow = (entry: { readonly item: BlockDescriptor; readonly idx: number }) => {
+    const shortcutHint = entry.item.shortcutHint
+
+    if (shortcutHint !== undefined) {
+      return preserveSelection(
+        menuRow(h, {
+          label: entry.item.label,
+          description: entry.item.description,
+          icon: entry.item.icon,
+          iconBox: true,
+          role: "option",
+          active: entry.idx === activeIndex,
+          hint: shortcutHint,
+          onClick: EditorOverlaysMessage.SelectedSlashItem({ kind: entry.item.id }),
+          onPointerEnter: EditorOverlaysMessage.HoveredSlashItem({ index: entry.idx }),
+        }).key(entry.item.id),
+      )
+    }
+
+    return preserveSelection(
+      menuRow(h, {
+        label: entry.item.label,
+        description: entry.item.description,
+        icon: entry.item.icon,
+        iconBox: true,
+        role: "option",
+        active: entry.idx === activeIndex,
+        onClick: EditorOverlaysMessage.SelectedSlashItem({ kind: entry.item.id }),
+        onPointerEnter: EditorOverlaysMessage.HoveredSlashItem({ index: entry.idx }),
+      }).key(entry.item.id),
+    )
+  }
 
   const renderGroupSection = (
     title: string,
-    entries: ReadonlyArray<{ readonly item: SlashItem; readonly idx: number }>,
+    entries: ReadonlyArray<{ readonly item: BlockDescriptor; readonly idx: number }>,
   ) => {
     if (entries.length === 0) return false
 
@@ -798,8 +718,12 @@ function renderSlashPicker(
           items.length === 0
             ? h.div.class("px-2.5 py-4 text-center text-xs text-[var(--ed-ink-muted)]").children("No matching blocks")
             : false,
-          renderGroupSection("Text", textEntries),
-          renderGroupSection("Modular", modularEntries),
+          ...SLASH_CATEGORIES.map((section) =>
+            renderGroupSection(
+              section.title,
+              indexed.filter((entry) => entry.item.category === section.category),
+            ),
+          ),
         ),
     )
 }
@@ -875,15 +799,15 @@ function renderBlockGutter(
                   h.div
                     .class("space-y-0.5")
                     .children(
-                      ...TURN_INTO_ITEMS.map((item) =>
+                      ...TURN_INTO_DESCRIPTORS.map((item) =>
                         preserveSelection(menuRow(h, {
-                          label: item.label,
-                          icon: BLOCK_ICONS[item.kind],
+                          label: item.shortLabel,
+                          icon: item.icon,
                           iconOptions: { size: 13 },
                           role: "menuitemradio",
-                          checked: item.kind === activeBlock.kind,
-                          onClick: EditorOverlaysMessage.ConvertedBlock({ blockIndex, kind: item.kind }),
-                        }).key(item.kind)),
+                          checked: item.id === activeBlock.kind,
+                          onClick: EditorOverlaysMessage.ConvertedBlock({ blockIndex, kind: item.id }),
+                        }).key(item.id)),
                       ),
                     ),
                 ),

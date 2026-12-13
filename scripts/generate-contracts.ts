@@ -8,6 +8,7 @@ import {
   formatCssColor,
   formatGpuiColor,
 } from "@typespace/shared/design/tokens"
+import { BLOCK_REGISTRY, TURN_INTO_BLOCK_IDS } from "@typespace/shared/domain/block-registry"
 import { prosemirrorSchemaSpec } from "@typespace/shared/domain/prosemirror-spec"
 import { ICONS, type SvgPrimitive, describeSvgPrimitive } from "@typespace/shared/icons/icon-paths"
 import { OpenApi } from "effect/http-api"
@@ -31,6 +32,14 @@ const targets: ReadonlyArray<ContractTarget> = [
   {
     filePath: path.join(contractsDir, "prosemirror-schema.json"),
     content: `${JSON.stringify(prosemirrorSchemaSpec, null, 2)}\n`,
+  },
+  {
+    filePath: path.join(contractsDir, "block-registry.json"),
+    content: `${JSON.stringify(
+      { version: 1, blocks: BLOCK_REGISTRY, turnIntoIds: TURN_INTO_BLOCK_IDS },
+      null,
+      2,
+    )}\n`,
   },
   {
     filePath: path.join(contractsDir, "design-tokens.json"),

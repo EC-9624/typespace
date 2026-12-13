@@ -3,14 +3,16 @@ import { Effect } from "effect"
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { Folder, FolderId, Page, PageId, TypespaceDoc } from "@typespace/shared/domain/document"
+import { defaultFileKind } from "@typespace/shared/domain/file-kinds"
 import { MountModalTrap, MountScrollActiveOption } from "@typespace/ui/a11y-mount"
 import { SearchPalette, SearchPaletteEvents, searchPages } from "./search-palette.ts"
 
-const folderNotes = Folder.make({ id: FolderId.make("fld-1"), name: "Field Notes", isOpen: true })
+const folderNotes = Folder.make({ id: FolderId.make("fld-1"), parentId: null, name: "Field Notes", isOpen: true })
 
 const pageAlpha = Page.make({
   id: PageId.make("page-a"),
   folderId: folderNotes.id,
+  kind: defaultFileKind,
   title: "Quiet Architecture",
   doc: TypespaceDoc.make({
     type: "doc",
@@ -21,6 +23,7 @@ const pageAlpha = Page.make({
 const pageBeta = Page.make({
   id: PageId.make("page-b"),
   folderId: null,
+  kind: defaultFileKind,
   title: "SQLite Engine",
   doc: TypespaceDoc.make({
     type: "doc",
@@ -56,6 +59,7 @@ describe("searchPages", () => {
     const multiBlockPage = Page.make({
       id: PageId.make("page-multi"),
       folderId: null,
+      kind: defaultFileKind,
       title: "Multi",
       doc: TypespaceDoc.make({
         type: "doc",

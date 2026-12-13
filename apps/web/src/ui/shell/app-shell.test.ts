@@ -4,7 +4,8 @@ import { TestClock } from "effect/testing"
 import { Component } from "effect/ui"
 import { HtmlLocator, HtmlPlay, TestHtmlHost } from "effect/ui/html/testing"
 import { Locator, Story, TestHost } from "effect/ui/testing"
-import { FolderId, Page, PageId, TypespaceDoc, defaultWorkspaceId } from "@typespace/shared/domain/document"
+import { Folder, FolderId, Page, PageId, TypespaceDoc, defaultWorkspaceId } from "@typespace/shared/domain/document"
+import { directoryView, fileView, rootDirectoryView } from "@typespace/shared/domain/views"
 import { WorkspaceChangeEvent } from "@typespace/shared/api/contracts"
 import {
   PageVersionEntry,
@@ -34,6 +35,7 @@ import { Header, HeaderEvents } from "../features/header/header.ts"
 import { SearchPalette, SearchPaletteEvents } from "../features/search-palette/search-palette.ts"
 import { Sidebar, SidebarEvents } from "../features/sidebar/sidebar.ts"
 import { DispatchEditorAction } from "../mount/editor-mount.ts"
+import { DirectoryView, DirectoryViewEvents } from "../views/directory-view.ts"
 import {
   AppMessage,
   LoadWorkspace,
@@ -155,6 +157,7 @@ describe("AppShell folder management", () => {
         SidebarEvents.CreatedFolder({
           id: folderId,
           name: Schema.NonEmptyString.make("Folder 3"),
+          parentId: null,
         }),
       )
       expect(story.model.folders.length).toBe(initialCount + 1)
@@ -221,6 +224,177 @@ describe("AppShell folder management", () => {
       story.resolve(SaveWorkspace, localSaved)
       story.resolve(DispatchEditorAction, Component.noop)
       story.resolve(ScheduleUndoDismiss, AppMessage.DismissedUndoToast())
+    }),
+  )
+
+  it.effect("reparents nested children and switches active DirectoryView to parent on folder delete", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const parentId = FolderId.make("fld-projects")
+      const childId = FolderId.make("fld-specs")
+      const grandChildId = FolderId.make("fld-rfcs")
+
+      story.childEmit(
+        Sidebar,
+        SidebarEvents.CreatedFolder({
+          id: childId,
+          name: Schema.NonEmptyString.make("Specs"),
+          parentId,
+        }),
+      )
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.childEmit(
+        Sidebar,
+        SidebarEvents.CreatedFolder({
+          id: grandChildId,
+          name: Schema.NonEmptyString.make("RFCs"),
+          parentId: childId,
+        }),
+      )
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.childEmit(Sidebar, SidebarEvents.CreatedPage({ folderId: childId }))
+      const nestedPageId = story.model.activePageId
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.childEmit(Sidebar, SidebarEvents.SelectedDirectory({ folderId: childId }))
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.childEmit(Sidebar, SidebarEvents.DeletedFolder({ folderId: childId }))
+
+      expect({
+        deletedPresent: story.model.folders.some((f) => f.id === childId),
+        grandChildParent: story.model.folders.find((f) => f.id === grandChildId)?.parentId,
+        pageFolderId: story.model.pages.find((p) => p.id === nestedPageId)?.folderId,
+        activeView: story.model.activeView,
+      }).toEqual({
+        deletedPresent: false,
+        grandChildParent: parentId,
+        pageFolderId: parentId,
+        activeView: directoryView(parentId),
+      })
+      story.resolve(SaveWorkspace, localSaved)
+      story.resolve(ScheduleUndoDismiss, AppMessage.DismissedUndoToast())
+    }),
+  )
+
+  it.effect("moves folders to new parents cycle-safely via MovedFolderToParent", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const parentId = FolderId.make("fld-projects")
+      const childId = FolderId.make("fld-notes")
+
+      story.childEmit(
+        Sidebar,
+        SidebarEvents.MovedFolderToParent({ folderId: childId, parentId }),
+      )
+      expect(story.model.folders.find((f) => f.id === childId)?.parentId).toBe(parentId)
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.childEmit(
+        Sidebar,
+        SidebarEvents.MovedFolderToParent({ folderId: parentId, parentId: childId }),
+      )
+      expect(story.model.folders.find((f) => f.id === parentId)?.parentId).toBeNull()
+    }),
+  )
+})
+
+describe("AppShell directory views and breadcrumbs", () => {
+  it.effect("switches to DirectoryView, clears overlays, toggles layout, and returns to FileView", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const initialPageId = story.model.activePageId
+      const folderId = FolderId.make("fld-notes")
+
+      story.send(selectionOverlayEvent())
+      story.childEmit(Sidebar, SidebarEvents.SelectedDirectory({ folderId }))
+
+      expect({
+        activeView: story.model.activeView,
+        bubble: story.model.bubble,
+        slash: story.model.slash,
+        activeBlock: story.model.activeBlock,
+      }).toEqual({
+        activeView: directoryView(folderId),
+        bubble: null,
+        slash: null,
+        activeBlock: null,
+      })
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.childEmit(DirectoryView, folderId, DirectoryViewEvents.ChangedLayout({ layout: "grid" }))
+      expect(story.model.directoryLayout).toBe("grid")
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.childEmit(Header, HeaderEvents.SelectedDirectory({ folderId: null }))
+      expect(story.model.activeView).toEqual(rootDirectoryView())
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.childEmit(DirectoryView, "root", DirectoryViewEvents.SelectedPage({ pageId: initialPageId }))
+      story.resolve(SaveWorkspace, localSaved)
+    }),
+  )
+
+  it.effect("restores persisted activeView and directoryLayout or defaults legacy snapshots to fileView", () =>
+    Effect.gen(function* () {
+      const dirStory = yield* Story.make(AppShell, {})
+
+      const savedFolder = Folder.make({
+        id: FolderId.make("fld-restored"),
+        parentId: null,
+        name: "Restored",
+        isOpen: true,
+      })
+
+      const savedPage = Page.make({
+        id: PageId.make("page-restored"),
+        folderId: savedFolder.id,
+        kind: "note",
+        title: "Restored Note",
+        doc: TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] }),
+      })
+
+      dirStory.resolve(
+        LoadWorkspace,
+        WorkspaceLoadResult.make({
+          snapshot: WorkspaceSnapshot.make({
+            theme: "dark",
+            folders: [savedFolder],
+            pages: [savedPage],
+            activePageId: savedPage.id,
+            activeView: directoryView(savedFolder.id),
+            directoryLayout: "grid",
+          }),
+          versions: [PageVersionEntry.make({ pageId: savedPage.id, version: 1 })],
+        }),
+      )
+
+      expect({
+        activeView: dirStory.model.activeView,
+        directoryLayout: dirStory.model.directoryLayout,
+      }).toEqual({
+        activeView: directoryView(savedFolder.id),
+        directoryLayout: "grid",
+      })
+
+      const legacyStory = yield* Story.make(AppShell, {})
+
+      legacyStory.resolve(
+        LoadWorkspace,
+        WorkspaceLoadResult.make({
+          snapshot: WorkspaceSnapshot.make({
+            theme: "light",
+            folders: [savedFolder],
+            pages: [savedPage],
+            activePageId: savedPage.id,
+          }),
+          versions: [PageVersionEntry.make({ pageId: savedPage.id, version: 1 })],
+        }),
+      )
+
+      expect(legacyStory.model.activeView).toEqual(fileView(savedPage.id))
     }),
   )
 })
@@ -950,11 +1124,12 @@ describe("AppShell HtmlPlay integration", () => {
     Effect.gen(function* () {
       const initialSnapshot = WorkspaceSnapshot.make({
         theme: "dark",
-        folders: [{ id: FolderId.make("fld-saved"), name: "Persisted Folder", isOpen: true }],
+        folders: [{ id: FolderId.make("fld-saved"), parentId: null, name: "Persisted Folder", isOpen: true }],
         pages: [
           {
             id: PageId.make("page-saved"),
             folderId: FolderId.make("fld-saved"),
+            kind: "note",
             title: "Loaded Page",
             doc: TypespaceDoc.make({
               type: "doc",
@@ -1024,5 +1199,26 @@ describe("AppShell HtmlPlay integration", () => {
         yield* play.expect(Locator.text("Reconnecting…")).toBeAbsent()
       }).pipe(Effect.scoped, Effect.provide(liveLayer))
     }),
+  )
+
+  it.effect("switches between DirectoryView and FileView cleanly through HtmlPlay, mounting and unmounting ProseMirror", () =>
+    Effect.gen(function* () {
+      const play = yield* HtmlPlay.make(AppShell, {})
+
+      yield* play.expect(HtmlLocator.label("Page title")).toExist()
+      yield* play.click(HtmlLocator.role("button", { name: "Projects" }))
+      yield* play.expect(HtmlLocator.label("Page title")).toBeAbsent()
+      yield* play.expect(HtmlLocator.role("button", { name: "Grid view" })).toExist()
+
+      yield* play.click(HtmlLocator.role("button", { name: "Grid view" }))
+      yield* play.click(
+        Locator.inside(
+          HtmlLocator.role("list", { name: "Directory contents" }),
+          HtmlLocator.role("button", { name: /Project Brief/ }),
+        ),
+      )
+      yield* play.expect(HtmlLocator.label("Page title")).toExist()
+      yield* play.expect(HtmlLocator.role("button", { name: "Grid view" })).toBeAbsent()
+    }).pipe(Effect.scoped, Effect.provide(makeLiveTestLayer())),
   )
 })

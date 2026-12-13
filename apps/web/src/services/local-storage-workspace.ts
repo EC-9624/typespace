@@ -1,9 +1,38 @@
 import { Effect, Layer, Option, Ref, Schema } from "effect"
+import { Folder, FolderId, Page, PageId, Theme, TypespaceDoc } from "@typespace/shared/domain/document"
+import { FileKind, defaultFileKind } from "@typespace/shared/domain/file-kinds"
+import { DirectoryLayout, WorkspaceView } from "@typespace/shared/domain/views"
 import { WorkspaceSnapshot, WorkspaceStorageError, WorkspaceStorageService } from "@typespace/shared/domain/workspace"
 
 const STORAGE_KEY = "typespace_studio_v2"
+
+const StoredFolder = Schema.Struct({
+  id: FolderId,
+  parentId: Schema.optionalKey(Schema.NullOr(FolderId)),
+  name: Schema.NonEmptyString,
+  isOpen: Schema.Boolean,
+})
+
+const StoredPage = Schema.Struct({
+  id: PageId,
+  folderId: Schema.NullOr(FolderId),
+  kind: Schema.optionalKey(FileKind),
+  title: Schema.String,
+  doc: TypespaceDoc,
+})
+
+const StoredWorkspaceSnapshot = Schema.Struct({
+  theme: Theme,
+  folders: Schema.Array(StoredFolder),
+  pages: Schema.Array(StoredPage),
+  activePageId: Schema.NullOr(PageId),
+  activeView: Schema.optionalKey(WorkspaceView),
+  directoryLayout: Schema.optionalKey(DirectoryLayout),
+})
+
+const StoredWorkspaceSnapshotJson = Schema.fromJsonString(StoredWorkspaceSnapshot)
 const WorkspaceSnapshotJson = Schema.fromJsonString(WorkspaceSnapshot)
-const decodeSnapshotJson = Schema.decodeUnknownOption(WorkspaceSnapshotJson)
+const decodeStoredSnapshotJson = Schema.decodeUnknownOption(StoredWorkspaceSnapshotJson)
 const encodeSnapshotJson = Schema.encodeSync(WorkspaceSnapshotJson)
 
 export const LocalStorageWorkspaceLayer: Layer.Layer<WorkspaceStorageService> = Layer.sync(
@@ -18,7 +47,7 @@ export const LocalStorageWorkspaceLayer: Layer.Layer<WorkspaceStorageService> = 
           catch: (cause) => new WorkspaceStorageError({ operation: "localStorage.getItem", cause }),
         })
 
-        return raw === null ? Option.none() : decodeSnapshotJson(raw)
+        return raw === null ? Option.none() : Option.map(decodeStoredSnapshotJson(raw), normalizeStoredSnapshot)
       }).pipe(Effect.withSpan("LocalStorageWorkspace.load")),
       save: Effect.fn("LocalStorageWorkspace.save")(function* (snapshot: WorkspaceSnapshot) {
         if (typeof globalThis.localStorage === "undefined") return
@@ -50,4 +79,29 @@ export function inMemoryWorkspaceStorageLayer(initial?: WorkspaceSnapshot): Laye
       return WorkspaceStorageService.of({ load, save })
     }),
   )
+}
+
+function normalizeStoredSnapshot(
+  stored: typeof StoredWorkspaceSnapshot.Type,
+): WorkspaceSnapshot {
+  return WorkspaceSnapshot.make({
+    ...stored,
+    folders: stored.folders.map((folder) =>
+      Folder.make({
+        id: folder.id,
+        parentId: folder.parentId ?? null,
+        name: folder.name,
+        isOpen: folder.isOpen,
+      }),
+    ),
+    pages: stored.pages.map((page) =>
+      Page.make({
+        id: page.id,
+        folderId: page.folderId,
+        kind: page.kind ?? defaultFileKind,
+        title: page.title,
+        doc: page.doc,
+      }),
+    ),
+  })
 }

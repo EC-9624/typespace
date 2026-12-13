@@ -18,9 +18,10 @@ bun run check
 ```
 
 This runs:
-- `bun run contracts:check` — verifies `contracts/{openapi,prosemirror-schema,design-tokens}.json`, `packages/ui/src/styles/tokens.css`, and `crates/typespace-ui/src/{theme_tokens,icons_generated}.rs` match `packages/shared/`
+- `bun run contracts:check` — verifies `contracts/{openapi,prosemirror-schema,design-tokens,block-registry}.json`, `packages/ui/src/styles/tokens.css`, and `crates/typespace-ui/src/{theme_tokens,icons_generated}.rs` match `packages/shared/`
 - `bun run lint` — Oxlint with vendored `anti-slop`, `anti-slop-effect`, and style-guide rules
 - `bun run typecheck` — `tsc --noEmit` (`strict: true`, `exactOptionalPropertyTypes: true`)
+- `bun run diagnostics` — `@effect/tsgo` Effect Language Service diagnostics (`0 errors, 0 warnings, 0 messages`)
 - `bun run test` — `@effect/vitest` deterministic test suite (including `packages/shared/src/domain/parity.test.ts` against `contracts/parity-fixtures.json`)
 
 For Rust / GPUI changes, also run from the repo root (pinned via root `rust-toolchain.toml`):
@@ -31,13 +32,14 @@ RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --locked --offline
 # Run the desktop app: cargo run -p typespace-gpui
 ```
 
-Whenever you change `packages/shared/src/api/typespace-api.ts`, `packages/shared/src/domain/prosemirror-spec.ts`, `packages/shared/src/design/tokens.ts`, or `packages/shared/src/icons/icon-paths.ts`, regenerate the contract files with `bun run contracts:generate`.
+Whenever you change `packages/shared/src/api/typespace-api.ts`, `packages/shared/src/domain/prosemirror-spec.ts`, `packages/shared/src/domain/block-registry.ts`, `packages/shared/src/design/tokens.ts`, or `packages/shared/src/icons/icon-paths.ts`, regenerate the contract files with `bun run contracts:generate`.
 
 ## Architectural Invariants
 
 - Keep `packages/shared/` 100% pure `effect` + `Schema` (zero DOM, zero ProseMirror, zero SQL imports).
 - Keep `packages/ui/` (`@typespace/ui`) and `crates/typespace-ui/` (`typespace-ui`) standalone with zero imports from `apps/*`, and keep GPUI primitives encapsulated behind `#[derive(IntoElement)]` / `RenderOnce` components.
-- Keep `contracts/parity-fixtures.json` passing in both TS (`packages/shared/src/domain/parity.test.ts`) and Rust (`apps/native/src/schema.rs`).
+- Keep `contracts/parity-fixtures.json` passing in both TS (`packages/shared/src/domain/parity.test.ts`) and Rust (`apps/native/src/schema.rs`), including Markdown export, plain-text extraction, seed workspace, and nested `filesystemTree` invariants, and keep `contracts/block-registry.json` aligned with both clients.
+- Route workspace screens through `WorkspaceView` / `FILE_RENDERER_REGISTRY` (Web) and `WorkspaceView` / `FileKind` (Native) so new file types (`canvas`, `database`) and workspace views plug in without modifying sidebar, directory view, or sync plumbing.
 - Keep ProseMirror strictly isolated inside `apps/web/src/editor/` (zero imports from `apps/web/src/ui/`); communicate with `apps/web/src/ui/` only via typed `EditorAction` commands and `Stream<EditorEvent>` subscriptions.
 - Never add static Word/Google Docs top formatting toolbars or decorative counters (`xxx words`, `xx blocks`).
 - Use `tools/oxlint/anti-slop` as vendored project rules; do not disable rules without an explicit `SAFETY:` justification where required.

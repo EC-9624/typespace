@@ -11,6 +11,7 @@ const DEFAULT_USER_ID = "00000000-0000-4000-8000-000000000000"
 const MIGRATIONS: ReadonlyArray<{ readonly version: number; readonly url: URL }> = [
   { version: 1, url: new URL("./migrations/001_init.sql", import.meta.url) },
   { version: 2, url: new URL("./migrations/002_page_sort_order.sql", import.meta.url) },
+  { version: 3, url: new URL("./migrations/003_file_kind.sql", import.meta.url) },
 ]
 
 export type TypespaceDb = BunSQLiteDatabase<typeof schema>
@@ -67,7 +68,13 @@ function runMigrations(
   migrations.forEach((migration) => {
     if (migration.version <= currentVersion) return
 
-    if (migration.version === 2 && hasPageSortOrderColumn(client)) {
+    if (migration.version === 2 && hasPageColumn(client, "sort_order")) {
+      client.run(`PRAGMA user_version = ${migration.version};`)
+
+      return
+    }
+
+    if (migration.version === 3 && hasPageColumn(client, "kind")) {
       client.run(`PRAGMA user_version = ${migration.version};`)
 
       return
@@ -80,12 +87,12 @@ function runMigrations(
   })
 }
 
-function hasPageSortOrderColumn(client: Database): boolean {
+function hasPageColumn(client: Database, columnName: string): boolean {
   const columns = client
     .prepare<{ readonly name: string }, []>("PRAGMA table_info(pages);")
     .all()
 
-  return columns.some((column) => column.name === "sort_order")
+  return columns.some((column) => column.name === columnName)
 }
 
 function seedDefaultWorkspace(client: Database) {

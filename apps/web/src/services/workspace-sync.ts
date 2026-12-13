@@ -97,11 +97,32 @@ export function httpWorkspaceSyncLayer(
         Ref.update(syncRef, (current) => {
           const folders = new Map(current.folders)
           const pages = new Map(current.pages)
+          const removed = folders.get(folderId)
+
+          const nextParentId =
+            removed !== undefined && removed.folder.parentId !== folderId
+              ? removed.folder.parentId
+              : null
+
           folders.delete(folderId)
+
+          folders.forEach((entry, id) => {
+            if (entry.folder.parentId === folderId) {
+              folders.set(id, {
+                ...entry,
+                folder: Folder.make({
+                  id: entry.folder.id,
+                  parentId: nextParentId,
+                  name: entry.folder.name,
+                  isOpen: entry.folder.isOpen,
+                }),
+              })
+            }
+          })
 
           pages.forEach((entry, pageId) => {
             if (entry.folderId === folderId) {
-              pages.set(pageId, { ...entry, folderId: null })
+              pages.set(pageId, { ...entry, folderId: nextParentId })
             }
           })
 
@@ -160,6 +181,7 @@ export function httpWorkspaceSyncLayer(
                 const folders = tree.folders.map((folder) =>
                   Folder.make({
                     id: folder.id,
+                    parentId: folder.parentId,
                     name: folder.name,
                     isOpen: folder.isOpen,
                   }),
@@ -189,6 +211,7 @@ export function httpWorkspaceSyncLayer(
                   Page.make({
                     id: record.id,
                     folderId: record.folderId,
+                    kind: record.kind,
                     title: record.title,
                     doc: record.draftDoc,
                   }),
@@ -226,8 +249,10 @@ export function httpWorkspaceSyncLayer(
                     ? preferredActive
                     : (pages[0]?.id ?? null)
 
-                const snapshot = WorkspaceSnapshot.make({
-                  theme: Option.isSome(localFallback) ? localFallback.value.theme : "light",
+                const localSnapshot = Option.getOrNull(localFallback)
+
+                const snapshot = buildHydratedSnapshot({
+                  localSnapshot,
                   folders,
                   pages,
                   activePageId,
@@ -271,7 +296,9 @@ export function httpWorkspaceSyncLayer(
             existingOrders,
           )
 
-          yield* Effect.forEach(snapshot.folders, (folder) =>
+          const orderedFolders = orderFoldersParentFirst(snapshot.folders)
+
+          yield* Effect.forEach(orderedFolders, (folder) =>
             Effect.gen(function* () {
               const prev = afterRemove.folders.get(folder.id)
               const safeName = Schema.NonEmptyString.make(folder.name.trim() || "Untitled")
@@ -279,15 +306,27 @@ export function httpWorkspaceSyncLayer(
 
               if (!prev) {
                 const created = yield* client.folders.create({
-                  payload: { id: folder.id, workspaceId, name: safeName },
+                  payload: {
+                    id: folder.id,
+                    workspaceId,
+                    name: safeName,
+                    parentId: folder.parentId,
+                  },
                 })
 
-                const needsPatch = !folder.isOpen || created.sortOrder !== targetSortOrder
+                const needsPatch =
+                  !folder.isOpen ||
+                  created.sortOrder !== targetSortOrder ||
+                  created.parentId !== folder.parentId
 
                 if (needsPatch) {
                   yield* client.folders.update({
                     params: { id: folder.id },
-                    payload: { isOpen: folder.isOpen, sortOrder: targetSortOrder },
+                    payload: {
+                      parentId: folder.parentId,
+                      isOpen: folder.isOpen,
+                      sortOrder: targetSortOrder,
+                    },
                   })
                 }
 
@@ -298,6 +337,7 @@ export function httpWorkspaceSyncLayer(
 
               if (
                 prev.folder.name !== folder.name ||
+                prev.folder.parentId !== folder.parentId ||
                 prev.folder.isOpen !== folder.isOpen ||
                 prev.sortOrder !== targetSortOrder
               ) {
@@ -305,6 +345,7 @@ export function httpWorkspaceSyncLayer(
                   params: { id: folder.id },
                   payload: {
                     name: safeName,
+                    parentId: folder.parentId,
                     isOpen: folder.isOpen,
                     sortOrder: targetSortOrder,
                   },
@@ -386,6 +427,7 @@ export function httpWorkspaceSyncLayer(
                   id: page.id,
                   workspaceId,
                   folderId: page.folderId,
+                  kind: page.kind,
                   title: page.title,
                   sortOrder: targetSortOrder,
                   draftDoc: page.doc,
@@ -530,6 +572,86 @@ export function httpWorkspaceSyncLayer(
       return WorkspaceSyncService.of({ load, save })
     }),
   )
+}
+
+function buildHydratedSnapshot(args: {
+  readonly localSnapshot: WorkspaceSnapshot | null
+  readonly folders: ReadonlyArray<Folder>
+  readonly pages: ReadonlyArray<Page>
+  readonly activePageId: PageId | null
+}): WorkspaceSnapshot {
+  const theme = args.localSnapshot !== null ? args.localSnapshot.theme : "light"
+  const savedView = args.localSnapshot?.activeView
+  const savedLayout = args.localSnapshot?.directoryLayout
+
+  if (savedView !== undefined && savedLayout !== undefined) {
+    return WorkspaceSnapshot.make({
+      theme,
+      folders: [...args.folders],
+      pages: [...args.pages],
+      activePageId: args.activePageId,
+      activeView: savedView,
+      directoryLayout: savedLayout,
+    })
+  }
+
+  if (savedView !== undefined) {
+    return WorkspaceSnapshot.make({
+      theme,
+      folders: [...args.folders],
+      pages: [...args.pages],
+      activePageId: args.activePageId,
+      activeView: savedView,
+    })
+  }
+
+  if (savedLayout !== undefined) {
+    return WorkspaceSnapshot.make({
+      theme,
+      folders: [...args.folders],
+      pages: [...args.pages],
+      activePageId: args.activePageId,
+      directoryLayout: savedLayout,
+    })
+  }
+
+  return WorkspaceSnapshot.make({
+    theme,
+    folders: [...args.folders],
+    pages: [...args.pages],
+    activePageId: args.activePageId,
+  })
+}
+
+function orderFoldersParentFirst(folders: ReadonlyArray<Folder>): ReadonlyArray<Folder> {
+  const byId = new Map(folders.map((folder) => [folder.id, folder]))
+  const visited = new Set<FolderId>()
+  const visiting = new Set<FolderId>()
+  const ordered: Array<Folder> = []
+
+  const visit = (folder: Folder): void => {
+    if (visited.has(folder.id) || visiting.has(folder.id)) return
+
+    visiting.add(folder.id)
+
+    if (folder.parentId !== null) {
+      const parent = byId.get(folder.parentId)
+
+      if (parent !== undefined) {
+        visit(parent)
+      }
+    }
+
+    visiting.delete(folder.id)
+    visited.add(folder.id)
+    ordered.push(folder)
+  }
+
+  folders.forEach((folder) => {
+    visit(folder)
+  })
+
+  return ordered
 }
 
 function computeMinimalSortOrders<Id extends string>(

@@ -9,6 +9,14 @@ import {
   seedFolders,
   seedPages,
 } from "@typespace/shared/domain/document"
+import { canMoveFolderInto } from "@typespace/shared/domain/filesystem"
+import {
+  DirectoryLayout,
+  WorkspaceView,
+  directoryView,
+  fileView,
+  rootDirectoryView,
+} from "@typespace/shared/domain/views"
 import {
   PageVersionEntry,
   VersionConflictInfo,
@@ -36,6 +44,7 @@ export const UndoEntry = Schema.Struct({
   folders: Schema.Array(Folder),
   pages: Schema.Array(Page),
   activePageId: PageId,
+  activeView: Schema.optionalKey(WorkspaceView),
 })
 
 export const AppModel = Schema.Struct({
@@ -53,6 +62,8 @@ export const AppModel = Schema.Struct({
   pageVersions: Schema.Array(PageVersionEntry),
   conflict: Schema.NullOr(VersionConflictInfo),
   activePageId: PageId,
+  activeView: WorkspaceView,
+  directoryLayout: DirectoryLayout,
   searchOpen: Schema.Boolean,
   undoEntry: Schema.NullOr(UndoEntry),
   bubble: Schema.NullOr(SelectionBubbleInfo),
@@ -78,8 +89,14 @@ export const AppMessage = UiSchema.TaggedEnum({
   ClickedToggleSidebar: {},
   ChangedViewportMode: { mobile: Schema.Boolean },
   SelectedPage: { pageId: PageId },
+  SelectedDirectory: { folderId: Schema.NullOr(FolderId) },
+  ChangedDirectoryLayout: { layout: DirectoryLayout },
   ToggledFolder: { folderId: FolderId },
-  CreatedFolder: { id: FolderId, name: Schema.NonEmptyString },
+  CreatedFolder: {
+    id: FolderId,
+    name: Schema.NonEmptyString,
+    parentId: Schema.NullOr(FolderId),
+  },
   ClickedCreatePage: {
     folderId: Schema.NullOr(FolderId),
     title: Schema.optionalKey(Schema.String),
@@ -90,6 +107,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   DeletedPage: { pageId: PageId },
   DeletedFolder: { folderId: FolderId },
   MovedPageToFolder: { pageId: PageId, folderId: Schema.NullOr(FolderId) },
+  MovedFolderToParent: { folderId: FolderId, parentId: Schema.NullOr(FolderId) },
   ReorderedPage: {
     pageId: PageId,
     targetPageId: PageId,
@@ -196,6 +214,7 @@ export const ScheduleUndoDismiss = Command.make("Typespace.ScheduleUndoDismiss",
 
 export function buildInitialModel(): AppModel {
   const initialPage = seedPages[0]
+  const initialPageId = initialPage ? initialPage.id : PageId.make("page-1")
 
   return {
     theme: "light",
@@ -211,7 +230,9 @@ export function buildInitialModel(): AppModel {
     pages: [...seedPages],
     pageVersions: seedPages.map((page) => PageVersionEntry.make({ pageId: page.id, version: 1 })),
     conflict: null,
-    activePageId: initialPage ? initialPage.id : PageId.make("page-1"),
+    activePageId: initialPageId,
+    activeView: fileView(initialPageId),
+    directoryLayout: "list",
     searchOpen: false,
     undoEntry: null,
     bubble: null,
@@ -255,6 +276,33 @@ export function snapshotOf(model: AppModel): WorkspaceSnapshot {
     folders: model.folders,
     pages: model.pages,
     activePageId: model.activePageId,
+    activeView: model.activeView,
+    directoryLayout: model.directoryLayout,
+  })
+}
+
+export function resolveActiveView(
+  snapshot: WorkspaceSnapshot,
+  folders: ReadonlyArray<Folder>,
+  pages: ReadonlyArray<Page>,
+  fallbackPageId: PageId,
+): WorkspaceView {
+  const savedView = snapshot.activeView
+
+  if (savedView === undefined) return fileView(fallbackPageId)
+
+  return WorkspaceView.match(savedView, {
+    Directory: (dir) => {
+      if (dir.folderId === null) return rootDirectoryView()
+
+      return folders.some((folder) => folder.id === dir.folderId)
+        ? directoryView(dir.folderId)
+        : rootDirectoryView()
+    },
+    File: (file) =>
+      pages.some((page) => page.id === file.pageId)
+        ? fileView(file.pageId)
+        : fileView(fallbackPageId),
   })
 }
 
@@ -269,6 +317,7 @@ export function rebuildPage(
   return Page.make({
     id: page.id,
     folderId: patch.folderId !== undefined ? patch.folderId : page.folderId,
+    kind: page.kind,
     title: patch.title ?? page.title,
     doc: patch.doc ?? page.doc,
   })
@@ -293,13 +342,56 @@ export function reorderPageInList(
   )
 }
 
+export function moveFolderToParent(
+  folders: ReadonlyArray<Folder>,
+  folderId: FolderId,
+  parentId: FolderId | null,
+): Array<Folder> {
+  if (!canMoveFolderInto(folders, folderId, parentId)) return [...folders]
+
+  return folders.map((folder) => {
+    if (folder.id === folderId) {
+      return Folder.make({
+        id: folder.id,
+        parentId,
+        name: folder.name,
+        isOpen: folder.isOpen,
+      })
+    }
+
+    if (parentId !== null && folder.id === parentId) {
+      return Folder.make({
+        id: folder.id,
+        parentId: folder.parentId,
+        name: folder.name,
+        isOpen: true,
+      })
+    }
+
+    return folder
+  })
+}
+
 export function reorderFolderInList(
   folders: ReadonlyArray<Folder>,
   folderId: FolderId,
   targetFolderId: FolderId,
   position: "before" | "after",
 ): Array<Folder> {
-  return moveById(folders, folderId, targetFolderId, position)
+  const target = folders.find((folder) => folder.id === targetFolderId)
+
+  if (!target || !canMoveFolderInto(folders, folderId, target.parentId)) {
+    return [...folders]
+  }
+
+  return moveById(folders, folderId, targetFolderId, position, (source, dest) =>
+    Folder.make({
+      id: source.id,
+      parentId: dest.parentId,
+      name: source.name,
+      isOpen: source.isOpen,
+    }),
+  )
 }
 
 function moveById<Item extends { readonly id: string }>(

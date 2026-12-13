@@ -60,14 +60,14 @@ pub fn render_block_menu(
 
         for &option in SlashBlockOption::TURN_INTO {
             let active = matches_block_kind(block_kind, option);
-            let label = option.label();
+            let label = option.short_label();
             menu = menu.child(
                 menu_row(
-                    SharedString::from(format!("bm-turn-{label}")),
+                    SharedString::from(format!("bm-turn-{}", option.id())),
                     label,
                     palette,
                 )
-                .icon(slash_option_icon(option))
+                .icon(option.icon())
                 .tone(if active {
                     MenuRowTone::Default
                 } else {
@@ -234,7 +234,7 @@ pub fn render_slash_menu(
                 option.label(),
                 palette,
             )
-            .icon(slash_option_icon(option))
+            .icon(option.icon())
             .icon_size(px(14.))
             .tone(MenuRowTone::Secondary)
             .active(selected)
@@ -310,18 +310,4 @@ pub fn render_active_link_pill(
                 .child(icon(Icon::Unlink, px(12.), palette.danger))
                 .child("Unlink"),
         )
-}
-
-const fn slash_option_icon(option: SlashBlockOption) -> Icon {
-    match option {
-        SlashBlockOption::Paragraph => Icon::Paragraph,
-        SlashBlockOption::Heading1 => Icon::Heading1,
-        SlashBlockOption::Heading2 => Icon::Heading2,
-        SlashBlockOption::Checklist => Icon::Checklist,
-        SlashBlockOption::Callout => Icon::Callout,
-        SlashBlockOption::Quote => Icon::Blockquote,
-        SlashBlockOption::CodeBlock => Icon::Code,
-        SlashBlockOption::Divider => Icon::Divider,
-        SlashBlockOption::Image => Icon::Image,
-    }
 }

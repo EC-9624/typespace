@@ -215,5 +215,45 @@
       { "id": "fld-notes", "name": "Notes", "isOpen": true },
       { "id": "fld-projects", "name": "Projects", "isOpen": true }
     ]
+  },
+  "filesystemTree": {
+    "folders": [
+      { "id": "fld-a", "parentId": null, "name": "Engineering", "isOpen": true },
+      { "id": "fld-b", "parentId": "fld-a", "name": "Architecture", "isOpen": true },
+      { "id": "fld-c", "parentId": "fld-b", "name": "RFCs", "isOpen": false },
+      { "id": "fld-other", "parentId": null, "name": "Archive", "isOpen": true }
+    ],
+    "pages": [
+      { "id": "page-root", "folderId": null, "kind": "note", "title": "Root Memo" },
+      { "id": "page-b", "folderId": "fld-b", "kind": "note", "title": "System Overview" },
+      { "id": "page-c", "folderId": "fld-c", "kind": "note", "title": "Filesystem RFC" }
+    ],
+    "ancestorChainCases": [
+      { "folderId": "fld-c", "expectedIds": ["fld-a", "fld-b", "fld-c"] },
+      { "folderId": "fld-a", "expectedIds": ["fld-a"] },
+      { "folderId": "fld-missing", "expectedIds": [] }
+    ],
+    "canMoveFolderCases": [
+      { "folderId": "fld-a", "targetParentId": "fld-a", "expected": false },
+      { "folderId": "fld-a", "targetParentId": "fld-b", "expected": false },
+      { "folderId": "fld-a", "targetParentId": "fld-c", "expected": false },
+      { "folderId": "fld-a", "targetParentId": "fld-missing", "expected": false },
+      { "folderId": "fld-a", "targetParentId": "fld-other", "expected": true },
+      { "folderId": "fld-c", "targetParentId": "fld-a", "expected": true },
+      { "folderId": "fld-b", "targetParentId": null, "expected": true }
+    ],
+    "deleteReparentCase": {
+      "deletedFolderId": "fld-b",
+      "expectedFolders": [
+        { "id": "fld-a", "parentId": null },
+        { "id": "fld-c", "parentId": "fld-a" },
+        { "id": "fld-other", "parentId": null }
+      ],
+      "expectedPages": [
+        { "id": "page-root", "folderId": null },
+        { "id": "page-b", "folderId": "fld-a" },
+        { "id": "page-c", "folderId": "fld-c" }
+      ]
+    }
   }
 }

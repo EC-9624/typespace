@@ -11,7 +11,13 @@ import { FolderNotFoundError, WorkspaceStorageError } from "@typespace/shared/do
 import { type TypespaceDb } from "../db/client.ts"
 import { folders, pages } from "../db/schema.ts"
 import { pageMetaColumns, toPageMeta } from "./drizzle-pages.ts"
-import { tryStorage } from "./repo-helpers.ts"
+import {
+  FolderParentDecision,
+  FolderUpdateOutcome,
+  resolveFolderParentMove,
+  resolveFolderUpdateOutcome,
+  tryStorage,
+} from "./repo-helpers.ts"
 
 export function createDrizzleFoldersRepo(db: TypespaceDb) {
   const getWorkspaceTree = Effect.fn("DrizzleServerRepo.getWorkspaceTree")(function* (
@@ -69,10 +75,29 @@ export function createDrizzleFoldersRepo(db: TypespaceDb) {
           .get()
 
         const sortOrder = latest ? latest.sort_order + 1 : 0
+        const requestedParentId = input.parentId ?? null
+
+        const parentExists =
+          requestedParentId !== null && requestedParentId !== id
+            ? tx
+                .select({ id: folders.id })
+                .from(folders)
+                .where(
+                  and(
+                    eq(folders.id, requestedParentId),
+                    eq(folders.workspace_id, input.workspaceId),
+                    isNull(folders.deleted_at),
+                  ),
+                )
+                .limit(1)
+                .get() !== undefined
+            : false
+
+        const resolvedParentId = parentExists ? requestedParentId : null
 
         const rowValues = {
           workspace_id: input.workspaceId,
-          parent_id: input.parentId ?? null,
+          parent_id: resolvedParentId,
           name: input.name,
           sort_order: sortOrder,
           is_open: true,
@@ -111,27 +136,70 @@ export function createDrizzleFoldersRepo(db: TypespaceDb) {
     id: FolderId,
     input: UpdateFolderInput,
   ) {
-    const patch = {
-      updated_at: new Date(),
-      ...(input.name !== undefined && { name: input.name }),
-      ...(input.isOpen !== undefined && { is_open: input.isOpen }),
-      ...(input.sortOrder !== undefined && { sort_order: input.sortOrder }),
-    }
+    const outcome = yield* tryStorage("updateFolder", () =>
+      db.transaction((tx) => {
+        const current = tx
+          .select()
+          .from(folders)
+          .where(and(eq(folders.id, id), isNull(folders.deleted_at)))
+          .limit(1)
+          .get()
 
-    const updated = yield* tryStorage("updateFolder", () =>
-      db
-        .update(folders)
-        .set(patch)
-        .where(and(eq(folders.id, id), isNull(folders.deleted_at)))
-        .returning()
-        .get(),
+        if (!current) {
+          return FolderUpdateOutcome.NotFound({ folderId: id })
+        }
+
+        const currentParentId = current.parent_id ? FolderId.make(current.parent_id) : null
+
+        const workspaceFolders =
+          input.parentId !== undefined
+            ? tx
+                .select()
+                .from(folders)
+                .where(
+                  and(
+                    eq(folders.workspace_id, current.workspace_id),
+                    isNull(folders.deleted_at),
+                  ),
+                )
+                .all()
+                .map(toFolderRecord)
+            : []
+
+        const parentDecision = resolveFolderParentMove(
+          workspaceFolders,
+          id,
+          currentParentId,
+          input.parentId,
+        )
+
+        return FolderParentDecision.$match(parentDecision, {
+          MissingParent: (missing) => FolderUpdateOutcome.NotFound({ folderId: missing.folderId }),
+          Apply: (decision) => {
+            const updated = tx
+              .update(folders)
+              .set({
+                updated_at: new Date(),
+                parent_id: decision.parentId,
+                ...(input.name !== undefined && { name: input.name }),
+                ...(input.isOpen !== undefined && { is_open: input.isOpen }),
+                ...(input.sortOrder !== undefined && { sort_order: input.sortOrder }),
+              })
+              .where(and(eq(folders.id, id), isNull(folders.deleted_at)))
+              .returning()
+              .get()
+
+            if (!updated) {
+              return FolderUpdateOutcome.NotFound({ folderId: id })
+            }
+
+            return FolderUpdateOutcome.Updated({ record: toFolderRecord(updated) })
+          },
+        })
+      }),
     )
 
-    if (!updated) {
-      return yield* new FolderNotFoundError({ folderId: id })
-    }
-
-    return toFolderRecord(updated)
+    return yield* resolveFolderUpdateOutcome(outcome)
   })
 
   const deleteFolder = Effect.fn("DrizzleServerRepo.deleteFolder")(function* (id: FolderId) {
@@ -146,6 +214,7 @@ export function createDrizzleFoldersRepo(db: TypespaceDb) {
           .returning({
             id: folders.id,
             workspace_id: folders.workspace_id,
+            parent_id: folders.parent_id,
             deleted_at: folders.deleted_at,
           })
           .get()
@@ -154,8 +223,15 @@ export function createDrizzleFoldersRepo(db: TypespaceDb) {
           return null
         }
 
+        const nextParentId = row.parent_id === row.id ? null : row.parent_id
+
+        tx.update(folders)
+          .set({ parent_id: nextParentId, updated_at: now })
+          .where(and(eq(folders.parent_id, id), isNull(folders.deleted_at)))
+          .run()
+
         tx.update(pages)
-          .set({ folder_id: null, updated_at: now })
+          .set({ folder_id: nextParentId, updated_at: now })
           .where(and(eq(pages.folder_id, id), isNull(pages.deleted_at)))
           .run()
 

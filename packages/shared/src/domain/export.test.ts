@@ -1,11 +1,13 @@
 import { describe, expect, it } from "@effect/vitest"
 import { type BlockNode, FolderId, Page, PageId, TypespaceDoc } from "./document.ts"
+import { defaultFileKind } from "./file-kinds.ts"
 import { exportPageToMarkdown } from "./export.ts"
 
 function makePage(content: ReadonlyArray<BlockNode>, title = "Quiet Tools"): Page {
   return Page.make({
     id: PageId.make("page-export"),
     folderId: FolderId.make("fld-notes"),
+    kind: defaultFileKind,
     title,
     doc: TypespaceDoc.make({
       type: "doc",

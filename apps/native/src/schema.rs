@@ -283,6 +283,7 @@ mod tests {
         markdown_export: Vec<MarkdownExportFixture>,
         plain_text: Vec<PlainTextFixture>,
         seed_workspace: SeedWorkspaceFixture,
+        filesystem_tree: FilesystemTreeFixture,
     }
 
     #[derive(Deserialize)]
@@ -316,6 +317,71 @@ mod tests {
         id: String,
         name: String,
         is_open: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FilesystemTreeFixture {
+        folders: Vec<FilesystemFolderFixture>,
+        pages: Vec<FilesystemPageFixture>,
+        ancestor_chain_cases: Vec<AncestorChainCase>,
+        can_move_folder_cases: Vec<CanMoveFolderCase>,
+        delete_reparent_case: DeleteReparentCase,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FilesystemFolderFixture {
+        id: String,
+        parent_id: Option<String>,
+        name: String,
+        is_open: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FilesystemPageFixture {
+        id: String,
+        folder_id: Option<String>,
+        kind: crate::workspace::FileKind,
+        title: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AncestorChainCase {
+        folder_id: String,
+        expected_ids: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CanMoveFolderCase {
+        folder_id: String,
+        target_parent_id: Option<String>,
+        expected: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DeleteReparentCase {
+        deleted_folder_id: String,
+        expected_folders: Vec<ExpectedFolderParent>,
+        expected_pages: Vec<ExpectedPageFolder>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExpectedFolderParent {
+        id: String,
+        parent_id: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExpectedPageFolder {
+        id: String,
+        folder_id: Option<String>,
     }
 
     fn load_parity_fixtures() -> ParityFixtures {
@@ -398,5 +464,105 @@ mod tests {
             assert_eq!(actual.name, expected.name);
             assert_eq!(actual.is_open, expected.is_open);
         }
+    }
+
+    #[test]
+    fn parity_fixtures_filesystem_tree_matches_canonical_ts() {
+        use crate::workspace::{
+            DirectoryLayout, Folder, Page, SORT_ORDER_STEP, WorkspaceData, WorkspaceView,
+        };
+        use typespace_ui::ThemeMode;
+
+        let fixtures = load_parity_fixtures();
+        let tree = &fixtures.filesystem_tree;
+
+        let mut ws = WorkspaceData {
+            workspace_id: crate::config::default_workspace_id(),
+            folders: tree
+                .folders
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| Folder {
+                    id: f.id.clone(),
+                    parent_id: f.parent_id.clone(),
+                    name: f.name.clone(),
+                    is_open: f.is_open,
+                    sort_order: (idx as i64) * SORT_ORDER_STEP,
+                })
+                .collect(),
+            pages: tree
+                .pages
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| Page {
+                    id: p.id.clone(),
+                    folder_id: p.folder_id.clone(),
+                    kind: p.kind,
+                    title: p.title.clone(),
+                    doc: empty_doc(),
+                    sort_order: (idx as i64) * SORT_ORDER_STEP,
+                    draft_version: 1,
+                    updated_at: 0,
+                })
+                .collect(),
+            active_page_id: tree.pages[0].id.clone(),
+            active_view: WorkspaceView::File {
+                page_id: tree.pages[0].id.clone(),
+            },
+            directory_layout: DirectoryLayout::List,
+            theme: ThemeMode::Light,
+            sidebar_open: true,
+        };
+
+        assert!(!tree.ancestor_chain_cases.is_empty());
+        for case in &tree.ancestor_chain_cases {
+            let actual_ids: Vec<String> = ws
+                .folder_ancestors(&case.folder_id)
+                .into_iter()
+                .map(|f| f.id.clone())
+                .collect();
+            assert_eq!(
+                actual_ids, case.expected_ids,
+                "ancestorChain mismatch for '{}'",
+                case.folder_id
+            );
+        }
+
+        assert!(!tree.can_move_folder_cases.is_empty());
+        for case in &tree.can_move_folder_cases {
+            let actual = ws.can_move_folder_into(&case.folder_id, case.target_parent_id.as_deref());
+            assert_eq!(
+                actual, case.expected,
+                "canMoveFolderInto mismatch for '{}' -> {:?}",
+                case.folder_id, case.target_parent_id
+            );
+        }
+
+        assert!(ws.delete_folder(&tree.delete_reparent_case.deleted_folder_id));
+        let actual_folders: Vec<(String, Option<String>)> = ws
+            .folders
+            .iter()
+            .map(|f| (f.id.clone(), f.parent_id.clone()))
+            .collect();
+        let expected_folders: Vec<(String, Option<String>)> = tree
+            .delete_reparent_case
+            .expected_folders
+            .iter()
+            .map(|f| (f.id.clone(), f.parent_id.clone()))
+            .collect();
+        assert_eq!(actual_folders, expected_folders);
+
+        let actual_pages: Vec<(String, Option<String>)> = ws
+            .pages
+            .iter()
+            .map(|p| (p.id.clone(), p.folder_id.clone()))
+            .collect();
+        let expected_pages: Vec<(String, Option<String>)> = tree
+            .delete_reparent_case
+            .expected_pages
+            .iter()
+            .map(|p| (p.id.clone(), p.folder_id.clone()))
+            .collect();
+        assert_eq!(actual_pages, expected_pages);
     }
 }

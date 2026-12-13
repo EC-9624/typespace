@@ -20,9 +20,13 @@ import {
 import { FolderNotFoundError, PageNotFoundError } from "@typespace/shared/domain/workspace"
 import { ServerRepoService } from "../services.ts"
 import {
+  FolderParentDecision,
+  FolderUpdateOutcome,
   SaveOutcome,
   normalizePageCreation,
   pageRecordToMeta,
+  resolveFolderParentMove,
+  resolveFolderUpdateOutcome,
   resolveSaveOutcome,
 } from "./repo-helpers.ts"
 
@@ -103,6 +107,7 @@ export const InMemoryServerRepoLayer: Layer.Layer<ServerRepoService> = Layer.eff
           id: normalized.id,
           workspaceId: input.workspaceId,
           folderId: input.folderId,
+          kind: normalized.kind,
           title: normalized.title,
           sortOrder: input.sortOrder ?? nextSortOrder(state.pages, input.workspaceId),
           draftVersion: 1,
@@ -272,10 +277,22 @@ export const InMemoryServerRepoLayer: Layer.Layer<ServerRepoService> = Layer.eff
           return [existing.record, state] as const
         }
 
+        const requestedParentId = input.parentId ?? null
+
+        const parentExists =
+          requestedParentId !== null &&
+          requestedParentId !== id &&
+          state.folders.some(
+            (entry) =>
+              entry.deletedAt === null &&
+              entry.record.workspaceId === input.workspaceId &&
+              entry.record.id === requestedParentId,
+          )
+
         const record = FolderRecord.make({
           id,
           workspaceId: input.workspaceId,
-          parentId: input.parentId ?? null,
+          parentId: parentExists ? requestedParentId : null,
           name: input.name,
           sortOrder: nextSortOrder(state.folders, input.workspaceId),
           isOpen: true,
@@ -298,39 +315,62 @@ export const InMemoryServerRepoLayer: Layer.Layer<ServerRepoService> = Layer.eff
     ) {
       const now = new Date().toISOString()
 
-      const updated = yield* Ref.modify(stateRef, (state) => {
-        const current = state.folders.find(
-          (entry) => entry.record.id === id && entry.deletedAt === null,
-        )
+      const outcome = yield* Ref.modify(
+        stateRef,
+        (state): readonly [FolderUpdateOutcome, InMemoryState] => {
+          const current = state.folders.find(
+            (entry) => entry.record.id === id && entry.deletedAt === null,
+          )
 
-        if (!current) {
-          return [null, state] as const
-        }
+          if (!current) {
+            return [FolderUpdateOutcome.NotFound({ folderId: id }), state]
+          }
 
-        const updatedRecord = FolderRecord.make({
-          ...current.record,
-          name: input.name ?? current.record.name,
-          sortOrder: input.sortOrder ?? current.record.sortOrder,
-          isOpen: input.isOpen ?? current.record.isOpen,
-          updatedAt: now,
-        })
+          const workspaceFolders =
+            input.parentId !== undefined
+              ? state.folders.flatMap((entry) =>
+                  entry.deletedAt === null &&
+                  entry.record.workspaceId === current.record.workspaceId
+                    ? [entry.record]
+                    : [],
+                )
+              : []
 
-        return [
-          updatedRecord,
-          {
-            folders: state.folders.map((entry) =>
-              entry.record.id === id ? { record: updatedRecord, deletedAt: null } : entry,
-            ),
-            pages: state.pages,
-          },
-        ] as const
-      })
+          const parentDecision = resolveFolderParentMove(
+            workspaceFolders,
+            id,
+            current.record.parentId,
+            input.parentId,
+          )
 
-      if (updated === null) {
-        return yield* new FolderNotFoundError({ folderId: id })
-      }
+          return FolderParentDecision.$match(parentDecision, {
+            MissingParent: (missing) =>
+              [FolderUpdateOutcome.NotFound({ folderId: missing.folderId }), state] as const,
+            Apply: (decision) => {
+              const updatedRecord = FolderRecord.make({
+                ...current.record,
+                parentId: decision.parentId,
+                name: input.name ?? current.record.name,
+                sortOrder: input.sortOrder ?? current.record.sortOrder,
+                isOpen: input.isOpen ?? current.record.isOpen,
+                updatedAt: now,
+              })
 
-      return updated
+              return [
+                FolderUpdateOutcome.Updated({ record: updatedRecord }),
+                {
+                  folders: state.folders.map((entry) =>
+                    entry.record.id === id ? { record: updatedRecord, deletedAt: null } : entry,
+                  ),
+                  pages: state.pages,
+                },
+              ] as const
+            },
+          })
+        },
+      )
+
+      return yield* resolveFolderUpdateOutcome(outcome)
     })
 
     const deleteFolder = Effect.fn("InMemoryServerRepo.deleteFolder")(function* (id: FolderId) {
@@ -345,14 +385,32 @@ export const InMemoryServerRepoLayer: Layer.Layer<ServerRepoService> = Layer.eff
           return [null, state] as const
         }
 
-        const updatedFolder = FolderRecord.make({
-          ...current.record,
-          updatedAt: now,
-        })
+        const nextParentId = current.record.parentId === id ? null : current.record.parentId
 
-        const nextFolders = state.folders.map((entry) =>
-          entry.record.id === id ? { record: updatedFolder, deletedAt: now } : entry,
-        )
+        const nextFolders = state.folders.map((entry) => {
+          if (entry.record.id === id) {
+            return {
+              record: FolderRecord.make({
+                ...entry.record,
+                updatedAt: now,
+              }),
+              deletedAt: now,
+            }
+          }
+
+          if (entry.deletedAt !== null || entry.record.parentId !== id) {
+            return entry
+          }
+
+          return {
+            deletedAt: null,
+            record: FolderRecord.make({
+              ...entry.record,
+              parentId: nextParentId,
+              updatedAt: now,
+            }),
+          }
+        })
 
         const nextPages = state.pages.map((entry) => {
           if (entry.deletedAt !== null || entry.record.folderId !== id) {
@@ -363,7 +421,7 @@ export const InMemoryServerRepoLayer: Layer.Layer<ServerRepoService> = Layer.eff
             deletedAt: null,
             record: PageRecord.make({
               ...entry.record,
-              folderId: null,
+              folderId: nextParentId,
               updatedAt: now,
             }),
           }
@@ -426,7 +484,7 @@ function makeInitialState(): InMemoryState {
     record: FolderRecord.make({
       id: folder.id,
       workspaceId: defaultWorkspaceId,
-      parentId: null,
+      parentId: folder.parentId,
       name: folder.name,
       sortOrder: index,
       isOpen: folder.isOpen,
@@ -440,6 +498,7 @@ function makeInitialState(): InMemoryState {
       id: page.id,
       workspaceId: defaultWorkspaceId,
       folderId: page.folderId,
+      kind: page.kind,
       title: page.title,
       sortOrder: index,
       draftVersion: 1,

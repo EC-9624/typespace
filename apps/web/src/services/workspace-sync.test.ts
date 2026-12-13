@@ -2,6 +2,9 @@ import { describe, expect, it } from "@effect/vitest"
 import { Effect, Layer, Option } from "effect"
 import { FetchHttpClient, HttpRouter } from "effect/http"
 import { Folder, FolderId, Page, PageId, TypespaceDoc, defaultWorkspaceId } from "@typespace/shared/domain/document"
+import { defaultFileKind } from "@typespace/shared/domain/file-kinds"
+import { reparentChildrenOnFolderDelete } from "@typespace/shared/domain/filesystem"
+import { directoryView } from "@typespace/shared/domain/views"
 import {
   WorkspaceSaveOutcome,
   WorkspaceSnapshot,
@@ -54,6 +57,7 @@ describe("localWorkspaceSyncLayer", () => {
       const page = Page.make({
         id: PageId.make("page-local"),
         folderId: null,
+        kind: defaultFileKind,
         title: "Local Draft",
         doc: TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] }),
       })
@@ -164,6 +168,7 @@ describe("httpWorkspaceSyncLayer", () => {
 
         const newFolder = Folder.make({
           id: FolderId.make("fld-sync-new"),
+          parentId: null,
           name: "Specs",
           isOpen: true,
         })
@@ -223,6 +228,7 @@ describe("httpWorkspaceSyncLayer", () => {
         const newPage = Page.make({
           id: PageId.make("page-sync-new"),
           folderId: null,
+          kind: defaultFileKind,
           title: "Remote Draft",
           doc: TypespaceDoc.make({
             type: "doc",
@@ -285,6 +291,7 @@ describe("httpWorkspaceSyncLayer", () => {
         const pageA = Page.make({
           id: PageId.make("page-batch-a"),
           folderId: null,
+          kind: defaultFileKind,
           title: "Batch A",
           doc: TypespaceDoc.make({
             type: "doc",
@@ -295,6 +302,7 @@ describe("httpWorkspaceSyncLayer", () => {
         const pageB = Page.make({
           id: PageId.make("page-batch-b"),
           folderId: null,
+          kind: defaultFileKind,
           title: "Batch B",
           doc: TypespaceDoc.make({
             type: "doc",
@@ -440,6 +448,136 @@ describe("httpWorkspaceSyncLayer", () => {
         const firstLeaf = savedA?.doc.content[0]?.content?.[0]
 
         expect(firstLeaf?.type === "text" ? firstLeaf.text : "").toBe("Flushed before switch")
+      }),
+    ),
+  )
+
+  it.effect("creates nested folders topologically parent-first, syncs parentId moves, reparents on delete, and preserves page kind", () =>
+    withHttpSyncEnv(
+      Effect.gen(function* () {
+        const sync = yield* WorkspaceSyncService
+        const loaded = yield* sync.load
+        const snapshot = loaded.snapshot
+        const activePage = snapshot?.pages[0]
+        const version = loaded.versions.find((entry) => entry.pageId === activePage?.id)?.version
+
+        if (!snapshot || !activePage || version === undefined) {
+          throw new Error("Expected loaded workspace snapshot")
+        }
+
+        const parentFolder = Folder.make({
+          id: FolderId.make("fld-parent"),
+          parentId: null,
+          name: "Engineering",
+          isOpen: true,
+        })
+
+        const childFolder = Folder.make({
+          id: FolderId.make("fld-child"),
+          parentId: parentFolder.id,
+          name: "Architecture",
+          isOpen: true,
+        })
+
+        const grandChildFolder = Folder.make({
+          id: FolderId.make("fld-grandchild"),
+          parentId: childFolder.id,
+          name: "RFCs",
+          isOpen: true,
+        })
+
+        const nestedPage = Page.make({
+          id: PageId.make("page-nested-kind"),
+          folderId: childFolder.id,
+          kind: defaultFileKind,
+          title: "Nested Spec",
+          doc: TypespaceDoc.make({
+            type: "doc",
+            content: [{ type: "paragraph", content: [{ type: "text", text: "Spec body" }] }],
+          }),
+        })
+
+        // Intentionally order child & grandchild BEFORE parent to verify parent-first creation.
+        const withNested = WorkspaceSnapshot.make({
+          ...snapshot,
+          folders: [...snapshot.folders, grandChildFolder, childFolder, parentFolder],
+          pages: [nestedPage, ...snapshot.pages],
+          activeView: directoryView(childFolder.id),
+          directoryLayout: "grid",
+        })
+
+        yield* sync.save({
+          snapshot: withNested,
+          pageId: activePage.id,
+          expectedVersion: version,
+        })
+
+        const afterCreate = yield* sync.load
+
+        expect({
+          childParent: afterCreate.snapshot?.folders.find((f) => f.id === childFolder.id)?.parentId,
+          grandChildParent: afterCreate.snapshot?.folders.find((f) => f.id === grandChildFolder.id)
+            ?.parentId,
+          pageKind: afterCreate.snapshot?.pages.find((p) => p.id === nestedPage.id)?.kind,
+          activeView: afterCreate.snapshot?.activeView,
+          directoryLayout: afterCreate.snapshot?.directoryLayout,
+        }).toEqual({
+          childParent: parentFolder.id,
+          grandChildParent: childFolder.id,
+          pageKind: "note",
+          activeView: directoryView(childFolder.id),
+          directoryLayout: "grid",
+        })
+
+        // Move grandchild directly to root and verify parentId update persists.
+        const movedToRoot = WorkspaceSnapshot.make({
+          ...withNested,
+          folders: withNested.folders.map((folder) =>
+            folder.id === grandChildFolder.id
+              ? Folder.make({ ...folder, parentId: null })
+              : folder,
+          ),
+        })
+
+        yield* sync.save({
+          snapshot: movedToRoot,
+          pageId: activePage.id,
+          expectedVersion: version + 1,
+        })
+
+        const afterMove = yield* sync.load
+
+        expect(
+          afterMove.snapshot?.folders.find((f) => f.id === grandChildFolder.id)?.parentId,
+        ).toBeNull()
+
+        // Delete middle folder (`childFolder`) and verify nested page reparents to `parentFolder`.
+        const reparented = reparentChildrenOnFolderDelete(
+          movedToRoot.folders,
+          movedToRoot.pages,
+          childFolder.id,
+        )
+
+        yield* sync.save({
+          snapshot: WorkspaceSnapshot.make({
+            ...movedToRoot,
+            folders: [...reparented.folders],
+            pages: [...reparented.pages],
+          }),
+          pageId: activePage.id,
+          expectedVersion: version + 2,
+        })
+
+        const afterDelete = yield* sync.load
+
+        expect({
+          deletedPresent: afterDelete.snapshot?.folders.some((f) => f.id === childFolder.id),
+          reparentedPageFolder: afterDelete.snapshot?.pages.find((p) => p.id === nestedPage.id)
+            ?.folderId,
+        }).toEqual({
+          deletedPresent: false,
+          reparentedPageFolder: parentFolder.id,
+        })
       }),
     ),
   )

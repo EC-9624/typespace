@@ -11,11 +11,15 @@ use crate::sync::{
     PageVersion, SyncError, SyncLoadResult, SyncSaveOutcome, VersionConflict, WorkspaceSync,
     decode_json, ensure_status,
 };
-use crate::workspace::{Folder, Page, SORT_ORDER_STEP, WorkspaceData, next_id, now_millis};
+use crate::workspace::{
+    DirectoryLayout, FileKind, Folder, Page, SORT_ORDER_STEP, WorkspaceData, WorkspaceView,
+    next_id, now_millis,
+};
 use typespace_ui::ThemeMode;
 
 #[derive(Clone, Debug)]
 struct SyncedFolderEntry {
+    parent_id: Option<String>,
     name: String,
     is_open: bool,
     sort_order: i64,
@@ -48,6 +52,8 @@ struct TreeResponse {
 #[serde(rename_all = "camelCase")]
 struct FolderDto {
     id: String,
+    #[serde(default)]
+    parent_id: Option<String>,
     name: String,
     sort_order: i64,
     is_open: bool,
@@ -64,6 +70,8 @@ struct PageSummaryDto {
 struct PageDetailDto {
     id: String,
     folder_id: Option<String>,
+    #[serde(default)]
+    kind: FileKind,
     title: String,
     sort_order: i64,
     draft_version: i64,
@@ -75,6 +83,7 @@ struct PageDetailDto {
 struct CreateFolderRequest {
     id: String,
     workspace_id: String,
+    parent_id: Option<String>,
     name: String,
 }
 
@@ -83,6 +92,8 @@ struct CreateFolderRequest {
 struct UpdateFolderRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     is_open: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,6 +106,7 @@ struct CreatePageRequest {
     id: String,
     workspace_id: String,
     folder_id: Option<String>,
+    kind: FileKind,
     title: String,
     sort_order: i64,
     draft_doc: Value,
@@ -200,6 +212,7 @@ impl HttpSync {
             next_folders.insert(
                 folder.id.clone(),
                 SyncedFolderEntry {
+                    parent_id: folder.parent_id.clone(),
                     name: folder.name.clone(),
                     is_open: folder.is_open,
                     sort_order: folder.sort_order,
@@ -207,6 +220,7 @@ impl HttpSync {
             );
             folders.push(Folder {
                 id: folder.id,
+                parent_id: folder.parent_id,
                 name: folder.name,
                 is_open: folder.is_open,
                 sort_order: folder.sort_order,
@@ -238,6 +252,7 @@ impl HttpSync {
             pages.push(Page {
                 id: record.id,
                 folder_id: record.folder_id,
+                kind: record.kind,
                 title: record.title,
                 doc: record.draft_doc,
                 sort_order: record.sort_order,
@@ -256,11 +271,26 @@ impl HttpSync {
             .map(str::to_owned)
             .unwrap_or_else(|| pages[0].id.clone());
 
+        let active_view = local_fallback
+            .map(|d| d.active_view.clone())
+            .filter(|view| match view {
+                WorkspaceView::Directory { folder_id: None } => true,
+                WorkspaceView::Directory {
+                    folder_id: Some(fid),
+                } => folders.iter().any(|f| f.id == *fid),
+                WorkspaceView::File { page_id } => pages.iter().any(|p| p.id == *page_id),
+            })
+            .unwrap_or_else(|| WorkspaceView::File {
+                page_id: active_page_id.clone(),
+            });
+
         let data = WorkspaceData {
             workspace_id: self.workspace_id.clone(),
             folders,
             pages,
             active_page_id,
+            active_view,
+            directory_layout: local_fallback.map_or(DirectoryLayout::List, |d| d.directory_layout),
             theme: local_fallback.map_or(ThemeMode::Light, |d| d.theme),
             sidebar_open: local_fallback.map_or(true, |d| d.sidebar_open),
         };
@@ -286,10 +316,19 @@ impl HttpSync {
                 .http
                 .delete(&self.url(&format!("/api/folders/{folder_id}")))?;
             ensure_status(&resp, &[200, 204, 404])?;
-            state.folders.remove(&folder_id);
+            let deleted_parent = state
+                .folders
+                .remove(&folder_id)
+                .and_then(|entry| entry.parent_id)
+                .filter(|pid| pid != &folder_id);
+            for entry in state.folders.values_mut() {
+                if entry.parent_id.as_deref() == Some(folder_id.as_str()) {
+                    entry.parent_id = deleted_parent.clone();
+                }
+            }
             for entry in state.pages.values_mut() {
                 if entry.folder_id.as_deref() == Some(folder_id.as_str()) {
-                    entry.folder_id = None;
+                    entry.folder_id = deleted_parent.clone();
                 }
             }
         }
@@ -302,7 +341,9 @@ impl HttpSync {
         let ordered_ids: Vec<String> = snapshot.folders.iter().map(|f| f.id.clone()).collect();
         let target_orders = compute_minimal_sort_orders(&ordered_ids, &existing_orders);
 
-        for folder in &snapshot.folders {
+        // Create/update folders in parent-first topological order so nested child folders
+        // never fail foreign-key constraints on the server.
+        for folder in topological_folder_order(&snapshot.folders) {
             let safe_name = non_empty_folder_name(&folder.name);
             let target_sort = *target_orders.get(&folder.id).unwrap_or(&0);
             let synced_sort = match state.folders.get(&folder.id).cloned() {
@@ -312,18 +353,22 @@ impl HttpSync {
                         &CreateFolderRequest {
                             id: folder.id.clone(),
                             workspace_id: self.workspace_id.clone(),
+                            parent_id: folder.parent_id.clone(),
                             name: safe_name,
                         },
                     )?;
                     let created: FolderDto =
                         decode_json(&create_resp, &[200, 201], "invalid folder create")?;
 
-                    let needs_patch = !folder.is_open || created.sort_order != target_sort;
+                    let parent_differs = created.parent_id != folder.parent_id;
+                    let needs_patch =
+                        !folder.is_open || created.sort_order != target_sort || parent_differs;
                     if needs_patch {
                         let patch_resp = self.http.patch_json(
                             &self.url(&format!("/api/folders/{}", folder.id)),
                             &UpdateFolderRequest {
                                 name: None,
+                                parent_id: parent_differs.then(|| folder.parent_id.clone()),
                                 is_open: Some(folder.is_open),
                                 sort_order: Some(target_sort),
                             },
@@ -338,13 +383,16 @@ impl HttpSync {
                 }
                 Some(prev)
                     if prev.name != folder.name
+                        || prev.parent_id != folder.parent_id
                         || prev.is_open != folder.is_open
                         || prev.sort_order != target_sort =>
                 {
+                    let parent_changed = prev.parent_id != folder.parent_id;
                     let patch_resp = self.http.patch_json(
                         &self.url(&format!("/api/folders/{}", folder.id)),
                         &UpdateFolderRequest {
                             name: Some(safe_name),
+                            parent_id: parent_changed.then(|| folder.parent_id.clone()),
                             is_open: Some(folder.is_open),
                             sort_order: Some(target_sort),
                         },
@@ -359,6 +407,7 @@ impl HttpSync {
                 state.folders.insert(
                     folder.id.clone(),
                     SyncedFolderEntry {
+                        parent_id: folder.parent_id.clone(),
                         name: folder.name.clone(),
                         is_open: folder.is_open,
                         sort_order,
@@ -472,6 +521,7 @@ impl HttpSync {
                     id: page.id.clone(),
                     workspace_id: self.workspace_id.clone(),
                     folder_id: page.folder_id.clone(),
+                    kind: page.kind,
                     title: page.title.clone(),
                     sort_order: target_sort,
                     draft_doc: page.doc.clone(),
@@ -802,6 +852,40 @@ fn compute_order_between(prev: Option<i64>, next: Option<i64>) -> Option<i64> {
     }
 }
 
+fn topological_folder_order(folders: &[Folder]) -> Vec<&Folder> {
+    let by_id: HashMap<&str, &Folder> = folders.iter().map(|f| (f.id.as_str(), f)).collect();
+    let mut visited: HashSet<&str> = HashSet::with_capacity(folders.len());
+    let mut visiting: HashSet<&str> = HashSet::new();
+    let mut ordered: Vec<&Folder> = Vec::with_capacity(folders.len());
+
+    fn visit<'a>(
+        folder: &'a Folder,
+        by_id: &HashMap<&str, &'a Folder>,
+        visited: &mut HashSet<&'a str>,
+        visiting: &mut HashSet<&'a str>,
+        ordered: &mut Vec<&'a Folder>,
+    ) {
+        let id = folder.id.as_str();
+        if visited.contains(id) || !visiting.insert(id) {
+            return;
+        }
+        if let Some(parent_id) = folder.parent_id.as_deref()
+            && let Some(&parent) = by_id.get(parent_id)
+        {
+            visit(parent, by_id, visited, visiting, ordered);
+        }
+        visiting.remove(id);
+        if visited.insert(id) {
+            ordered.push(folder);
+        }
+    }
+
+    for folder in folders {
+        visit(folder, &by_id, &mut visited, &mut visiting, &mut ordered);
+    }
+    ordered
+}
+
 fn non_empty_folder_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -895,10 +979,19 @@ mod tests {
 
         if method == "POST" && path == "/api/folders" {
             let id = body["id"].as_str().unwrap_or("fld-new").to_owned();
+            let parent_id = body.get("parentId").cloned().unwrap_or(Value::Null);
+            if let Some(pid) = parent_id.as_str()
+                && !st.folders.contains_key(pid)
+            {
+                return (
+                    400,
+                    json!({ "error": format!("missing parent folder {pid}") }),
+                );
+            }
             let folder = json!({
                 "id": id,
                 "workspaceId": body["workspaceId"],
-                "parentId": Value::Null,
+                "parentId": parent_id,
                 "name": body["name"],
                 "sortOrder": 0,
                 "isOpen": true,
@@ -911,9 +1004,21 @@ mod tests {
         if method == "PATCH"
             && let Some(id) = path.strip_prefix("/api/folders/")
         {
+            if let Some(parent_val) = body.get("parentId")
+                && let Some(pid) = parent_val.as_str()
+                && !st.folders.contains_key(pid)
+            {
+                return (
+                    400,
+                    json!({ "error": format!("missing parent folder {pid}") }),
+                );
+            }
             if let Some(folder) = st.folders.get_mut(id) {
                 if let Some(name) = body.get("name") {
                     folder["name"] = name.clone();
+                }
+                if let Some(parent_id) = body.get("parentId") {
+                    folder["parentId"] = parent_id.clone();
                 }
                 if let Some(is_open) = body.get("isOpen") {
                     folder["isOpen"] = is_open.clone();
@@ -929,7 +1034,21 @@ mod tests {
         if method == "DELETE"
             && let Some(id) = path.strip_prefix("/api/folders/")
         {
-            st.folders.remove(id);
+            let deleted_parent = st
+                .folders
+                .remove(id)
+                .and_then(|f| f.get("parentId").cloned())
+                .unwrap_or(Value::Null);
+            for folder in st.folders.values_mut() {
+                if folder["parentId"].as_str() == Some(id) {
+                    folder["parentId"] = deleted_parent.clone();
+                }
+            }
+            for page in st.pages.values_mut() {
+                if page["folderId"].as_str() == Some(id) {
+                    page["folderId"] = deleted_parent.clone();
+                }
+            }
             return (200, json!({ "id": id, "deletedAt": "2026-01-01T00:00:00Z" }));
         }
 
@@ -939,6 +1058,7 @@ mod tests {
                 "id": id,
                 "workspaceId": body["workspaceId"],
                 "folderId": body["folderId"],
+                "kind": body.get("kind").cloned().unwrap_or(json!("note")),
                 "title": body.get("title").cloned().unwrap_or(json!("")),
                 "sortOrder": body.get("sortOrder").cloned().unwrap_or(json!(0)),
                 "draftVersion": 1,
@@ -1141,6 +1261,7 @@ mod tests {
         ws.pages.push(Page {
             id: "p2".into(),
             folder_id: None,
+            kind: FileKind::Note,
             title: "Second".into(),
             doc: empty_doc(),
             sort_order: 1024,
@@ -1251,6 +1372,119 @@ mod tests {
                     .any(|(m, p)| m == "DELETE" && p == &format!("/api/folders/{removed_folder_id}"))
             );
         }
+
+        drop(server);
+        if let Some(parent) = local_path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn http_sync_reconciles_nested_folders_topologically_reparents_on_delete_and_preserves_file_kind() {
+        let (server, server_state) = spawn_mock_api(MockServerState {
+            folders: HashMap::new(),
+            pages: HashMap::new(),
+            deleted_pages: HashMap::new(),
+            requests: Vec::new(),
+            force_conflict_on_page: None,
+        });
+
+        let local_path = temp_workspace_path("nested-folders");
+        let cfg = SyncConfig {
+            api_url: Some(server.base_url.clone()),
+            api_token: None,
+            workspace_id: "ws-nested".into(),
+        };
+        let sync = HttpSync::with_client_id(cfg, local_path.clone(), "native-nested".into());
+
+        // Intentionally place child folders BEFORE their parents to prove topological POST ordering.
+        let mut ws = WorkspaceData {
+            workspace_id: "ws-nested".into(),
+            folders: vec![
+                Folder {
+                    id: "fld-c".into(),
+                    parent_id: Some("fld-b".into()),
+                    name: "RFCs".into(),
+                    is_open: true,
+                    sort_order: 0,
+                },
+                Folder {
+                    id: "fld-b".into(),
+                    parent_id: Some("fld-a".into()),
+                    name: "Architecture".into(),
+                    is_open: true,
+                    sort_order: 1024,
+                },
+                Folder {
+                    id: "fld-a".into(),
+                    parent_id: None,
+                    name: "Engineering".into(),
+                    is_open: true,
+                    sort_order: 2048,
+                },
+            ],
+            pages: vec![Page {
+                id: "page-b".into(),
+                folder_id: Some("fld-b".into()),
+                kind: FileKind::Note,
+                title: "Design Note".into(),
+                doc: empty_doc(),
+                sort_order: 0,
+                draft_version: 1,
+                updated_at: now_millis(),
+            }],
+            active_page_id: "page-b".into(),
+            active_view: WorkspaceView::File {
+                page_id: "page-b".into(),
+            },
+            directory_layout: DirectoryLayout::List,
+            theme: ThemeMode::Light,
+            sidebar_open: true,
+        };
+
+        // 1. Initial sync creates fld-a -> fld-b -> fld-c without FK errors and persists page.kind
+        let outcome = sync.save(&ws, "page-b").unwrap();
+        assert!(matches!(outcome, SyncSaveOutcome::Synced { .. }));
+        {
+            let st = server_state.lock().unwrap();
+            assert_eq!(st.folders["fld-a"]["parentId"], Value::Null);
+            assert_eq!(st.folders["fld-b"]["parentId"], json!("fld-a"));
+            assert_eq!(st.folders["fld-c"]["parentId"], json!("fld-b"));
+            assert_eq!(st.pages["page-b"]["kind"], json!("note"));
+        }
+
+        // 2. Move fld-c back to root (parentId: null) and verify server receives explicit null
+        assert!(ws.move_folder("fld-c", None));
+        let _ = sync.save(&ws, "page-b").unwrap();
+        {
+            let st = server_state.lock().unwrap();
+            assert_eq!(st.folders["fld-c"]["parentId"], Value::Null);
+        }
+
+        // 3. Move fld-c back under fld-b, then delete fld-b -> child folder fld-c & page-b reparent to fld-a
+        assert!(ws.move_folder("fld-c", Some("fld-b".into())));
+        let _ = sync.save(&ws, "page-b").unwrap();
+        assert!(ws.delete_folder("fld-b"));
+        let _ = sync.save(&ws, "page-b").unwrap();
+        {
+            let st = server_state.lock().unwrap();
+            assert!(!st.folders.contains_key("fld-b"));
+            assert_eq!(st.folders["fld-c"]["parentId"], json!("fld-a"));
+            assert_eq!(st.pages["page-b"]["folderId"], json!("fld-a"));
+        }
+
+        // 4. Reload from remote preserves nested parent_id and page.kind
+        let reloaded = sync.force_reload().unwrap().expect("remote workspace present");
+        assert_eq!(
+            reloaded
+                .folders
+                .iter()
+                .find(|f| f.id == "fld-c")
+                .unwrap()
+                .parent_id,
+            Some("fld-a".into())
+        );
+        assert_eq!(reloaded.pages[0].kind, FileKind::Note);
 
         drop(server);
         if let Some(parent) = local_path.parent() {

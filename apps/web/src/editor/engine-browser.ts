@@ -329,28 +329,29 @@ export const editorEngineBrowserLayer = Layer.effect(
             },
           })
 
-          const listeners = new AbortController()
-          const signal = listeners.signal
-
-          view.dom.addEventListener("pointermove", onPointerMove, { signal })
-          view.dom.addEventListener("pointerdown", onPointerDown, { signal })
-          view.dom.addEventListener("click", onLinkClick, { signal })
-          view.dom.addEventListener("auxclick", onLinkAuxClick, { signal })
-          view.dom.addEventListener("keydown", onEditorKeyDown, { signal })
-          view.dom.addEventListener("paste", onPaste, { signal })
-          hoverRoot.addEventListener("mouseleave", onMouseLeave, { signal })
-          hoverRoot.addEventListener("focusin", onFocusIn, { signal })
-          hoverRoot.addEventListener("focusout", onFocusOut, { signal })
-          window.addEventListener("pointerup", onPointerRelease, { signal })
-          window.addEventListener("pointercancel", onPointerRelease, { signal })
+          const listenerCleanups = [
+            bindElementListener(view.dom, "pointermove", onPointerMove),
+            bindElementListener(view.dom, "pointerdown", onPointerDown),
+            bindElementListener(view.dom, "click", onLinkClick),
+            bindElementListener(view.dom, "auxclick", onLinkAuxClick),
+            bindElementListener(view.dom, "keydown", onEditorKeyDown),
+            bindElementListener(view.dom, "paste", onPaste),
+            bindElementListener(hoverRoot, "mouseleave", onMouseLeave),
+            bindElementListener(hoverRoot, "focusin", onFocusIn),
+            bindElementListener(hoverRoot, "focusout", onFocusOut),
+            bindWindowListener("pointerup", onPointerRelease),
+            bindWindowListener("pointercancel", onPointerRelease),
+          ]
 
           yield* Ref.set(viewRef, Option.some(view))
 
-          return { view, listeners, cleanupDragDrop }
+          return { view, listenerCleanups, cleanupDragDrop }
         }),
         (resource) =>
           Effect.gen(function* () {
-            resource.listeners.abort()
+            resource.listenerCleanups.forEach((cleanup) => {
+              cleanup()
+            })
             resource.cleanupDragDrop()
             yield* Ref.set(viewRef, Option.none())
             yield* Ref.set(containerRef, Option.none())
@@ -674,6 +675,29 @@ function isCoarsePointer(): boolean {
     Predicate.isFunction(window.matchMedia) &&
     window.matchMedia("(pointer: coarse)").matches
   )
+}
+
+function bindElementListener<K extends keyof HTMLElementEventMap>(
+  target: HTMLElement,
+  type: K,
+  listener: (event: HTMLElementEventMap[K]) => void,
+): () => void {
+  target.addEventListener(type, listener)
+
+  return () => {
+    target.removeEventListener(type, listener)
+  }
+}
+
+function bindWindowListener<K extends keyof WindowEventMap>(
+  type: K,
+  listener: (event: WindowEventMap[K]) => void,
+): () => void {
+  window.addEventListener(type, listener)
+
+  return () => {
+    window.removeEventListener(type, listener)
+  }
 }
 
 function replaceImageSrc(state: EditorState, currentSrc: string, nextSrc: string): EditorState | null {

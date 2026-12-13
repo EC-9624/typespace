@@ -3,28 +3,50 @@ import { Effect } from "effect"
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { Folder, FolderId, Page, PageId, TypespaceDoc } from "@typespace/shared/domain/document"
+import { defaultFileKind } from "@typespace/shared/domain/file-kinds"
+import { type BreadcrumbSegment, getBreadcrumbSegments } from "@typespace/shared/domain/filesystem"
+import { directoryView, fileView } from "@typespace/shared/domain/views"
 import { type ConnectionStatus, Header, HeaderEvents, type SaveStatus } from "./header.ts"
 
-const testFolder = Folder.make({ id: FolderId.make("fld-1"), name: "Notes", isOpen: true })
+const projectsFolder = Folder.make({
+  id: FolderId.make("fld-projects"),
+  parentId: null,
+  name: "Projects",
+  isOpen: true,
+})
 
-const testPage = Page.make({
-  id: PageId.make("page-1"),
-  folderId: testFolder.id,
-  title: "Quiet Tools",
+const specsFolder = Folder.make({
+  id: FolderId.make("fld-specs"),
+  parentId: projectsFolder.id,
+  name: "Specs",
+  isOpen: true,
+})
+
+const briefPage = Page.make({
+  id: PageId.make("page-brief"),
+  folderId: specsFolder.id,
+  kind: defaultFileKind,
+  title: "Brief",
   doc: TypespaceDoc.make({
     type: "doc",
     content: [{ type: "paragraph", content: [{ type: "text", text: "Memo note." }] }],
   }),
 })
 
+const nestedFileBreadcrumbs = getBreadcrumbSegments(
+  [projectsFolder, specsFolder],
+  fileView(briefPage.id),
+  [briefPage],
+)
+
 function makeHeaderScene(options?: {
+  readonly breadcrumbs?: ReadonlyArray<BreadcrumbSegment>
   readonly sidebarOpen?: boolean
   readonly saveStatus?: SaveStatus
   readonly connectionStatus?: ConnectionStatus
 }) {
   return HtmlScene.make(Header, {
-    page: testPage,
-    folders: [testFolder],
+    breadcrumbs: [...(options?.breadcrumbs ?? nestedFileBreadcrumbs)],
     scrolled: true,
     sidebarOpen: options?.sidebarOpen ?? true,
     saveStatus: options?.saveStatus ?? "idle",
@@ -44,6 +66,42 @@ describe("Header", () => {
         .toBeAbsent()
         .click(HtmlLocator.role("button", { name: "Hide sidebar" }))
         .emitted(HeaderEvents.ToggledSidebar())
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("renders full clickable ancestor breadcrumbs for nested files and emits SelectedDirectory", () =>
+    Effect.gen(function* () {
+      const scene = yield* makeHeaderScene({ breadcrumbs: nestedFileBreadcrumbs })
+
+      scene
+        .expect(Locator.text("Brief"))
+        .toHaveAttribute("aria-current", "page")
+        .click(HtmlLocator.role("button", { name: "Specs" }))
+        .emitted(HeaderEvents.SelectedDirectory({ folderId: specsFolder.id }))
+        .click(HtmlLocator.role("button", { name: "Projects" }))
+        .emitted(HeaderEvents.SelectedDirectory({ folderId: projectsFolder.id }))
+        .click(HtmlLocator.role("button", { name: "Workspace" }))
+        .emitted(HeaderEvents.SelectedDirectory({ folderId: null }))
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("marks the active directory as current page while keeping parent segments clickable", () =>
+    Effect.gen(function* () {
+      const dirBreadcrumbs = getBreadcrumbSegments(
+        [projectsFolder, specsFolder],
+        directoryView(specsFolder.id),
+        [briefPage],
+      )
+
+      const scene = yield* makeHeaderScene({ breadcrumbs: dirBreadcrumbs })
+
+      scene
+        .expect(Locator.text("Specs"))
+        .toHaveAttribute("aria-current", "page")
+        .expect(HtmlLocator.role("button", { name: "Specs" }))
+        .toBeAbsent()
+        .click(HtmlLocator.role("button", { name: "Projects" }))
+        .emitted(HeaderEvents.SelectedDirectory({ folderId: projectsFolder.id }))
     }).pipe(Effect.scoped),
   )
 

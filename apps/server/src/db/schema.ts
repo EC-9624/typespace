@@ -8,6 +8,7 @@ import {
   text,
 } from "drizzle-orm/sqlite-core"
 import type { TypespaceDoc } from "@typespace/shared/domain/document"
+import type { FileKind } from "@typespace/shared/domain/file-kinds"
 
 const users = sqliteTable("users", {
   id: text().primaryKey(),
@@ -90,6 +91,7 @@ export const pages = sqliteTable(
       .notNull()
       .references(() => workspaces.id, { onDelete: "cascade" }),
     folder_id: text().references(() => folders.id, { onDelete: "set null" }),
+    kind: text().$type<FileKind>().notNull().default("note"),
     title: text().notNull().default(""),
     sort_order: integer().notNull().default(0),
     draft_doc: text({ mode: "json" }).$type<TypespaceDoc>().notNull(),

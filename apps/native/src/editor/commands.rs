@@ -1,12 +1,46 @@
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use prosemirror_rs::model::{Fragment, MarkSet, Node, Schema, Slice};
 use prosemirror_rs::transform::{AttrStep, MarkOrType, Step, Transform};
 use prosemirror_rs::{EditorState, History, Selection, commands};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::editor::blocks::{MarkKind, block_plain_text, block_text_before};
-use typespace_ui::{byte_to_utf16, step_offset, utf16_to_byte};
+use typespace_ui::{Icon, byte_to_utf16, step_offset, utf16_to_byte};
+
+const BLOCK_REGISTRY_JSON: &str = include_str!("../../../../contracts/block-registry.json");
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeBlockRegistry {
+    blocks: Vec<BlockDescriptor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockDescriptor {
+    pub id: String,
+    pub node_type: String,
+    pub label: String,
+    pub short_label: String,
+    pub description: String,
+    pub icon: String,
+    pub keywords: Vec<String>,
+    pub shortcut_hint: String,
+    pub turn_into: bool,
+}
+
+fn block_registry_entries() -> &'static [BlockDescriptor] {
+    static REGISTRY: OnceLock<RuntimeBlockRegistry> = OnceLock::new();
+    &REGISTRY
+        .get_or_init(|| {
+            serde_json::from_str(BLOCK_REGISTRY_JSON)
+                .expect("valid contracts/block-registry.json")
+        })
+        .blocks
+}
 
 /// Slash command target kinds available in the `/` block picker and `Turn into` menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,31 +79,60 @@ impl SlashBlockOption {
         Self::CodeBlock,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub const fn id(self) -> &'static str {
         match self {
-            Self::Paragraph => "Paragraph",
-            Self::Heading1 => "Heading 1",
-            Self::Heading2 => "Heading 2",
-            Self::Checklist => "Checklist",
-            Self::Callout => "Callout",
-            Self::Quote => "Quote",
-            Self::CodeBlock => "Code Block",
-            Self::Divider => "Divider",
-            Self::Image => "Image",
+            Self::Paragraph => "paragraph",
+            Self::Heading1 => "heading1",
+            Self::Heading2 => "heading2",
+            Self::Checklist => "checklist_item",
+            Self::Callout => "callout",
+            Self::Quote => "blockquote",
+            Self::CodeBlock => "code_block",
+            Self::Divider => "horizontal_rule",
+            Self::Image => "image_block",
         }
     }
 
+    pub fn descriptor(self) -> &'static BlockDescriptor {
+        let id = self.id();
+        block_registry_entries()
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap_or_else(|| panic!("missing block descriptor '{id}' in block-registry.json"))
+    }
+
+    pub fn node_type(self) -> &'static str {
+        &self.descriptor().node_type
+    }
+
+    pub fn label(self) -> &'static str {
+        &self.descriptor().label
+    }
+
+    pub fn short_label(self) -> &'static str {
+        &self.descriptor().short_label
+    }
+
     pub fn shortcut(self) -> &'static str {
-        match self {
-            Self::Paragraph => "Text",
-            Self::Heading1 => "#",
-            Self::Heading2 => "##",
-            Self::Checklist => "[]",
-            Self::Callout => "Note",
-            Self::Quote => ">",
-            Self::CodeBlock => "```",
-            Self::Divider => "---",
-            Self::Image => "File",
+        &self.descriptor().shortcut_hint
+    }
+
+    pub fn supports_turn_into(self) -> bool {
+        self.descriptor().turn_into
+    }
+
+    pub fn icon(self) -> Icon {
+        match self.descriptor().icon.as_str() {
+            "paragraph" => Icon::Paragraph,
+            "heading1" => Icon::Heading1,
+            "heading2" => Icon::Heading2,
+            "checklist" => Icon::Checklist,
+            "callout" => Icon::Callout,
+            "blockquote" => Icon::Blockquote,
+            "code" => Icon::Code,
+            "divider" => Icon::Divider,
+            "image" => Icon::Image,
+            other => panic!("unknown block icon '{other}' in contracts/block-registry.json"),
         }
     }
 
@@ -78,35 +141,31 @@ impl SlashBlockOption {
         if q.is_empty() {
             return true;
         }
-        let haystack = match self {
-            Self::Paragraph => "paragraph text body normal",
-            Self::Heading1 => "heading 1 h1 title section",
-            Self::Heading2 => "heading 2 h2 subtitle",
-            Self::Checklist => "checklist todo task checkbox []",
-            Self::Callout => "callout note tip box info",
-            Self::Quote => "quote blockquote pullquote >",
-            Self::CodeBlock => "code block snippet pre ```",
-            Self::Divider => "divider rule hr line ---",
-            Self::Image => "image photo picture screenshot media",
-        };
-        haystack.contains(&q)
+        let desc = self.descriptor();
+        desc.label.to_lowercase().contains(&q)
+            || desc.short_label.to_lowercase().contains(&q)
+            || desc.description.to_lowercase().contains(&q)
+            || desc.id.to_lowercase().contains(&q)
+            || desc
+                .keywords
+                .iter()
+                .any(|kw| kw.to_lowercase().contains(&q))
     }
 
     fn textblock_spec(self, state: &EditorState) -> Option<(&'static str, Option<Value>)> {
+        let node_type = self.node_type();
         match self {
-            Self::Paragraph => Some(("paragraph", None)),
+            Self::Paragraph | Self::Callout | Self::Quote => Some((node_type, None)),
             Self::Heading1 => Some((
-                "heading",
+                node_type,
                 Some(json!({ "id": next_heading_id(state), "level": 1 })),
             )),
             Self::Heading2 => Some((
-                "heading",
+                node_type,
                 Some(json!({ "id": next_heading_id(state), "level": 2 })),
             )),
-            Self::Checklist => Some(("checklist_item", Some(json!({ "checked": false })))),
-            Self::Callout => Some(("callout", None)),
-            Self::Quote => Some(("blockquote", None)),
-            Self::CodeBlock => Some(("code_block", Some(json!({ "language": "Rust" })))),
+            Self::Checklist => Some((node_type, Some(json!({ "checked": false })))),
+            Self::CodeBlock => Some((node_type, Some(json!({ "language": "Rust" })))),
             Self::Divider | Self::Image => None,
         }
     }
@@ -666,6 +725,9 @@ pub fn apply_convert_block_at(
     block_index: usize,
     option: SlashBlockOption,
 ) -> bool {
+    if !option.supports_turn_into() {
+        return false;
+    }
     let Some((block_pos, node)) = block_pos_and_node(state.doc(), block_index) else {
         return false;
     };
@@ -1147,5 +1209,68 @@ mod tests {
         );
         assert!(apply_delete_block_at(&mut state, &mut history, 1));
         assert_eq!(state.doc().child(1).unwrap().type_name(), "paragraph");
+    }
+
+    #[test]
+    fn slash_block_options_match_block_registry_contract() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ContractBlockRegistry {
+            version: u32,
+            blocks: Vec<ContractBlockEntry>,
+            turn_into_ids: Vec<String>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ContractBlockEntry {
+            id: String,
+            node_type: String,
+            label: String,
+            short_label: String,
+            icon: String,
+            shortcut_hint: String,
+            turn_into: bool,
+        }
+
+        let contract: ContractBlockRegistry =
+            serde_json::from_str(BLOCK_REGISTRY_JSON).expect("valid block-registry.json");
+        assert_eq!(contract.version, 1);
+        assert_eq!(SlashBlockOption::ALL.len(), contract.blocks.len());
+
+        for (&option, expected) in SlashBlockOption::ALL.iter().zip(&contract.blocks) {
+            assert_eq!(option.id(), expected.id);
+            assert_eq!(option.node_type(), expected.node_type);
+            assert_eq!(option.label(), expected.label);
+            assert_eq!(option.short_label(), expected.short_label);
+            assert_eq!(option.shortcut(), expected.shortcut_hint);
+            assert_eq!(option.supports_turn_into(), expected.turn_into);
+            assert_eq!(option.descriptor().icon, expected.icon);
+
+            let expected_icon = match expected.icon.as_str() {
+                "paragraph" => Icon::Paragraph,
+                "heading1" => Icon::Heading1,
+                "heading2" => Icon::Heading2,
+                "checklist" => Icon::Checklist,
+                "callout" => Icon::Callout,
+                "blockquote" => Icon::Blockquote,
+                "code" => Icon::Code,
+                "divider" => Icon::Divider,
+                "image" => Icon::Image,
+                other => panic!("unexpected icon '{other}' in block-registry.json"),
+            };
+            assert_eq!(option.icon(), expected_icon);
+        }
+
+        let turn_into_ids: Vec<&str> = SlashBlockOption::TURN_INTO
+            .iter()
+            .map(|opt| opt.id())
+            .collect();
+        let expected_turn_into: Vec<&str> = contract
+            .turn_into_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(turn_into_ids, expected_turn_into);
     }
 }

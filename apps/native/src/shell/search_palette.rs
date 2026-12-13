@@ -2,6 +2,7 @@ use gpui::{prelude::*, *};
 
 use crate::schema::plain_text_from_doc;
 use crate::shell::AppShell;
+use crate::workspace::WorkspaceView;
 use typespace_ui::theme_tokens::RADIUS_MD;
 use typespace_ui::{Icon, TextInput, ThemePalette, icon, modal_shell};
 
@@ -10,6 +11,7 @@ pub enum PaletteRow {
     OpenPage {
         page_id: String,
         title: String,
+        icon: Icon,
         folder: Option<String>,
         snippet: String,
         is_current: bool,
@@ -31,10 +33,7 @@ pub fn build_palette_rows(shell: &AppShell, query: &str) -> Vec<PaletteRow> {
         if !needle.is_empty() && title_lower == needle {
             exact_match = true;
         }
-        let folder = shell
-            .data
-            .folder_name(page.folder_id.as_deref())
-            .map(str::to_owned);
+        let folder = shell.data.folder_path_label(page.folder_id.as_deref());
         let body = plain_text_from_doc(&page.doc);
         let matches = needle.is_empty()
             || title_lower.contains(&needle)
@@ -48,9 +47,13 @@ pub fn build_palette_rows(shell: &AppShell, query: &str) -> Vec<PaletteRow> {
             rows.push(PaletteRow::OpenPage {
                 page_id: page.id.clone(),
                 title,
+                icon: page.kind.descriptor().icon,
                 folder,
                 snippet,
-                is_current: page.id == shell.data.active_page_id,
+                is_current: matches!(
+                    &shell.data.active_view,
+                    WorkspaceView::File { page_id } if page_id == &page.id
+                ),
             });
         }
     }
@@ -98,6 +101,7 @@ pub fn render_search_palette(
                 PaletteRow::OpenPage {
                     page_id,
                     title,
+                    icon: file_icon,
                     folder,
                     snippet,
                     is_current,
@@ -122,7 +126,7 @@ pub fn render_search_palette(
                         this.close_search_palette(window, cx);
                         this.select_page(&pid, window, cx);
                     }))
-                    .child(icon(Icon::File, px(14.), palette.ink_muted))
+                    .child(icon(*file_icon, px(14.), palette.ink_muted))
                     .child(
                         div()
                             .flex_1()

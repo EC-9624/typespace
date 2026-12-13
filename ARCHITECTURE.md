@@ -53,9 +53,9 @@ flowchart TB
 ## 2. Database Schema (SQLite via `bun:sqlite` + Drizzle)
 
 ### Design Decisions Baked Into the Schema
-1. **Soft Deletes (`deleted_at`)**: Supports our minimalist **Undo Toast** (`POST /api/pages/:id/restore`) and safe folder deletion (moves pages to root).
+1. **Soft Deletes (`deleted_at`) & Nested Reparenting**: Supports our minimalist **Undo Toast** (`POST /api/pages/:id/restore`) and safe nested folder deletion (atomically reparents both direct child folders and direct child pages to the deleted folder's `parent_id`, with cycle protection via `canMoveFolderInto`).
 2. **Optimistic Concurrency Control (`draft_version`)**: Every autosave sends `expectedVersion`. SQLite enforces `WHERE id = $1 AND draft_version = $2` so two open browser tabs never silently clobber each other.
-3. **Canonical ProseMirror JSON + Plain-Text Projection**: Storing strict ProseMirror JSON (validated by `TypespaceDoc`) prevents XSS, decouples visual restyling from stored content, and keeps `plain_text` synced for search and Markdown copy.
+3. **Extensible File Kinds (`kind`) + Canonical ProseMirror JSON + Plain-Text Projection**: `pages.kind` (`'note'` default via migration `003_file_kind.sql`) prepares the workspace for future non-prose file types (`canvas`, `database`) while storing strict ProseMirror JSON (`TypespaceDoc`) and `plain_text` for search and Markdown copy.
 
 ### Entity-Relationship Diagram
 
@@ -98,6 +98,7 @@ erDiagram
       text id PK
       text workspace_id FK
       text folder_id FK "nullable (root note)"
+      text kind "file kind ('note' default)"
       text title
       integer sort_order "sidebar display order"
       text draft_doc "ProseMirror JSON AST"
@@ -131,18 +132,18 @@ erDiagram
 
 ## 3. Effect `HttpApi` Contract & Live SSE Stream (Shared Schema, Zero Drift)
 
-Because Effect 4.2 ships schema-first `HttpApi`, the backend route definitions automatically generate the frontend `HttpApiClient` and deterministic cross-client contract artifacts (`contracts/openapi.json`, `contracts/prosemirror-schema.json`, `contracts/design-tokens.json`, `packages/ui/src/styles/tokens.css`, and `crates/typespace-ui/src/{theme_tokens,icons_generated}.rs`, regenerated with `bun run contracts:generate` and enforced in CI via `bun run contracts:check`). Behavioral parity across TypeScript and Rust (Markdown export, plain-text extraction, and seed workspace IDs/folders) is locked down by `contracts/parity-fixtures.json` and asserted in both Vitest (`packages/shared/src/domain/parity.test.ts`) and Cargo tests (`apps/native/src/schema.rs`). If a field changes in a request or response `Schema`, TypeScript compilation and contract checks catch drift immediately.
+Because Effect 4.2 ships schema-first `HttpApi`, the backend route definitions automatically generate the frontend `HttpApiClient` and deterministic cross-client contract artifacts (`contracts/openapi.json`, `contracts/prosemirror-schema.json`, `contracts/design-tokens.json`, `contracts/block-registry.json`, `packages/ui/src/styles/tokens.css`, and `crates/typespace-ui/src/{theme_tokens,icons_generated}.rs`, regenerated with `bun run contracts:generate` and enforced in CI via `bun run contracts:check`). Behavioral parity across TypeScript and Rust (Markdown export, plain-text extraction, seed workspace, and nested `filesystemTree` invariants) is locked down by `contracts/parity-fixtures.json` and asserted in both Vitest (`packages/shared/src/domain/parity.test.ts`) and Cargo tests (`apps/native/src/schema.rs`). If a field changes in a request or response `Schema`, TypeScript compilation and contract checks catch drift immediately.
 
 | Endpoint | Request / Behavior | Response / Typed Errors |
 | :--- | :--- | :--- |
 | `GET /api/workspaces/:wsId/tree` | Loads folders + lightweight page metadata (omits `draft_doc` JSON for fast initial paint) | `{ folders, pages }` |
 | `GET /api/workspaces/:wsId/events` | Server-Sent Events (SSE) stream protected by optional Bearer auth; emits `event: connected`, `event: workspace_change` (`WorkspaceChangeEvent` JSON), and periodic `: keepalive` comments (25s) | `text/event-stream; charset=utf-8` |
 | `GET /api/pages/:id` | Loads full page including `draft_doc` & `draft_version` | `PageRecord` \| `PageNotFoundError` |
-| `POST /api/pages` | Creates new page in optional `folderId` (attaches optional `x-typespace-client-id`) | `PageRecord` |
+| `POST /api/pages` | Creates new page in optional `folderId` with optional `kind` (defaults to `"note"`; attaches optional `x-typespace-client-id`) | `PageRecord` |
 | `PATCH /api/pages/:id` | Debounced autosave (`expectedVersion`, optional `folderId`, `title`, `sortOrder`, `draftDoc`) | `{ id, draftVersion, updatedAt }` \| `VersionConflictError (409)` |
 | `DELETE /api/pages/:id` | Sets `deleted_at = NOW()` (soft delete) | `{ id, deletedAt }` |
 | `POST /api/pages/:id/restore` | Clears `deleted_at` (powers Undo Toast) | `PageMeta` |
-| `POST /api/folders` / `PATCH` / `DELETE` | Create, rename, toggle open, reorder, or delete folder (deleting a folder atomically sets `pages.folder_id = NULL` inside a SQL transaction) | `FolderRecord` \| `FolderNotFoundError` |
+| `POST /api/folders` / `PATCH` / `DELETE` | Create nested folder (`parentId`), rename, toggle open, reorder, move (`parentId`, cycle-guarded), or delete folder (deleting a folder atomically reparents direct child folders & pages to the deleted folder's `parent_id`) | `FolderRecord` \| `FolderNotFoundError` |
 | `POST /api/media/presign` | Validates MIME (`image/jpeg, png, webp, avif, gif`) & `byteSize <= 10MB`, inserts asset, returns upload/public URL | `{ assetId, storageKey, uploadUrl, publicUrl }` \| `InvalidMediaError` |
 | `PUT /api/media/upload/:id` | Validates image magic bytes & size, writes binary object | `204 No Content` |
 | `POST /api/media/:id/confirm` | Verifies uploaded payload exists, marks `ready` (unconfirmed assets are rejected by `GET /media/*` and swept by orphan cleanup) | `MediaAssetRecord` \| `InvalidMediaError` |
@@ -226,7 +227,8 @@ typespace/
 │   ├── openapi.json                  # OpenAPI 3.1 spec from TypespaceApi
 │   ├── prosemirror-schema.json       # Canonical ProseMirror node/mark spec (shared by web & native)
 │   ├── design-tokens.json            # Canonical Warm Alabaster / Soft Obsidian tokens
-│   └── parity-fixtures.json          # Deterministic Markdown/plain-text/seed fixtures verified in TS & Rust
+│   ├── block-registry.json           # Canonical editor block descriptors (slash & turn-into menus)
+│   └── parity-fixtures.json          # Deterministic Markdown/plain-text/seed/filesystemTree fixtures verified in TS & Rust
 ├── scripts/
 │   └── generate-contracts.ts         # Generator & drift checker (contracts:generate / contracts:check)
 ├── packages/
@@ -235,7 +237,11 @@ typespace/
 │   │   └── src/
 │   │       ├── design/tokens.ts      # Canonical design tokens source of truth
 │   │       ├── domain/
-│   │       │   ├── document.ts       # TypespaceDoc, Block schemas, seed notes/folders
+│   │       │   ├── document.ts       # TypespaceDoc, Block schemas, Folder (parentId), Page (kind), seeds
+│   │       │   ├── file-kinds.ts     # Extensible FileKind & FILE_TYPE_REGISTRY ('note' -> future canvas/database)
+│   │       │   ├── views.ts          # Extensible WorkspaceView (Directory | File) & DirectoryLayout (list | grid)
+│   │       │   ├── filesystem.ts     # Recursive ancestors, breadcrumbs, cycle-safe moves, delete reparenting, tree flatten
+│   │       │   ├── block-registry.ts # Declarative BLOCK_REGISTRY & filterBlockRegistry
 │   │       │   ├── prosemirror-spec.ts # Canonical framework-agnostic ProseMirror node & mark spec
 │   │       │   ├── workspace.ts      # WorkspaceSyncService & domain errors
 │   │       │   ├── export.ts         # Pure TypespaceDoc -> Markdown exporter
@@ -270,7 +276,7 @@ typespace/
     │       ├── workspace.rs          # Pure WorkspaceData, onboarding seeds & atomic JSON persistence
     │       ├── sync/                 # LocalSync, HttpSync, HTTP/1.1 transport, MediaClient, SSE events
     │       ├── editor/               # ProseEditor, commands, overlays, image_view, media
-    │       └── shell/                # App shell, sidebar (with drag-and-drop), header, Cmd+K search palette
+    │       └── shell/                # App shell, recursive sidebar, List/Grid directory_view, clickable header breadcrumbs, search palette
     ├── web/                          # @typespace/web — Vite + effect/ui + Vanilla ProseMirror SPA
     │   ├── package.json
     │   ├── index.html
@@ -294,9 +300,10 @@ typespace/
     │       │   └── engine-headless.ts # Deterministic headless testLayer engine
     │       └── ui/                   # Pure effect/ui + effect/ui/html Features (consuming @typespace/ui)
     │           ├── mount/            # editor-mount.ts, a11y-mount.ts, theme-mount.ts DOM bridges
+    │           ├── views/            # Extensible view-registry.ts (FILE_RENDERER_REGISTRY) & List/Grid directory-view.ts
     │           ├── features/         # Stateful Html.component features
-    │           │   ├── sidebar/      # sidebar.ts, sidebar-view.ts (Folders, Drag-to-Reorder, ContextMenu, Theme)
-    │           │   ├── header/       # Scroll-reactive bar, Breadcrumb, collapsed Search fallback, transient save status
+    │           │   ├── sidebar/      # sidebar.ts, sidebar-view.ts (Recursive tree, split folder click, nested DnD, ContextMenu, Theme)
+    │           │   ├── header/       # Scroll-reactive bar, clickable full-path Breadcrumbs, collapsed Search fallback, transient save status
     │           │   ├── editor-overlays/ # Selection Bubble, Slash Picker, Block Gutter & Action Menu
     │           │   ├── search-palette/ # Workspace quick search palette (Cmd+K)
     │           │   └── undo-toast/   # Timed undo notification toast
@@ -309,7 +316,7 @@ typespace/
             ├── db/
             │   ├── client.ts         # bun:sqlite + Drizzle client layer (WAL, busy_timeout, user_version migrations)
             │   ├── schema.ts         # Drizzle sqliteTable schema (snake_case)
-            │   └── migrations/       # 001_init.sql, 002_page_sort_order.sql
+            │   └── migrations/       # 001_init.sql, 002_page_sort_order.sql, 003_file_kind.sql
             ├── features/             # Vertical feature slices
             │   ├── workspaces/       # handler.ts, events-service.ts (PubSub), events-routes.ts (SSE)
             │   ├── pages/handler.ts

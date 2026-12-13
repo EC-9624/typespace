@@ -26,6 +26,7 @@ export const pageMetaColumns = {
   id: pages.id,
   workspace_id: pages.workspace_id,
   folder_id: pages.folder_id,
+  kind: pages.kind,
   title: pages.title,
   sort_order: pages.sort_order,
   draft_version: pages.draft_version,
@@ -39,6 +40,7 @@ export function toPageMeta(row: PageMetaRow): PageMeta {
     id: PageId.make(row.id),
     workspaceId: WorkspaceId.make(row.workspace_id),
     folderId: row.folder_id ? FolderId.make(row.folder_id) : null,
+    kind: row.kind,
     title: row.title,
     sortOrder: row.sort_order,
     draftVersion: row.draft_version,
@@ -97,6 +99,7 @@ export function createDrizzlePagesRepo(db: TypespaceDb) {
         const rowValues = {
           workspace_id: input.workspaceId,
           folder_id: input.folderId,
+          kind: normalized.kind,
           title: normalized.title,
           sort_order: sortOrder,
           draft_doc: normalized.doc,

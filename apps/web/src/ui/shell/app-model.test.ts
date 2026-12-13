@@ -8,14 +8,18 @@ import {
   seedFolders,
   seedPages,
 } from "@typespace/shared/domain/document"
-import { PageVersionEntry } from "@typespace/shared/domain/workspace"
+import { defaultFileKind } from "@typespace/shared/domain/file-kinds"
+import { directoryView, fileView, rootDirectoryView } from "@typespace/shared/domain/views"
+import { PageVersionEntry, WorkspaceSnapshot } from "@typespace/shared/domain/workspace"
 import {
   buildInitialModel,
   findActivePage,
   findPageById,
+  moveFolderToParent,
   rebuildPage,
   reorderFolderInList,
   reorderPageInList,
+  resolveActiveView,
   snapshotOf,
   updatePageInList,
   versionOfPage,
@@ -26,6 +30,7 @@ function makePage(id: string, title = "Sample", folderId: FolderId | null = null
   return Page.make({
     id: PageId.make(id),
     folderId,
+    kind: defaultFileKind,
     title,
     doc: TypespaceDoc.make({
       type: "doc",
@@ -35,7 +40,7 @@ function makePage(id: string, title = "Sample", folderId: FolderId | null = null
 }
 
 describe("buildInitialModel", () => {
-  it("initializes light mode, seed pages/folders, version 1 entries, and active page", () => {
+  it("initializes light mode, seed pages/folders, active File view, and list layout", () => {
     const model = buildInitialModel()
 
     expect(model.theme).toBe("light")
@@ -44,10 +49,14 @@ describe("buildInitialModel", () => {
       folderCount: model.folders.length,
       versions: model.pageVersions.map((entry) => entry.version),
       activePageId: model.activePageId,
+      activeView: model.activeView,
+      directoryLayout: model.directoryLayout,
     }).toEqual({
       folderCount: seedFolders.length,
       versions: seedPages.map(() => 1),
       activePageId: seedPages[0]?.id,
+      activeView: fileView(seedPages[0]!.id),
+      directoryLayout: "list",
     })
   })
 })
@@ -112,18 +121,88 @@ describe("findActivePage", () => {
 })
 
 describe("snapshotOf", () => {
-  it("extracts workspace persistence fields from AppModel", () => {
+  it("extracts workspace persistence fields including activeView and directoryLayout", () => {
     const model = buildInitialModel()
-    const snapshot = snapshotOf({ ...model, theme: "dark" })
+
+    const snapshot = snapshotOf({
+      ...model,
+      theme: "dark",
+      activeView: rootDirectoryView(),
+      directoryLayout: "grid",
+    })
 
     expect({
       theme: snapshot.theme,
       activePageId: snapshot.activePageId,
+      activeView: snapshot.activeView,
+      directoryLayout: snapshot.directoryLayout,
       pagesLen: snapshot.pages.length,
     }).toEqual({
       theme: "dark",
       activePageId: model.activePageId,
+      activeView: rootDirectoryView(),
+      directoryLayout: "grid",
       pagesLen: model.pages.length,
+    })
+  })
+})
+
+describe("resolveActiveView", () => {
+  it("defaults to fileView(fallbackPageId) when snapshot omits activeView", () => {
+    const pageA = makePage("page-a", "Alpha")
+
+    const snapshot = WorkspaceSnapshot.make({
+      theme: "light",
+      folders: [],
+      pages: [pageA],
+      activePageId: pageA.id,
+    })
+
+    expect(resolveActiveView(snapshot, [], [pageA], pageA.id)).toEqual(fileView(pageA.id))
+  })
+
+  it("restores valid directory/file views and falls back when targets are missing", () => {
+    const folderA = Folder.make({
+      id: FolderId.make("fld-a"),
+      parentId: null,
+      name: "Alpha",
+      isOpen: true,
+    })
+
+    const pageA = makePage("page-a", "Alpha")
+
+    const validDirSnapshot = WorkspaceSnapshot.make({
+      theme: "light",
+      folders: [folderA],
+      pages: [pageA],
+      activePageId: pageA.id,
+      activeView: directoryView(folderA.id),
+    })
+
+    const missingDirSnapshot = WorkspaceSnapshot.make({
+      theme: "light",
+      folders: [folderA],
+      pages: [pageA],
+      activePageId: pageA.id,
+      activeView: directoryView(FolderId.make("fld-gone")),
+    })
+
+    const missingFileSnapshot = WorkspaceSnapshot.make({
+      theme: "light",
+      folders: [folderA],
+      pages: [pageA],
+      activePageId: pageA.id,
+      activeView: fileView(PageId.make("page-gone")),
+    })
+
+    expect({
+      validDir: resolveActiveView(validDirSnapshot, [folderA], [pageA], pageA.id),
+      missingDir: resolveActiveView(missingDirSnapshot, [folderA], [pageA], pageA.id),
+      missingFile: resolveActiveView(missingFileSnapshot, [folderA], [pageA], pageA.id),
+    }).toEqual({
+      validDir: directoryView(folderA.id),
+      missingDir: rootDirectoryView(),
+      missingFile: fileView(pageA.id),
     })
   })
 })
@@ -179,15 +258,39 @@ describe("reorderPageInList", () => {
   })
 })
 
+describe("moveFolderToParent", () => {
+  it("moves a folder under a new parent and opens the target parent while rejecting cycles", () => {
+    const parent = Folder.make({ id: FolderId.make("f-p"), parentId: null, name: "Parent", isOpen: false })
+    const child = Folder.make({ id: FolderId.make("f-c"), parentId: null, name: "Child", isOpen: true })
+    const nested = moveFolderToParent([parent, child], child.id, parent.id)
+    const cyclic = moveFolderToParent(nested, parent.id, child.id)
+
+    expect({
+      childParent: nested.find((f) => f.id === child.id)?.parentId,
+      parentOpen: nested.find((f) => f.id === parent.id)?.isOpen,
+      cyclicParent: cyclic.find((f) => f.id === parent.id)?.parentId,
+    }).toEqual({
+      childParent: parent.id,
+      parentOpen: true,
+      cyclicParent: null,
+    })
+  })
+})
+
 describe("reorderFolderInList", () => {
-  it("reorders folders before or after the target folder", () => {
-    const f1 = Folder.make({ id: FolderId.make("f-1"), name: "One", isOpen: true })
-    const f2 = Folder.make({ id: FolderId.make("f-2"), name: "Two", isOpen: true })
-    const f3 = Folder.make({ id: FolderId.make("f-3"), name: "Three", isOpen: true })
+  it("reorders folders before or after target and adopts target parentId cycle-safely", () => {
+    const f1 = Folder.make({ id: FolderId.make("f-1"), parentId: null, name: "One", isOpen: true })
+    const f2 = Folder.make({ id: FolderId.make("f-2"), parentId: f1.id, name: "Two", isOpen: true })
+    const f3 = Folder.make({ id: FolderId.make("f-3"), parentId: null, name: "Three", isOpen: true })
 
-    const moved = reorderFolderInList([f1, f2, f3], f1.id, f3.id, "after")
+    const moved = reorderFolderInList([f1, f2, f3], f3.id, f2.id, "after")
+    const cyclicAttempt = reorderFolderInList([f1, f2, f3], f1.id, f2.id, "before")
 
-    expect(moved.map((f) => f.id)).toEqual([f2.id, f3.id, f1.id])
-    expect(reorderFolderInList([f1, f2], f2.id, f1.id, "before").map((f) => f.id)).toEqual([f2.id, f1.id])
+    expect(moved.map((f) => ({ id: f.id, parentId: f.parentId }))).toEqual([
+      { id: f1.id, parentId: null },
+      { id: f2.id, parentId: f1.id },
+      { id: f3.id, parentId: f1.id },
+    ])
+    expect(cyclicAttempt.map((f) => f.id)).toEqual([f1.id, f2.id, f3.id])
   })
 })

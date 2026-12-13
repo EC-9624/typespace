@@ -1,4 +1,5 @@
 import { Match, Schema } from "effect"
+import { FileKind, defaultFileKind } from "./file-kinds.ts"
 
 export const PageId = Schema.NonEmptyString.pipe(Schema.brand("PageId"))
 
@@ -81,6 +82,7 @@ export interface TypespaceDoc extends Schema.Schema.Type<typeof TypespaceDoc> {}
 
 export const Folder = Schema.Struct({
   id: FolderId,
+  parentId: Schema.NullOr(FolderId),
   name: Schema.NonEmptyString,
   isOpen: Schema.Boolean,
 })
@@ -90,6 +92,7 @@ export interface Folder extends Schema.Schema.Type<typeof Folder> {}
 export const Page = Schema.Struct({
   id: PageId,
   folderId: Schema.NullOr(FolderId),
+  kind: FileKind,
   title: Schema.String,
   doc: TypespaceDoc,
 })
@@ -129,14 +132,15 @@ function blockText(node: BlockNode): string {
 export const defaultWorkspaceId = WorkspaceId.make("00000000-0000-4000-8000-000000000001")
 
 export const seedFolders: ReadonlyArray<Folder> = [
-  Folder.make({ id: FolderId.make("fld-notes"), name: "Notes", isOpen: true }),
-  Folder.make({ id: FolderId.make("fld-projects"), name: "Projects", isOpen: true }),
+  Folder.make({ id: FolderId.make("fld-notes"), parentId: null, name: "Notes", isOpen: true }),
+  Folder.make({ id: FolderId.make("fld-projects"), parentId: null, name: "Projects", isOpen: true }),
 ]
 
 export const seedPages: ReadonlyArray<Page> = [
   Page.make({
     id: PageId.make("page-1"),
     folderId: FolderId.make("fld-notes"),
+    kind: defaultFileKind,
     title: "Welcome to Typespace",
     doc: {
       type: "doc",
@@ -250,6 +254,7 @@ export const seedPages: ReadonlyArray<Page> = [
   Page.make({
     id: PageId.make("page-2"),
     folderId: FolderId.make("fld-projects"),
+    kind: defaultFileKind,
     title: "Project Brief",
     doc: {
       type: "doc",
@@ -313,6 +318,7 @@ export const seedPages: ReadonlyArray<Page> = [
   Page.make({
     id: PageId.make("page-3"),
     folderId: null,
+    kind: defaultFileKind,
     title: "Scratchpad",
     doc: {
       type: "doc",

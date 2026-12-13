@@ -6,6 +6,8 @@ import { Html, HtmlSubscription } from "effect/ui/html"
 
 import { FolderId, PageId } from "@typespace/shared/domain/document"
 
+import { canMoveFolderInto } from "@typespace/shared/domain/filesystem"
+
 import {
   DropPosition,
   SidebarMessage,
@@ -21,8 +23,13 @@ export const FOLDER_DRAG_MIME = "application/x-typespace-folder"
 
 export const SidebarEvents = UiSchema.TaggedEnum({
   SelectedPage: { pageId: PageId },
+  SelectedDirectory: { folderId: Schema.NullOr(FolderId) },
   ToggledFolder: { folderId: FolderId },
-  CreatedFolder: { id: FolderId, name: Schema.NonEmptyString },
+  CreatedFolder: {
+    id: FolderId,
+    name: Schema.NonEmptyString,
+    parentId: Schema.NullOr(FolderId),
+  },
   CreatedPage: { folderId: Schema.NullOr(FolderId) },
   RenamedFolder: { folderId: FolderId, name: Schema.NonEmptyString },
   RenamedPage: { pageId: PageId, title: Schema.String },
@@ -30,6 +37,7 @@ export const SidebarEvents = UiSchema.TaggedEnum({
   DeletedPage: { pageId: PageId },
   DeletedFolder: { folderId: FolderId },
   MovedPageToFolder: { pageId: PageId, folderId: Schema.NullOr(FolderId) },
+  MovedFolderToParent: { folderId: FolderId, parentId: Schema.NullOr(FolderId) },
   ReorderedPage: { pageId: PageId, targetPageId: PageId, position: DropPosition },
   ReorderedFolder: { folderId: FolderId, targetFolderId: FolderId, position: DropPosition },
   OpenedSearch: {},
@@ -65,8 +73,8 @@ export const Sidebar = Html.component({
   message: SidebarMessage,
   events: SidebarEvents,
 }).make({
-  subscriptions: ({ model }) => {
-    if (model.openMenu === null && model.renaming === null) return []
+  subscriptions: (ctx) => {
+    if (ctx.model.openMenu === null && ctx.model.renaming === null) return []
 
     return [
       HtmlSubscription.onDocument("keydown", (payload) => {
@@ -90,9 +98,13 @@ export const Sidebar = Html.component({
     // --- Selection, Creation & Inline Rename ---
     ClickedSelectPage: ($, payload) =>
       $.evolve({ openMenu: null }).emit(SidebarEvents.SelectedPage({ pageId: payload.pageId })),
+    ClickedSelectDirectory: ($, payload) =>
+      $.evolve({ openMenu: null }).emit(
+        SidebarEvents.SelectedDirectory({ folderId: payload.folderId }),
+      ),
     ClickedToggleFolder: ($, payload) =>
       $.emit(SidebarEvents.ToggledFolder({ folderId: payload.folderId })),
-    ClickedCreateFolder: ($) => {
+    ClickedCreateFolder: ($, payload) => {
       const folderId = FolderId.make(`fld-${crypto.randomUUID()}`)
       const name = Schema.NonEmptyString.make(`Folder ${$.props.folders.length + 1}`)
 
@@ -100,7 +112,13 @@ export const Sidebar = Html.component({
         openMenu: null,
         renaming: { kind: "folder", id: folderId },
         renameDraft: name,
-      }).emit(SidebarEvents.CreatedFolder({ id: folderId, name }))
+      }).emit(
+        SidebarEvents.CreatedFolder({
+          id: folderId,
+          name,
+          parentId: payload.parentId,
+        }),
+      )
     },
     ClickedCreatePage: ($, payload) =>
       $.evolve({ openMenu: null }).emit(SidebarEvents.CreatedPage({ folderId: payload.folderId })),
@@ -151,6 +169,20 @@ export const Sidebar = Html.component({
       $.evolve({ openMenu: null }).emit(
         SidebarEvents.MovedPageToFolder({ pageId: payload.pageId, folderId: payload.folderId }),
       ),
+    ClickedMoveFolderToParent: ($, payload) => {
+      const closed = $.evolve({ openMenu: null })
+
+      if (!canMoveFolderInto($.props.folders, payload.folderId, payload.parentId)) {
+        return closed
+      }
+
+      return closed.emit(
+        SidebarEvents.MovedFolderToParent({
+          folderId: payload.folderId,
+          parentId: payload.parentId,
+        }),
+      )
+    },
     ClickedDeletePage: ($, payload) =>
       $.evolve({ openMenu: null }).emit(SidebarEvents.DeletedPage({ pageId: payload.pageId })),
     ClickedDeleteFolder: ($, payload) =>
@@ -182,6 +214,20 @@ export const Sidebar = Html.component({
       $.evolve({ openMenu: null, dragging: null, dragOverTarget: null }).emit(
         SidebarEvents.MovedPageToFolder({ pageId: payload.pageId, folderId: payload.folderId }),
       ),
+    DroppedFolderToParent: ($, payload) => {
+      const reset = $.evolve({ openMenu: null, dragging: null, dragOverTarget: null })
+
+      if (!canMoveFolderInto($.props.folders, payload.folderId, payload.parentId)) {
+        return reset
+      }
+
+      return reset.emit(
+        SidebarEvents.MovedFolderToParent({
+          folderId: payload.folderId,
+          parentId: payload.parentId,
+        }),
+      )
+    },
     DroppedPageOnPage: ($, payload) => {
       const reset = $.evolve({ openMenu: null, dragging: null, dragOverTarget: null })
 
@@ -199,6 +245,12 @@ export const Sidebar = Html.component({
       const reset = $.evolve({ openMenu: null, dragging: null, dragOverTarget: null })
 
       if (payload.folderId === payload.targetFolderId) return reset
+
+      const target = $.props.folders.find((folder) => folder.id === payload.targetFolderId)
+
+      if (!target || !canMoveFolderInto($.props.folders, payload.folderId, target.parentId)) {
+        return reset
+      }
 
       return reset.emit(
         SidebarEvents.ReorderedFolder({

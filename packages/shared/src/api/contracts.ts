@@ -1,10 +1,12 @@
 import { Schema } from "effect"
 import { FolderId, PageId, TypespaceDoc, WorkspaceId } from "../domain/document.ts"
+import { FileKind } from "../domain/file-kinds.ts"
 
 export const PageMeta = Schema.Struct({
   id: PageId,
   workspaceId: WorkspaceId,
   folderId: Schema.NullOr(FolderId),
+  kind: FileKind,
   title: Schema.String,
   sortOrder: Schema.Finite,
   draftVersion: Schema.Finite,
@@ -44,6 +46,7 @@ export const CreatePageInput = Schema.Struct({
   id: Schema.optionalKey(PageId),
   workspaceId: WorkspaceId,
   folderId: Schema.NullOr(FolderId),
+  kind: Schema.optionalKey(FileKind),
   title: Schema.optionalKey(Schema.String),
   sortOrder: Schema.optionalKey(Schema.Finite),
   draftDoc: Schema.optionalKey(TypespaceDoc),
@@ -87,6 +90,7 @@ export interface CreateFolderInput extends Schema.Schema.Type<typeof CreateFolde
 
 export const UpdateFolderInput = Schema.Struct({
   name: Schema.optionalKey(Schema.NonEmptyString),
+  parentId: Schema.optionalKey(Schema.NullOr(FolderId)),
   isOpen: Schema.optionalKey(Schema.Boolean),
   sortOrder: Schema.optionalKey(Schema.Finite),
 })

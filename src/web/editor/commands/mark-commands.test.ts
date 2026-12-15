@@ -1,34 +1,7 @@
 import { describe, expect, it } from "@effect/vitest"
-import { EditorState, TextSelection } from "prosemirror-state"
-import { type BlockNode, TypespaceDoc } from "@typespace/shared/domain/document"
-import { createEditorPlugins, inspectSelectionMarks } from "../plugins.ts"
-import { proseMirrorSchema } from "../schema.ts"
-import { applyLinkMark, isSafeLinkHref, normalizeLinkHref, toggleInlineMark } from "./mark-commands.ts"
-
-function makeState(content: ReadonlyArray<BlockNode>): EditorState {
-  const doc = TypespaceDoc.make({
-    type: "doc",
-    content: [...content],
-  })
-
-  return EditorState.create({
-    schema: proseMirrorSchema,
-    doc: proseMirrorSchema.nodeFromJSON(doc),
-    plugins: [...createEditorPlugins()],
-  })
-}
-
-function selectText(state: EditorState, from: number, to = from): EditorState {
-  return state.apply(state.tr.setSelection(TextSelection.create(state.doc, from, to)))
-}
-
-function requireState(next: EditorState | null): EditorState {
-  if (next === null) {
-    throw new Error("Expected command to produce a next EditorState")
-  }
-
-  return next
-}
+import { inspectSelectionMarks } from "../plugins.ts"
+import { makeState, requireState, selectText } from "../test-helpers.ts"
+import { applyLinkMark, toggleInlineMark } from "./mark-commands.ts"
 
 describe("toggleInlineMark", () => {
   it("toggles marks on and off without mutating the input state", () => {
@@ -92,6 +65,57 @@ describe("applyLinkMark", () => {
     expect(removed.doc.child(0).child(0).marks).toHaveLength(0)
   })
 
+  it("updates and unlinks the entire link run across partially bolded text at a collapsed cursor", () => {
+    const linked = selectText(
+      makeState([
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "Read ", marks: [{ type: "link", attrs: { href: "https://old.example" } }] },
+            {
+              type: "text",
+              text: "Effect",
+              marks: [{ type: "bold" }, { type: "link", attrs: { href: "https://old.example" } }],
+            },
+            { type: "text", text: " docs", marks: [{ type: "link", attrs: { href: "https://old.example" } }] },
+          ],
+        },
+      ]),
+      9,
+    )
+
+    const updated = requireState(applyLinkMark(linked, "https://new.example"))
+    const updatedBlock = updated.doc.child(0)
+
+    expect(
+      Array.from({ length: updatedBlock.childCount }, (_, idx) => ({
+        text: updatedBlock.child(idx).textContent,
+        marks: updatedBlock.child(idx).marks.map((mark) => ({
+          type: mark.type.name,
+          href: mark.attrs.href,
+        })),
+      })),
+    ).toEqual([
+      { text: "Read ", marks: [{ type: "link", href: "https://new.example" }] },
+      { text: "Effect", marks: [{ type: "bold", href: undefined }, { type: "link", href: "https://new.example" }] },
+      { text: " docs", marks: [{ type: "link", href: "https://new.example" }] },
+    ])
+
+    const unlinked = requireState(applyLinkMark(updated, ""))
+    const unlinkedBlock = unlinked.doc.child(0)
+
+    expect(
+      Array.from({ length: unlinkedBlock.childCount }, (_, idx) => ({
+        text: unlinkedBlock.child(idx).textContent,
+        marks: unlinkedBlock.child(idx).marks.map((mark) => mark.type.name),
+      })),
+    ).toEqual([
+      { text: "Read ", marks: [] },
+      { text: "Effect", marks: ["bold"] },
+      { text: " docs", marks: [] },
+    ])
+  })
+
   it("rejects javascript: and vbscript: URLs", () => {
     const selected = selectText(
       makeState([{ type: "paragraph", content: [{ type: "text", text: "Unsafe" }] }]),
@@ -113,39 +137,5 @@ describe("applyLinkMark", () => {
     const linked = requireState(applyLinkMark(selected, "effect.website"))
 
     expect(inspectSelectionMarks(linked)?.linkHref).toBe("https://effect.website")
-  })
-})
-
-describe("normalizeLinkHref", () => {
-  it("preserves explicit protocols and prepends https:// for bare domains", () => {
-    expect({
-      https: normalizeLinkHref("https://typespace.dev"),
-      mailto: normalizeLinkHref("mailto:hi@typespace.dev"),
-      bare: normalizeLinkHref("effect.website/docs"),
-      blank: normalizeLinkHref("   "),
-      unsafe: normalizeLinkHref("javascript:void(0)"),
-    }).toEqual({
-      https: "https://typespace.dev",
-      mailto: "mailto:hi@typespace.dev",
-      bare: "https://effect.website/docs",
-      blank: "",
-      unsafe: null,
-    })
-  })
-})
-
-describe("isSafeLinkHref", () => {
-  it("allows http/https/relative links and rejects executable schemes", () => {
-    expect({
-      https: isSafeLinkHref("https://effect.website"),
-      relative: isSafeLinkHref("/notes/1"),
-      javascript: isSafeLinkHref("javascript:alert(1)"),
-      data: isSafeLinkHref("data:text/html,<script>"),
-    }).toEqual({
-      https: true,
-      relative: true,
-      javascript: false,
-      data: false,
-    })
   })
 })

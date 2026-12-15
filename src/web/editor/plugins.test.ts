@@ -1,80 +1,56 @@
 import { describe, expect, it } from "@effect/vitest"
-import { type Command, EditorState, TextSelection } from "prosemirror-state"
-import { type BlockNode, TypespaceDoc } from "@typespace/shared/domain/document"
+import { EditorState, type Transaction } from "prosemirror-state"
+import { type EditorView } from "prosemirror-view"
+import { type BlockNode } from "../../shared/domain/document.ts"
 import {
   appendParagraphOnArrowDown,
-  applyHeadingTrigger,
   applyHorizontalRuleTrigger,
   createEditorPlugins,
   exitBlockBelow,
   exitCodeBlockOnTrailingEnter,
   findActiveTopLevelBlock,
+  findLinkRunAtCursor,
   handleContainerEnter,
   indentCodeBlock,
   insertHardBreak,
   inspectActiveLink,
   inspectSelectionMarks,
   outdentCodeBlock,
+  rangeAllowsMark,
   resetBlockOnBackspace,
   splitChecklistOnEnter,
 } from "./plugins.ts"
 import { proseMirrorSchema } from "./schema.ts"
+import { makeState, requireState, requireValue, runCommand, selectText } from "./test-helpers.ts"
 
-function makeState(content: ReadonlyArray<BlockNode>): EditorState {
-  const doc = TypespaceDoc.make({
-    type: "doc",
-    content: [...content],
-  })
-
-  return EditorState.create({
-    schema: proseMirrorSchema,
-    doc: proseMirrorSchema.nodeFromJSON(doc),
-    plugins: [...createEditorPlugins()],
-  })
-}
-
-function selectText(state: EditorState, from: number, to = from): EditorState {
-  return state.apply(state.tr.setSelection(TextSelection.create(state.doc, from, to)))
-}
-
-function runCommand(state: EditorState, command: Command): EditorState | null {
+function dispatchKeyDown(
+  state: EditorState,
+  init: { readonly key: string; readonly shiftKey?: boolean; readonly modKey?: boolean },
+): EditorState | null {
+  const isMac = typeof navigator !== "undefined" && /Mac|iP(hone|[oa]d)/.test(navigator.platform)
+  const mod = init.modKey ?? false
   const results: Array<EditorState> = []
 
-  command(state, (tr) => {
-    results.push(state.apply(tr))
+  const stubView: EditorView = Object.assign(Object.create(null), {
+    state,
+    dispatch: (tr: Transaction) => {
+      results.push(state.apply(tr))
+    },
   })
+
+  const fakeEvent: KeyboardEvent = Object.assign(Object.create(null), {
+    key: init.key,
+    keyCode: init.key.toUpperCase().charCodeAt(0),
+    shiftKey: init.shiftKey ?? false,
+    altKey: false,
+    ctrlKey: mod && !isMac,
+    metaKey: mod && isMac,
+  })
+
+  state.plugins.some((plugin) => Boolean(plugin.props.handleKeyDown?.call(plugin, stubView, fakeEvent)))
 
   return results[0] ?? null
 }
-
-function requireValue<A>(value: A | null, message: string): A {
-  if (value === null) {
-    throw new Error(message)
-  }
-
-  return value
-}
-
-describe("applyHeadingTrigger", () => {
-  it("converts a paragraph into a heading with a generated id and removes trigger text", () => {
-    const state = makeState([{ type: "paragraph", content: [{ type: "text", text: "## " }] }])
-    const tr = requireValue(applyHeadingTrigger(state, 1, 4, 2), "Expected heading trigger transaction")
-    const next = state.apply(tr)
-    const block = next.doc.child(0)
-
-    expect({
-      type: block.type.name,
-      level: block.attrs.level,
-      id: block.attrs.id,
-      text: block.textContent,
-    }).toEqual({
-      type: "heading",
-      level: 2,
-      id: "h-1",
-      text: "",
-    })
-  })
-})
 
 describe("applyHorizontalRuleTrigger", () => {
   it("replaces a standalone --- paragraph with a horizontal_rule and trailing paragraph", () => {
@@ -195,6 +171,35 @@ describe("createEditorPlugins", () => {
     expect(plugins.length).toBeGreaterThan(0)
     expect(state.plugins.length).toBe(plugins.length)
   })
+
+  it("binds Mod-z, Mod-Shift-z, and Mod-y to ProseMirror history undo and redo", () => {
+    const initial = makeState([{ type: "paragraph" }])
+    const edited = initial.apply(initial.tr.insertText("Draft", 1))
+    const undone = requireState(dispatchKeyDown(edited, { key: "z", modKey: true }))
+    const redoneShiftZ = requireState(dispatchKeyDown(undone, { key: "z", shiftKey: true, modKey: true }))
+    const undoneAgain = requireState(dispatchKeyDown(redoneShiftZ, { key: "z", modKey: true }))
+    const redoneY = requireState(dispatchKeyDown(undoneAgain, { key: "y", modKey: true }))
+
+    expect({
+      undone: undone.doc.child(0).textContent,
+      redoneShiftZ: redoneShiftZ.doc.child(0).textContent,
+      redoneY: redoneY.doc.child(0).textContent,
+    }).toEqual({
+      undone: "",
+      redoneShiftZ: "Draft",
+      redoneY: "Draft",
+    })
+  })
+})
+
+describe("rangeAllowsMark", () => {
+  it("returns true for prose ranges and false for code blocks", () => {
+    const prose = makeState([{ type: "paragraph", content: [{ type: "text", text: "Hello" }] }])
+    const code = makeState([{ type: "code_block", attrs: { language: "ts" }, content: [{ type: "text", text: "x" }] }])
+
+    expect(rangeAllowsMark(prose.doc, 1, 6, proseMirrorSchema.marks.link)).toBe(true)
+    expect(rangeAllowsMark(code.doc, 1, 2, proseMirrorSchema.marks.link)).toBe(false)
+  })
 })
 
 describe("inspectSelectionMarks", () => {
@@ -221,6 +226,30 @@ describe("inspectSelectionMarks", () => {
       to: 7,
       marks: ["bold"],
       linkHref: "https://effect.website",
+    })
+  })
+})
+
+describe("findLinkRunAtCursor", () => {
+  it("expands across adjacent multi-mark children sharing the same link href", () => {
+    const state = makeState([
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "Read ", marks: [{ type: "link", attrs: { href: "https://effect.website" } }] },
+          {
+            type: "text",
+            text: "Effect",
+            marks: [{ type: "bold" }, { type: "link", attrs: { href: "https://effect.website" } }],
+          },
+        ],
+      },
+    ])
+
+    expect(findLinkRunAtCursor(state.doc.resolve(8))).toEqual({
+      from: 1,
+      to: 12,
+      href: "https://effect.website",
     })
   })
 })
@@ -273,7 +302,7 @@ describe("inspectActiveLink", () => {
 })
 
 describe("findActiveTopLevelBlock", () => {
-  it("reports the active top-level block metadata", () => {
+  it("reports the active top-level block metadata for selection and hovered override", () => {
     const state = selectText(
       makeState([
         { type: "heading", attrs: { id: "h-1", level: 1 }, content: [{ type: "text", text: "Top" }] },
@@ -285,10 +314,22 @@ describe("findActiveTopLevelBlock", () => {
     expect(findActiveTopLevelBlock(state)).toEqual({
       index: 1,
       pos: 5,
-      nodeSize: 2,
       kind: "paragraph",
       blockCount: 2,
-      isEmpty: true,
+    })
+
+    expect(findActiveTopLevelBlock(state, 0)).toEqual({
+      index: 0,
+      pos: 0,
+      kind: "heading1",
+      blockCount: 2,
+    })
+
+    expect(findActiveTopLevelBlock(state, 99)).toEqual({
+      index: 1,
+      pos: 5,
+      kind: "paragraph",
+      blockCount: 2,
     })
   })
 })

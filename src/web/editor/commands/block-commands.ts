@@ -1,39 +1,26 @@
-import { Match, Predicate, Schema } from "effect"
+import { Match, Predicate } from "effect"
 
-import { Fragment, Node, NodeType } from "prosemirror-model"
+import { type Attrs, Fragment, Node, NodeType } from "prosemirror-model"
 
-import { EditorState, NodeSelection, Selection, TextSelection } from "prosemirror-state"
+import {
+  EditorState,
+  NodeSelection,
+  Selection,
+  TextSelection,
+  type Transaction,
+} from "prosemirror-state"
+
+import { type BlockKind, getBlockDescriptor } from "../../../shared/domain/blocks.ts"
+
+import { findActiveTopLevelBlock } from "../plugins.ts"
 
 import { proseMirrorSchema } from "../schema.ts"
 
-import { clampImageWidth } from "./media-commands.ts"
-
-export const BlockKind = Schema.Literals([
-  "paragraph",
-  "heading1",
-  "heading2",
-  "blockquote",
-  "callout",
-  "checklist_item",
-  "code_block",
-  "horizontal_rule",
-  "image_block",
-])
-
-export type BlockKind = typeof BlockKind.Type
-
-const InsertBlockOptions = Schema.Struct({
-  kind: BlockKind,
-  afterBlockIndex: Schema.optionalKey(Schema.Finite),
-  id: Schema.optionalKey(Schema.String),
-  src: Schema.optionalKey(Schema.String),
-  caption: Schema.optionalKey(Schema.String),
-  widthPct: Schema.optionalKey(Schema.Finite),
-  language: Schema.optionalKey(Schema.String),
-  checked: Schema.optionalKey(Schema.Boolean),
-})
-
-export interface InsertBlockOptions extends Schema.Schema.Type<typeof InsertBlockOptions> {}
+export interface InsertBlockOptions {
+  readonly kind: BlockKind
+  readonly afterBlockIndex?: number
+  readonly src?: string
+}
 
 export interface SlashQueryRange {
   readonly query: string
@@ -44,7 +31,7 @@ export interface SlashQueryRange {
 
 interface BlockSpecTarget {
   readonly type: NodeType
-  readonly attrs: Readonly<Record<string, string | number | boolean>> | null
+  readonly attrs: Attrs | null
 }
 
 const SLASH_TRIGGER_PATTERN = /(?:^|\s)(\/[^\s/]*)$/
@@ -62,43 +49,16 @@ export function blockKindFromNode(node: Node): BlockKind {
   )
 }
 
-export function nextHeadingId(doc: Node): string {
-  const used = new Set<string>()
-
-  doc.content.content.forEach((child) => {
-    if (child.type.name === "heading" && Predicate.isString(child.attrs.id) && child.attrs.id.length > 0) {
-      used.add(child.attrs.id)
-    }
-  })
-
-  const findAvailable = (counter: number): string => {
-    const candidate = `h-${counter}`
-
-    if (!used.has(candidate)) return candidate
-
-    return findAvailable(counter + 1)
-  }
-
-  return findAvailable(1)
-}
-
 export function detectSlashQueryRange(state: EditorState): SlashQueryRange | null {
-  if (!state.selection.empty) return null
-
-  if (!(state.selection instanceof TextSelection)) return null
+  if (!state.selection.empty || !(state.selection instanceof TextSelection)) return null
 
   const $cursor = state.selection.$cursor
 
-  if ($cursor === null) return null
-
-  if ($cursor.parent.type.spec.code) return null
+  if ($cursor === null || $cursor.parent.type.spec.code) return null
 
   const textBefore = $cursor.parent.textBetween(0, $cursor.parentOffset, undefined, "\ufffc")
   const match = SLASH_TRIGGER_PATTERN.exec(textBefore)
-
-  if (!match) return null
-
-  const token = match[1]
+  const token = match?.[1]
 
   if (token === undefined) return null
 
@@ -116,68 +76,48 @@ export function setBlockType(state: EditorState, kind: BlockKind, blockIndex?: n
 
     if (!entry) return null
 
-    const spec = resolveBlockSpec(kind, entry.node, state.doc)
+    const tr = state.tr
+    const spec = resolveBlockSpec(kind, entry.node)
 
-    if (spec.type.isTextblock && entry.node.isTextblock) {
-      if (entry.node.hasMarkup(spec.type, spec.attrs)) return null
+    if (!convertBlockInTr(tr, entry, spec)) return null
 
-      const tr = state.tr
-        .setBlockType(entry.pos + 1, entry.pos + entry.node.nodeSize - 1, spec.type, spec.attrs)
-        .scrollIntoView()
-
-      return state.apply(tr)
-    }
-
-    const replacement = spec.type.createAndFill(spec.attrs)
-
-    if (!replacement) return null
-
-    const tr = state.tr.replaceWith(entry.pos, entry.pos + entry.node.nodeSize, replacement)
-
-    return state.apply(tr.setSelection(selectBlockNode(tr.doc, entry.pos, replacement)).scrollIntoView())
+    return state.apply(tr.scrollIntoView())
   }
 
   if (state.selection instanceof NodeSelection) {
-    return setBlockType(state, kind, activeBlockIndexForSelection(state))
+    const active = findActiveTopLevelBlock(state)
+
+    return active ? setBlockType(state, kind, active.index) : null
   }
 
   const indices = topLevelIndicesInRange(state.doc, state.selection.from, state.selection.to)
 
   if (indices.length === 0) return null
 
-  const probeSpec = resolveBlockSpec(kind, null, state.doc)
-
-  if (!probeSpec.type.isTextblock) {
+  if (!resolveBlockSpec(kind).type.isTextblock) {
     const firstIndex = indices[0]
 
-    if (firstIndex === undefined) return null
-
-    return setBlockType(state, kind, firstIndex)
+    return firstIndex === undefined ? null : setBlockType(state, kind, firstIndex)
   }
 
   const tr = state.tr
-  const changedFlags: Array<boolean> = []
 
   indices.forEach((index) => {
     const entry = topLevelBlockAt(tr.doc, index)
 
     if (!entry || !entry.node.isTextblock) return
 
-    const spec = resolveBlockSpec(kind, entry.node, tr.doc)
-
-    if (entry.node.hasMarkup(spec.type, spec.attrs)) return
-
-    tr.setBlockType(entry.pos + 1, entry.pos + entry.node.nodeSize - 1, spec.type, spec.attrs)
-    changedFlags.push(true)
+    convertBlockInTr(tr, entry, resolveBlockSpec(kind, entry.node))
   })
 
-  if (changedFlags.length === 0) return null
+  if (!tr.docChanged) return null
 
   return state.apply(tr.scrollIntoView())
 }
 
 export function insertBlock(state: EditorState, options: InsertBlockOptions): EditorState | null {
-  const newNode = createBlockNode(options, state.doc)
+  const spec = resolveBlockSpec(options.kind, null, options.src)
+  const newNode = spec.type.createAndFill(spec.attrs)
 
   if (!newNode) return null
 
@@ -193,7 +133,8 @@ export function insertBlock(state: EditorState, options: InsertBlockOptions): Ed
     return state.apply(tr.setSelection(selectBlockNode(tr.doc, insertPos, newNode)).scrollIntoView())
   }
 
-  const entry = topLevelBlockAt(state.doc, activeBlockIndexForSelection(state))
+  const active = findActiveTopLevelBlock(state)
+  const entry = active ? topLevelBlockAt(state.doc, active.index) : null
 
   if (!entry) return null
 
@@ -229,23 +170,12 @@ export function applySlashItem(
 
   if (!entry) return null
 
-  const spec = resolveBlockSpec(kind, entry.node, tr.doc)
+  const spec = resolveBlockSpec(kind, entry.node)
 
   if (spec.type.isTextblock) {
-    if (entry.node.isTextblock) {
-      if (!entry.node.hasMarkup(spec.type, spec.attrs)) {
-        tr.setBlockType(entry.pos + 1, entry.pos + entry.node.nodeSize - 1, spec.type, spec.attrs)
-      }
+    const changed = convertBlockInTr(tr, entry, spec)
 
-      return state.apply(tr.scrollIntoView())
-    }
-
-    const created = spec.type.createAndFill(spec.attrs)
-
-    if (!created) return null
-
-    tr.replaceWith(entry.pos, entry.pos + entry.node.nodeSize, created)
-    tr.setSelection(TextSelection.create(tr.doc, entry.pos + 1))
+    if (!changed && !tr.docChanged) return null
 
     return state.apply(tr.scrollIntoView())
   }
@@ -257,7 +187,6 @@ export function applySlashItem(
   const isLastBlock = blockIndex === tr.doc.childCount - 1
   const trailing = isLastBlock ? proseMirrorSchema.nodes.paragraph.createAndFill() : null
   const replacementNodes = trailing !== null ? [created, trailing] : [created]
-
   const replaceEmpty = entry.node.isTextblock && entry.node.content.size === 0
   const targetPos = replaceEmpty ? entry.pos : entry.pos + entry.node.nodeSize
 
@@ -351,17 +280,7 @@ export function duplicateTopLevelBlock(state: EditorState, blockIndex: number): 
 
   if (!entry) return null
 
-  const duplicateNode =
-    entry.node.type.name === "heading"
-      ? proseMirrorSchema.nodes.heading.create(
-          {
-            ...entry.node.attrs,
-            id: nextHeadingId(state.doc),
-          },
-          entry.node.content,
-          entry.node.marks,
-        )
-      : entry.node.copy(entry.node.content)
+  const duplicateNode = entry.node.copy(entry.node.content)
 
   const insertPos = entry.pos + entry.node.nodeSize
   const tr = state.tr.insert(insertPos, duplicateNode)
@@ -369,27 +288,35 @@ export function duplicateTopLevelBlock(state: EditorState, blockIndex: number): 
   return state.apply(tr.setSelection(selectBlockNode(tr.doc, insertPos, duplicateNode)).scrollIntoView())
 }
 
-export function deleteTopLevelBlock(state: EditorState, blockIndex: number): EditorState | null {
-  const entry = topLevelBlockAt(state.doc, blockIndex)
-
-  if (!entry) return null
-
+export function deleteTopLevelBlockTr(
+  state: EditorState,
+  pos: number,
+  nodeSize: number,
+): Transaction | null {
   if (state.doc.childCount === 1) {
     const emptyParagraph = proseMirrorSchema.nodes.paragraph.createAndFill()
 
     if (!emptyParagraph) return null
 
     const tr = state.tr.replaceWith(0, state.doc.content.size, emptyParagraph)
-    tr.setSelection(TextSelection.create(tr.doc, 1))
 
-    return state.apply(tr.scrollIntoView())
+    return tr.setSelection(TextSelection.create(tr.doc, 1)).scrollIntoView()
   }
 
-  const tr = state.tr.delete(entry.pos, entry.pos + entry.node.nodeSize)
-  const fallbackPos = Math.min(entry.pos, Math.max(0, tr.doc.content.size - 1))
-  tr.setSelection(Selection.near(tr.doc.resolve(fallbackPos)))
+  const tr = state.tr.delete(pos, pos + nodeSize)
+  const fallbackPos = Math.min(pos, Math.max(0, tr.doc.content.size - 1))
 
-  return state.apply(tr.scrollIntoView())
+  return tr.setSelection(Selection.near(tr.doc.resolve(fallbackPos))).scrollIntoView()
+}
+
+export function deleteTopLevelBlock(state: EditorState, blockIndex: number): EditorState | null {
+  const entry = topLevelBlockAt(state.doc, blockIndex)
+
+  if (!entry) return null
+
+  const tr = deleteTopLevelBlockTr(state, entry.pos, entry.node.nodeSize)
+
+  return tr ? state.apply(tr) : null
 }
 
 export function focusDocumentStart(state: EditorState): EditorState {
@@ -433,119 +360,59 @@ function selectBlockNode(doc: Node, pos: number, node: Node): Selection {
   return node.isTextblock ? TextSelection.create(doc, pos + 1) : NodeSelection.create(doc, pos)
 }
 
-function activeBlockIndexForSelection(state: EditorState): number {
-  if (state.doc.childCount === 0) return 0
+function convertBlockInTr(
+  tr: Transaction,
+  entry: { readonly node: Node; readonly pos: number },
+  spec: BlockSpecTarget,
+): boolean {
+  if (spec.type.isTextblock && entry.node.isTextblock) {
+    if (entry.node.hasMarkup(spec.type, spec.attrs)) return false
 
-  const $from = state.selection.$from
+    tr.setBlockType(entry.pos + 1, entry.pos + entry.node.nodeSize - 1, spec.type, spec.attrs)
 
-  if ($from.depth >= 1) return $from.index(0)
-
-  const clampedPos = Math.min(state.selection.from, Math.max(0, state.doc.content.size - 1))
-
-  return state.doc.childAfter(clampedPos).index
-}
-
-function existingHeadingId(node: Node | null): string {
-  if (node !== null && node.type.name === "heading" && Predicate.isString(node.attrs.id)) {
-    return node.attrs.id
+    return true
   }
 
-  return ""
+  const replacement = spec.type.createAndFill(spec.attrs)
+
+  if (!replacement) return false
+
+  tr.replaceWith(entry.pos, entry.pos + entry.node.nodeSize, replacement)
+  tr.setSelection(selectBlockNode(tr.doc, entry.pos, replacement))
+
+  return true
 }
 
-function resolveBlockSpec(kind: BlockKind, existingNode: Node | null, doc: Node): BlockSpecTarget {
-  return Match.value(kind).pipe(
-    Match.when("paragraph", () => ({
-      type: proseMirrorSchema.nodes.paragraph,
-      attrs: null,
-    })),
-    Match.when("heading1", () => ({
-      type: proseMirrorSchema.nodes.heading,
-      attrs: { id: existingHeadingId(existingNode) || nextHeadingId(doc), level: 1 },
-    })),
-    Match.when("heading2", () => ({
-      type: proseMirrorSchema.nodes.heading,
-      attrs: { id: existingHeadingId(existingNode) || nextHeadingId(doc), level: 2 },
-    })),
-    Match.when("blockquote", () => ({
-      type: proseMirrorSchema.nodes.blockquote,
-      attrs: null,
-    })),
-    Match.when("callout", () => ({
-      type: proseMirrorSchema.nodes.callout,
-      attrs: null,
-    })),
-    Match.when("checklist_item", () => ({
-      type: proseMirrorSchema.nodes.checklist_item,
-      attrs: {
-        checked:
-          existingNode !== null &&
-          existingNode.type.name === "checklist_item" &&
-          Predicate.isBoolean(existingNode.attrs.checked)
-            ? existingNode.attrs.checked
-            : false,
-      },
-    })),
-    Match.when("code_block", () => ({
-      type: proseMirrorSchema.nodes.code_block,
-      attrs: {
-        language:
-          existingNode !== null &&
-          existingNode.type.name === "code_block" &&
-          Predicate.isString(existingNode.attrs.language)
-            ? existingNode.attrs.language
-            : "TypeScript",
-      },
-    })),
-    Match.when("horizontal_rule", () => ({
-      type: proseMirrorSchema.nodes.horizontal_rule,
-      attrs: null,
-    })),
-    Match.when("image_block", () => ({
-      type: proseMirrorSchema.nodes.image_block,
-      attrs: { src: "", caption: "", widthPct: 100 },
-    })),
-    Match.exhaustive,
-  )
-}
+function resolveBlockSpec(
+  kind: BlockKind,
+  existingNode?: Node | null,
+  src?: string,
+): BlockSpecTarget {
+  const descriptor = getBlockDescriptor(kind)
+  const type = proseMirrorSchema.nodes[descriptor.nodeType]
+  const baseAttrs = descriptor.defaultAttrs ?? null
 
-function createBlockNode(options: InsertBlockOptions, doc: Node): Node | null {
-  return Match.value(options.kind).pipe(
-    Match.when("paragraph", () => proseMirrorSchema.nodes.paragraph.createAndFill()),
-    Match.when("heading1", () =>
-      proseMirrorSchema.nodes.heading.createAndFill({
-        id: options.id && options.id.length > 0 ? options.id : nextHeadingId(doc),
-        level: 1,
-      }),
-    ),
-    Match.when("heading2", () =>
-      proseMirrorSchema.nodes.heading.createAndFill({
-        id: options.id && options.id.length > 0 ? options.id : nextHeadingId(doc),
-        level: 2,
-      }),
-    ),
-    Match.when("blockquote", () => proseMirrorSchema.nodes.blockquote.createAndFill()),
-    Match.when("callout", () => proseMirrorSchema.nodes.callout.createAndFill()),
-    Match.when("checklist_item", () =>
-      proseMirrorSchema.nodes.checklist_item.createAndFill({
-        checked: options.checked ?? false,
-      }),
-    ),
-    Match.when("code_block", () =>
-      proseMirrorSchema.nodes.code_block.createAndFill({
-        language: options.language ?? "TypeScript",
-      }),
-    ),
-    Match.when("horizontal_rule", () => proseMirrorSchema.nodes.horizontal_rule.createAndFill()),
-    Match.when("image_block", () =>
-      proseMirrorSchema.nodes.image_block.createAndFill({
-        src: options.src ?? "",
-        caption: options.caption ?? "",
-        widthPct: clampImageWidth(options.widthPct ?? 100),
-      }),
-    ),
-    Match.exhaustive,
-  )
+  if (
+    kind === "checklist_item" &&
+    existingNode?.type.name === "checklist_item" &&
+    Predicate.isBoolean(existingNode.attrs.checked)
+  ) {
+    return { type, attrs: { checked: existingNode.attrs.checked } }
+  }
+
+  if (
+    kind === "code_block" &&
+    existingNode?.type.name === "code_block" &&
+    Predicate.isString(existingNode.attrs.language)
+  ) {
+    return { type, attrs: { language: existingNode.attrs.language } }
+  }
+
+  if (kind === "image_block" && src !== undefined) {
+    return { type, attrs: { ...baseAttrs, src } }
+  }
+
+  return { type, attrs: baseAttrs }
 }
 
 function topLevelIndicesInRange(doc: Node, from: number, to: number): ReadonlyArray<number> {

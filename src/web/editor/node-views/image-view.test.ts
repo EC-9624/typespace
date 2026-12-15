@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "@effect/vitest"
 import { EditorState } from "prosemirror-state"
 import { proseMirrorSchema } from "../schema.ts"
+import { findDescendant, installFakeDom, installFakeFileReader, makeFakeHost } from "../test-helpers.ts"
 import { createImageNodeView } from "./image-view.ts"
 import { type NodeViewClients } from "./shared.ts"
-import { findDescendant, installFakeDom, makeFakeHost } from "./test-dom.ts"
 
 const restoreHooks: Array<() => void> = []
 
@@ -104,36 +104,7 @@ describe("createImageNodeView", () => {
   it("delegates file upload through injected NodeViewClients and applies returned publicUrl", async () => {
     const env = installFakeDom()
     restoreHooks.push(env.restore)
-
-    const prevFileReader = Object.getOwnPropertyDescriptor(globalThis, "FileReader")
-
-    class MockFileReader {
-      result: string | ArrayBuffer | null = null
-      onload: (() => void) | null = null
-      onerror: (() => void) | null = null
-      error: Error | null = null
-
-      readAsDataURL() {
-        this.result = "data:image/png;base64,AAAA"
-        this.onload?.()
-      }
-    }
-
-    Object.defineProperty(globalThis, "FileReader", {
-      value: MockFileReader,
-      configurable: true,
-      writable: true,
-    })
-
-    restoreHooks.push(() => {
-      if (prevFileReader) {
-        Object.defineProperty(globalThis, "FileReader", prevFileReader)
-      }
-
-      if (!prevFileReader) {
-        Reflect.deleteProperty(globalThis, "FileReader")
-      }
-    })
+    restoreHooks.push(installFakeFileReader("data:image/png;base64,AAAA"))
 
     const uploadedFiles: Array<string> = []
 
@@ -178,6 +149,32 @@ describe("createImageNodeView", () => {
 
     expect(uploadedFiles).toEqual(["sketch.png"])
     expect(fake.getState().doc.child(0).attrs.src).toBe("/media/ws-1/uploaded.png")
+
+    nodeView.destroy?.()
+  })
+
+  it("refuses to render unsafe image src values loaded from persisted documents", () => {
+    const env = installFakeDom()
+    restoreHooks.push(env.restore)
+
+    const unsafeImageNode = proseMirrorSchema.nodes.image_block!.create({
+      src: "data:image/svg+xml;base64,PHN2Zz4=",
+      caption: "Untrusted",
+      widthPct: 100,
+    })
+
+    const state = EditorState.create({
+      schema: proseMirrorSchema,
+      doc: proseMirrorSchema.nodes.doc!.create(null, [unsafeImageNode]),
+    })
+
+    const fake = makeFakeHost(env.viewDom, state)
+    const nodeView = createImageNodeView(unsafeImageNode, fake.host, () => 0)
+    const root = env.rootElement()
+    const img = findDescendant(root, (el) => el.tagName === "img")
+
+    expect(img?.getAttribute("src")).toBeNull()
+    expect(img?.style.display).toBe("none")
 
     nodeView.destroy?.()
   })

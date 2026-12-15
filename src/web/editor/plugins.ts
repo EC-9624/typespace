@@ -8,17 +8,15 @@ import { InputRule, inputRules, textblockTypeInputRule } from "prosemirror-input
 
 import { keymap } from "prosemirror-keymap"
 
-import { Node, type ResolvedPos } from "prosemirror-model"
+import { type Mark, type MarkType, Node, type ResolvedPos } from "prosemirror-model"
 
 import { type Command, EditorState, NodeSelection, Plugin, TextSelection, type Transaction } from "prosemirror-state"
 
-import {
-  BlockKind,
-  blockKindFromNode,
-  nextHeadingId,
-} from "./commands/block-commands.ts"
+import { type BlockKind } from "../../shared/domain/blocks.ts"
 
-import { MarkName } from "./commands/mark-commands.ts"
+import { blockKindFromNode, topLevelBlockAt } from "./commands/block-commands.ts"
+
+import { MarkName } from "./contract.ts"
 
 import { proseMirrorSchema } from "./schema.ts"
 
@@ -38,10 +36,8 @@ export interface ActiveLinkRange {
 export interface ActiveTopLevelBlockInfo {
   readonly index: number
   readonly pos: number
-  readonly nodeSize: number
   readonly kind: BlockKind
   readonly blockCount: number
-  readonly isEmpty: boolean
 }
 
 const RESETTABLE_BLOCK_NAMES = new Set(["heading", "blockquote", "callout", "checklist_item"])
@@ -51,11 +47,12 @@ export function createEditorPlugins(): ReadonlyArray<Plugin> {
     history(),
     inputRules({
       rules: [
-        headingInputRule(/^##\s$/, 2),
-        headingInputRule(/^#\s$/, 1),
+        textblockTypeInputRule(/^(#{1,2})\s$/, proseMirrorSchema.nodes.heading, (match) => ({
+          level: match[1]?.length === 2 ? 2 : 1,
+        })),
         textblockTypeInputRule(/^>\s$/, proseMirrorSchema.nodes.blockquote),
         textblockTypeInputRule(/^\[ ?\]\s$/, proseMirrorSchema.nodes.checklist_item, { checked: false }),
-        horizontalRuleInputRule(),
+        new InputRule(/^---$/, (state, _match, start, end) => applyHorizontalRuleTrigger(state, start, end)),
         textblockTypeInputRule(/^```$/, proseMirrorSchema.nodes.code_block, { language: "TypeScript" }),
       ],
     }),
@@ -82,25 +79,6 @@ export function createEditorPlugins(): ReadonlyArray<Plugin> {
     }),
     keymap(baseKeymap),
   ]
-}
-
-export function applyHeadingTrigger(
-  state: EditorState,
-  start: number,
-  end: number,
-  level: 1 | 2,
-) {
-  const $start = state.doc.resolve(start)
-  const headingType = proseMirrorSchema.nodes.heading
-
-  if (!$start.node(-1).canReplaceWith($start.index(-1), $start.indexAfter(-1), headingType)) {
-    return null
-  }
-
-  return state.tr.delete(start, end).setBlockType(start, start, headingType, {
-    id: nextHeadingId(state.doc),
-    level,
-  })
 }
 
 export function applyHorizontalRuleTrigger(state: EditorState, start: number, end: number) {
@@ -338,55 +316,70 @@ export const splitChecklistOnEnter: Command = (state, dispatch, view) => {
   }))(state, dispatch, view)
 }
 
-export function inspectSelectionMarks(state: EditorState, doc: Node = state.doc): SelectionMarksInfo | null {
+export function rangeAllowsMark(doc: Node, from: number, to: number, markType: MarkType): boolean {
+  const hits: Array<boolean> = []
+
+  doc.nodesBetween(from, to, (node) => {
+    if (hits.length > 0) return false
+
+    if (nodeAllowsMark(node, markType)) {
+      hits.push(true)
+
+      return false
+    }
+
+    return true
+  })
+
+  return hits.length > 0
+}
+
+interface SelectionMarkScan {
+  markable: boolean
+  linkHref: string | null
+}
+
+export function inspectSelectionMarks(state: EditorState): SelectionMarksInfo | null {
   if (state.selection.empty || state.selection instanceof NodeSelection) return null
 
   const from = state.selection.from
   const to = state.selection.to
+  const doc = state.doc
 
   if (from >= to || doc.textBetween(from, to).length === 0) return null
 
   const boldMark = proseMirrorSchema.marks.bold
-  const markableFlags: Array<boolean> = []
+  const scan: SelectionMarkScan = { markable: false, linkHref: null }
 
   doc.nodesBetween(from, to, (node) => {
-    if (node.inlineContent && node.type.allowsMarkType(boldMark)) {
-      markableFlags.push(true)
+    if (nodeAllowsMark(node, boldMark)) {
+      scan.markable = true
+    }
+
+    if (scan.linkHref === null && node.isInline) {
+      const href = linkHrefOf(node.marks)
+
+      if (href.length > 0) {
+        scan.linkHref = href
+      }
     }
   })
 
-  if (markableFlags.length === 0) return null
+  if (!scan.markable) return null
 
-  const activeMarks = MarkName.literals.filter((name) => doc.rangeHasMark(from, to, proseMirrorSchema.marks[name]))
-  const linkMarkType = proseMirrorSchema.marks.link
-  const foundLinks: Array<string> = []
-
-  doc.nodesBetween(from, to, (node) => {
-    if (foundLinks.length > 0 || !node.isInline) return
-
-    const linkMark = linkMarkType.isInSet(node.marks)
-
-    if (linkMark && Predicate.isString(linkMark.attrs.href)) {
-      foundLinks.push(linkMark.attrs.href)
-    }
-  })
+  const activeMarks = MarkName.literals.filter((name) =>
+    doc.rangeHasMark(from, to, proseMirrorSchema.marks[name]),
+  )
 
   return {
     from,
     to,
     marks: activeMarks,
-    linkHref: foundLinks[0] ?? null,
+    linkHref: scan.linkHref,
   }
 }
 
-export function inspectActiveLink(state: EditorState): ActiveLinkRange | null {
-  if (!state.selection.empty || !(state.selection instanceof TextSelection)) return null
-
-  const $cursor = state.selection.$cursor
-
-  if ($cursor === null) return null
-
-  const linkType = proseMirrorSchema.marks.link
+export function findLinkRunAtCursor($cursor: ResolvedPos): ActiveLinkRange | null {
   const blockStart = $cursor.start()
   const targetOffset = $cursor.parentOffset
 
@@ -395,8 +388,7 @@ export function inspectActiveLink(state: EditorState): ActiveLinkRange | null {
 
     const child = $cursor.parent.child(index)
     const nextOffset = offset + child.nodeSize
-    const linkMark = linkType.isInSet(child.marks)
-    const href = linkMark && Predicate.isString(linkMark.attrs.href) ? linkMark.attrs.href.trim() : ""
+    const href = linkHrefOf(child.marks)
 
     if (href.length > 0 && targetOffset >= offset && targetOffset <= nextOffset) {
       return expandLinkRun($cursor.parent, blockStart, index, offset, nextOffset, href)
@@ -408,59 +400,46 @@ export function inspectActiveLink(state: EditorState): ActiveLinkRange | null {
   return findRun(0, 0)
 }
 
-function expandLinkRun(
-  parent: Node,
-  blockStart: number,
-  matchIndex: number,
-  startOffset: number,
-  endOffset: number,
-  href: string,
-): ActiveLinkRange {
-  const linkType = proseMirrorSchema.marks.link
+export function inspectActiveLink(state: EditorState): ActiveLinkRange | null {
+  if (!state.selection.empty || !(state.selection instanceof TextSelection)) return null
 
-  const hasMatchingHref = (idx: number) => {
-    const child = parent.child(idx)
-    const mark = linkType.isInSet(child.marks)
+  const $cursor = state.selection.$cursor
 
-    return mark !== undefined && Predicate.isString(mark.attrs.href) && mark.attrs.href.trim() === href
-  }
+  if ($cursor === null) return null
 
-  const scanLeft = (idx: number, offset: number): number => {
-    if (idx < 0 || !hasMatchingHref(idx)) return offset
-
-    return scanLeft(idx - 1, offset - parent.child(idx).nodeSize)
-  }
-
-  const scanRight = (idx: number, offset: number): number => {
-    if (idx >= parent.childCount || !hasMatchingHref(idx)) return offset
-
-    return scanRight(idx + 1, offset + parent.child(idx).nodeSize)
-  }
-
-  return {
-    from: blockStart + scanLeft(matchIndex - 1, startOffset),
-    to: blockStart + scanRight(matchIndex + 1, endOffset),
-    href,
-  }
+  return findLinkRunAtCursor($cursor)
 }
 
-export function findActiveTopLevelBlock(state: EditorState): ActiveTopLevelBlockInfo | null {
+export function findActiveTopLevelBlock(
+  state: EditorState,
+  overrideIndex?: number | null,
+): ActiveTopLevelBlockInfo | null {
   if (state.doc.childCount === 0) return null
+
+  if (overrideIndex !== undefined && overrideIndex !== null) {
+    const hovered = topLevelBlockAt(state.doc, overrideIndex)
+
+    if (hovered !== null) {
+      return {
+        index: overrideIndex,
+        pos: hovered.pos,
+        kind: blockKindFromNode(hovered.node),
+        blockCount: state.doc.childCount,
+      }
+    }
+  }
 
   const $from = state.selection.$from
 
   if ($from.depth >= 1) {
     const index = $from.index(0)
-    const pos = $from.before(1)
     const node = state.doc.child(index)
 
     return {
       index,
-      pos,
-      nodeSize: node.nodeSize,
+      pos: $from.before(1),
       kind: blockKindFromNode(node),
       blockCount: state.doc.childCount,
-      isEmpty: node.content.size === 0,
     }
   }
 
@@ -472,23 +451,46 @@ export function findActiveTopLevelBlock(state: EditorState): ActiveTopLevelBlock
   return {
     index: found.index,
     pos: found.offset,
-    nodeSize: found.node.nodeSize,
     kind: blockKindFromNode(found.node),
     blockCount: state.doc.childCount,
-    isEmpty: found.node.content.size === 0,
   }
 }
 
-function headingInputRule(pattern: RegExp, level: 1 | 2): InputRule {
-  return new InputRule(pattern, (state, _match, start, end) =>
-    applyHeadingTrigger(state, start, end, level),
-  )
+function nodeAllowsMark(node: Node, markType: MarkType): boolean {
+  return node.inlineContent && node.type.allowsMarkType(markType)
 }
 
-function horizontalRuleInputRule(): InputRule {
-  return new InputRule(/^---$/, (state, _match, start, end) =>
-    applyHorizontalRuleTrigger(state, start, end),
-  )
+function linkHrefOf(marks: ReadonlyArray<Mark>): string {
+  const linkMark = proseMirrorSchema.marks.link.isInSet(marks)
+
+  return linkMark && Predicate.isString(linkMark.attrs.href) ? linkMark.attrs.href.trim() : ""
+}
+
+function expandLinkRun(
+  parent: Node,
+  blockStart: number,
+  matchIndex: number,
+  startOffset: number,
+  endOffset: number,
+  href: string,
+): ActiveLinkRange {
+  const scanLeft = (idx: number, offset: number): number => {
+    if (idx < 0 || linkHrefOf(parent.child(idx).marks) !== href) return offset
+
+    return scanLeft(idx - 1, offset - parent.child(idx).nodeSize)
+  }
+
+  const scanRight = (idx: number, offset: number): number => {
+    if (idx >= parent.childCount || linkHrefOf(parent.child(idx).marks) !== href) return offset
+
+    return scanRight(idx + 1, offset + parent.child(idx).nodeSize)
+  }
+
+  return {
+    from: blockStart + scanLeft(matchIndex - 1, startOffset),
+    to: blockStart + scanRight(matchIndex + 1, endOffset),
+    href,
+  }
 }
 
 function dispatchInsertParagraph(

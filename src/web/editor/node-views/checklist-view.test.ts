@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it } from "@effect/vitest"
 import { EditorState } from "prosemirror-state"
 import { DecorationSet } from "prosemirror-view"
 import { proseMirrorSchema } from "../schema.ts"
+import { findDescendant, installFakeDom, makeFakeHost } from "../test-helpers.ts"
 import { createChecklistNodeView } from "./checklist-view.ts"
-import { findDescendant, installFakeDom, makeFakeHost } from "./test-dom.ts"
 
 const restoreHooks: Array<() => void> = []
 

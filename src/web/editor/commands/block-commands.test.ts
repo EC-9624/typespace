@@ -1,48 +1,21 @@
 import { describe, expect, it } from "@effect/vitest"
-import { EditorState, NodeSelection, TextSelection } from "prosemirror-state"
-import { type BlockNode, TypespaceDoc } from "@typespace/shared/domain/document"
-import { createEditorPlugins } from "../plugins.ts"
-import { proseMirrorSchema } from "../schema.ts"
+import { NodeSelection, TextSelection } from "prosemirror-state"
+import { makeState, requireState, requireValue, selectText } from "../test-helpers.ts"
 import {
   applySlashItem,
   blockKindFromNode,
   deleteTopLevelBlock,
+  deleteTopLevelBlockTr,
   detectSlashQueryRange,
   duplicateTopLevelBlock,
   focusDocumentEnd,
   focusDocumentStart,
   insertBlock,
   moveTopLevelBlock,
-  nextHeadingId,
   reorderTopLevelBlock,
   setBlockType,
   topLevelBlockAt,
 } from "./block-commands.ts"
-
-function makeState(content: ReadonlyArray<BlockNode>): EditorState {
-  const doc = TypespaceDoc.make({
-    type: "doc",
-    content: [...content],
-  })
-
-  return EditorState.create({
-    schema: proseMirrorSchema,
-    doc: proseMirrorSchema.nodeFromJSON(doc),
-    plugins: [...createEditorPlugins()],
-  })
-}
-
-function selectText(state: EditorState, from: number, to = from): EditorState {
-  return state.apply(state.tr.setSelection(TextSelection.create(state.doc, from, to)))
-}
-
-function requireState(next: EditorState | null): EditorState {
-  if (next === null) {
-    throw new Error("Expected command to produce a next EditorState")
-  }
-
-  return next
-}
 
 describe("blockKindFromNode", () => {
   it("maps headings, containers, media blocks, and paragraphs to BlockKind", () => {
@@ -59,17 +32,6 @@ describe("blockKindFromNode", () => {
       blockKindFromNode(state.doc.child(2)),
       blockKindFromNode(state.doc.child(3)),
     ]).toEqual(["heading1", "heading2", "callout", "paragraph"])
-  })
-})
-
-describe("nextHeadingId", () => {
-  it("picks the lowest unused h-N identifier", () => {
-    const state = makeState([
-      { type: "heading", attrs: { id: "h-1", level: 1 }, content: [{ type: "text", text: "One" }] },
-      { type: "heading", attrs: { id: "h-3", level: 2 }, content: [{ type: "text", text: "Three" }] },
-    ])
-
-    expect(nextHeadingId(state.doc)).toBe("h-2")
   })
 })
 
@@ -96,18 +58,18 @@ describe("detectSlashQueryRange", () => {
 })
 
 describe("setBlockType", () => {
-  it("converts textblocks by index and preserves heading id across H1 and H2", () => {
+  it("converts textblocks by index between H1 and H2 while preserving text", () => {
     const base = makeState([
-      { type: "heading", attrs: { id: "sec-1", level: 1 }, content: [{ type: "text", text: "Title" }] },
+      { type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "Title" }] },
     ])
 
     const asH2 = requireState(setBlockType(base, "heading2", 0))
     const heading = asH2.doc.child(0)
 
-    expect({ type: heading.type.name, level: heading.attrs.level, id: heading.attrs.id }).toEqual({
+    expect({ type: heading.type.name, level: heading.attrs.level, text: heading.textContent }).toEqual({
       type: "heading",
       level: 2,
-      id: "sec-1",
+      text: "Title",
     })
     expect(base.doc.child(0).attrs.level).toBe(1)
   })
@@ -144,13 +106,20 @@ describe("insertBlock", () => {
         kind: "image_block",
         afterBlockIndex: 0,
         src: "https://example.com/photo.png",
-        caption: "Sketch",
       }),
     )
 
-    expect(next.doc.childCount).toBe(2)
-    expect(next.doc.child(1).type.name).toBe("image_block")
-    expect(next.selection instanceof NodeSelection).toBe(true)
+    expect({
+      childCount: next.doc.childCount,
+      type: next.doc.child(1).type.name,
+      src: next.doc.child(1).attrs.src,
+      isNodeSelection: next.selection instanceof NodeSelection,
+    }).toEqual({
+      childCount: 2,
+      type: "image_block",
+      src: "https://example.com/photo.png",
+      isNodeSelection: true,
+    })
   })
 
   it("replaces an empty active paragraph in place when afterBlockIndex is omitted", () => {
@@ -241,15 +210,37 @@ describe("reorderTopLevelBlock", () => {
 })
 
 describe("duplicateTopLevelBlock", () => {
-  it("assigns a fresh heading id when duplicating a heading", () => {
+  it("duplicates a heading preserving its level and content", () => {
     const base = makeState([
-      { type: "heading", attrs: { id: "h-1", level: 2 }, content: [{ type: "text", text: "Section" }] },
+      { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Section" }] },
     ])
 
     const duplicated = requireState(duplicateTopLevelBlock(base, 0))
 
     expect(duplicated.doc.childCount).toBe(2)
-    expect(duplicated.doc.child(1).attrs.id).toBe("h-2")
+    expect({
+      level: duplicated.doc.child(1).attrs.level,
+      text: duplicated.doc.child(1).textContent,
+    }).toEqual({ level: 2, text: "Section" })
+  })
+})
+
+describe("deleteTopLevelBlockTr", () => {
+  it("builds a deletion transaction for multi-block documents and resets single-block documents", () => {
+    const multi = makeState([
+      { type: "paragraph", content: [{ type: "text", text: "First" }] },
+      { type: "paragraph", content: [{ type: "text", text: "Second" }] },
+    ])
+
+    const multiTr = requireValue(
+      deleteTopLevelBlockTr(multi, 0, multi.doc.child(0).nodeSize),
+      "Expected delete transaction",
+    )
+
+    const afterMulti = multi.apply(multiTr)
+
+    expect(afterMulti.doc.childCount).toBe(1)
+    expect(afterMulti.doc.child(0).textContent).toBe("Second")
   })
 })
 

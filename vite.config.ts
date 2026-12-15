@@ -1,23 +1,17 @@
-import path from "node:path"
 import tailwindcss from "@tailwindcss/vite"
 import { defineConfig } from "vite"
 
-const rootDir = import.meta.dirname
-
 export default defineConfig({
-  root: path.resolve(rootDir, "apps/web"),
   plugins: [tailwindcss()],
   server: {
-    host: true,
     port: 5173,
-    allowedHosts: true,
     proxy: {
       "/api": "http://localhost:3001",
       "/media": "http://localhost:3001",
     },
   },
   build: {
-    outDir: path.resolve(rootDir, "dist"),
+    outDir: "dist",
     emptyOutDir: true,
     rolldownOptions: {
       output: {

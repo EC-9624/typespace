@@ -128,21 +128,21 @@ const table = sqliteTable("session", {
 
 - **Export only intentional public surface**: Keep internal helpers, row codecs, sub-schemas, and internal component `Props` schemas unexported so every `export` documents a real contract.
 - **Align module exports with filenames and Effect roles**:
-  - Pure logic / helpers (`export.ts`, `repo-helpers.ts`, `block-commands.ts`): export named pure functions (primary export matching filename when the module represents one main function).
+  - Pure logic / helpers (`export.ts`, `filesystem.ts`, `block-commands.ts`): export named pure functions (primary export matching filename when the module represents one main function).
   - Effect services (`media-client.ts`, `workspace-sync.ts`): export the `Context.Service` tag (`ClientMediaService`, `EditorEngineService`) and explicit `Layer` constructors (`localMediaClientLayer`, `httpMediaClientLayer`).
-  - UI features (`sidebar.ts`, `header.ts`): export the `Html.component` (`Sidebar`, `Header`) and its `Events` schema (`SidebarEvents`, `HeaderEvents`).
+  - UI features (`sidebar.ts`, `search-palette.ts`): export the `Html.component` (`Sidebar`, `SearchPalette`) and its `Events` schema (`SidebarEvents`, `SearchPaletteEvents`); stateless views (`header.ts`, `undo-toast.ts`) export a pure `render*` helper.
   - Thin wiring & pure declarations (`schema.ts`, `contract.ts`, `contracts.ts`, `typespace-api.ts`, `services.ts`, `main.ts`, `index.ts`, thin `features/*/handler.ts`): no standalone unit test file required.
 - **No internal barrel re-exports**: Import symbols directly from their owning leaf module instead of re-exporting them through sibling components.
 
 ### Testing
 
-- **Co-locate 1:1 with the module under test** (`export.ts` → `export.test.ts`, `block-commands.ts` → `block-commands.test.ts`, `sidebar.ts` → `sidebar.test.ts`). Test files must respect the same layer boundaries as production code (e.g., `packages/shared/src/**/*.test.ts` never imports from `apps/web/src/editor/` or `apps/web/src/ui/`).
-- **Cover every exported runtime symbol**: Each behavioral module's `*.test.ts` file should contain a `describe("<exportedSymbol>", ...)` block for every exported runtime function, `Layer`, `Mount`, or `Html.component` (thin declaration/wiring files and HTTP route handlers are covered via `tsc`, contract suites, and `apps/server/src/http/router.test.ts`).
+- **Co-locate 1:1 with the module under test** (`export.ts` → `export.test.ts`, `block-commands.ts` → `block-commands.test.ts`, `sidebar.ts` → `sidebar.test.ts`). Test files must respect the same layer boundaries as production code (e.g., `src/shared/**/*.test.ts` never imports from `src/web/editor/` or `src/web/ui/`).
+- **Cover every exported runtime symbol**: Each behavioral module's `*.test.ts` file should contain a `describe("<exportedSymbol>", ...)` block for every exported runtime function, `Layer`, `Mount`, or `Html.component` (thin declaration/wiring files and HTTP route handlers are covered via `tsc`, repository tests, and `src/server/http/router.test.ts`).
 - **One behavior per test, grouped by `describe`**: Keep each test focused on a single capability (Arrange → Act → Assert). Avoid kitchen-sink tests that chain unrelated scenarios in a single `it` block.
 - **Prefer small fixture builders over copy-paste setup**: Extract lightweight local builders (`makeStory`, `makeDoc`, `makeState`) so splitting tests stays concise.
 - **Use `it(...)` for pure synchronous code and `it.effect(...)` for Effects**: Do not wrap pure synchronous assertions in `Effect.sync`.
 - **Use deterministic Effect primitives**: Use `TestClock.adjust(...)` for sleeps/debounces, `Deferred`/`Queue`/`Latch` completed inside the target fiber for async synchronization, and `TestService` + `Layer.effectContext` for stateful fakes with failure injection. Never use `vi.mock` or `Effect.yieldNow` to paper over race conditions.
-- **Share contract suites across swappable implementations**: When multiple layers implement the same service (such as `InMemoryServerRepoLayer` and `DrizzleServerRepoLayer`), put behavioral tests in a shared `*.contract.ts` helper and run it against each implementation.
+- **Test persistence against real SQLite `:memory:`**: Run server repository and HTTP transport tests against `DrizzleServerRepoLayer` + `sqliteDbLayer(":memory:")` rather than maintaining a parallel fake repository.
 - **Never hide assertions behind `if` branches**: Assert the discriminant and unwrap (or call `expect.unreachable()`) so a failed precondition cannot silently skip assertions.
 
 ```ts

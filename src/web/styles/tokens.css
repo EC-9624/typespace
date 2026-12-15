@@ -1,0 +1,45 @@
+/* Typespace Canonical Design System Tokens (see DESIGN.md) */
+
+:root {
+  color-scheme: light dark;
+  --ed-canvas: light-dark(#FAF9F6, #111215);
+  --ed-sidebar: light-dark(#F5F3EE, #141519);
+  --ed-elevated: light-dark(#FFFFFF, #1A1C22);
+  --ed-subtle: light-dark(#F1EFEA, #171920);
+  --ed-subtle-hover: light-dark(#E9E6DF, #21242E);
+  --ed-border: light-dark(#E8E5DE, #22252E);
+  --ed-border-strong: light-dark(#D5D1C7, #323745);
+  --ed-ink: light-dark(#1A1917, #EDEDEF);
+  --ed-ink-2: light-dark(#625F58, #989CA8);
+  --ed-ink-muted: light-dark(#9D9990, #5C606E);
+  --ed-accent: light-dark(#C85A32, #E07A5F);
+  --ed-accent-soft: light-dark(rgba(200, 90, 50, 0.11), rgba(224, 122, 95, 0.16));
+  --ed-highlight: light-dark(#F3E6C8, rgba(217, 155, 76, 0.24));
+  --ed-code-bg: light-dark(#EFECE6, #20232D);
+  --ed-code-block-bg: light-dark(#F4F2EC, #15171E);
+  --ed-bubble-bg: light-dark(#1A1917, #20232C);
+  --ed-bubble-ink: light-dark(#FAF9F6, #F3F4F6);
+  --ed-bubble-hover: light-dark(rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.11));
+  --ed-bubble-border: light-dark(rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.1));
+  --ed-scrim: light-dark(rgba(26, 25, 23, 0.14), rgba(0, 0, 0, 0.5));
+  --ed-shadow-pop: 0 12px 32px -8px rgba(24, 22, 18, 0.13), 0 2px 8px -2px rgba(24, 22, 18, 0.06);
+  --ed-shadow-drag: 0 14px 34px -8px rgba(24, 22, 18, 0.14), 0 0 0 1px var(--ed-border-strong);
+  accent-color: var(--ed-accent);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ed-shadow-pop: 0 18px 42px -8px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.07);
+    --ed-shadow-drag: 0 18px 42px -8px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--ed-border-strong);
+  }
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --ed-shadow-pop: 0 18px 42px -8px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --ed-shadow-drag: 0 18px 42px -8px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--ed-border-strong);
+}

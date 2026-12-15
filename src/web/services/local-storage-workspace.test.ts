@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Layer, Option } from "effect"
-import { PageId, seedFolders, seedPages } from "@typespace/shared/domain/document"
-import { WorkspaceSnapshot, WorkspaceStorageError, WorkspaceStorageService } from "@typespace/shared/domain/workspace"
+import { PageId, seedFolders, seedPages } from "../../shared/domain/document.ts"
+import { WorkspaceSnapshot, WorkspaceStorageError, WorkspaceStorageService } from "../../shared/domain/workspace.ts"
 import { LocalStorageWorkspaceLayer, inMemoryWorkspaceStorageLayer } from "./local-storage-workspace.ts"
 
 const sampleSnapshot = WorkspaceSnapshot.make({

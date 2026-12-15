@@ -2,14 +2,14 @@ import { describe, expect, it } from "@effect/vitest"
 import { Effect, Fiber, Layer, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { TestClock } from "effect/testing"
-import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "@typespace/shared/api/contracts"
-import { defaultWorkspaceId } from "@typespace/shared/domain/document"
+import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "../../shared/api/contracts.ts"
+import { defaultWorkspaceId } from "../../shared/domain/document.ts"
+import { typespaceHttpClientLayer } from "./api-client.ts"
 import {
   WorkspaceEvent,
   WorkspaceEventsClient,
   httpWorkspaceEventsLayer,
   noopWorkspaceEventsLayer,
-  parseSseChunk,
 } from "./workspace-events.ts"
 
 const encoder = new TextEncoder()
@@ -45,44 +45,31 @@ function makeChangeEvent(overrides?: {
   })
 }
 
-describe("parseSseChunk", () => {
-  it("parses connected, workspace_change, and ignores keepalive comment lines", () => {
-    const raw = [
-      ": keepalive",
-      "",
-      "event: connected",
-      `data: {"workspaceId":"${defaultWorkspaceId}"}`,
-      "",
-      "event: workspace_change",
-      `data: ${JSON.stringify(makeChangeEvent())}`,
-      "",
-      "",
-    ].join("\n")
-
-    const result = parseSseChunk(raw)
-
-    expect(result.frames).toEqual([
-      { event: "connected", data: `{"workspaceId":"${defaultWorkspaceId}"}` },
-      { event: "workspace_change", data: JSON.stringify(makeChangeEvent()) },
-    ])
-    expect(result.state.remainder).toBe("")
+function makeEventsLayer(args: {
+  readonly onFetch: (
+    input: string | URL | globalThis.Request,
+    init?: RequestInit,
+  ) => Promise<Response>
+  readonly clientId?: string | undefined
+  readonly apiToken?: string | undefined
+  readonly initialReconnectDelayMs?: number | undefined
+  readonly maxReconnectDelayMs?: number | undefined
+}) {
+  const fetchImpl: typeof globalThis.fetch = Object.assign(args.onFetch, {
+    preconnect: globalThis.fetch.preconnect,
   })
 
-  it("reassembles frames split across chunk boundaries and CRLF endings", () => {
-    const first = parseSseChunk("event: workspace_cha")
-    const second = parseSseChunk("nge\r\ndata: {\"a\":1}\r\n", first.state)
-    const third = parseSseChunk("data: {\"b\":2}\r\n\r\n", second.state)
+  const httpLayer = typespaceHttpClientLayer("http://localhost:3001", {
+    clientId: args.clientId,
+    apiToken: args.apiToken,
+  }).pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetchImpl)))
 
-    expect(first.frames).toEqual([])
-    expect(second.frames).toEqual([])
-    expect(third.frames).toEqual([
-      {
-        event: "workspace_change",
-        data: "{\"a\":1}\n{\"b\":2}",
-      },
-    ])
-  })
-})
+  return httpWorkspaceEventsLayer(defaultWorkspaceId, {
+    clientId: args.clientId,
+    initialReconnectDelayMs: args.initialReconnectDelayMs,
+    maxReconnectDelayMs: args.maxReconnectDelayMs,
+  }).pipe(Layer.provide(httpLayer))
+}
 
 describe("noopWorkspaceEventsLayer", () => {
   it.effect("completes silently without emitting any events", () =>
@@ -102,28 +89,22 @@ describe("httpWorkspaceEventsLayer", () => {
       const remoteChange = makeChangeEvent({ clientId: "tab-other", entityId: "page-remote" })
       const capturedRequests: Array<Request> = []
 
-      const mockFetch: typeof globalThis.fetch = Object.assign(
-        (input: string | URL | globalThis.Request, init?: RequestInit) => {
-          const request = new Request(input, init)
-          capturedRequests.push(request)
+      const layer = makeEventsLayer({
+        onFetch: (input, init) => {
+          capturedRequests.push(new Request(input, init))
 
           return Promise.resolve(
             makeSseResponse([
               `: keepalive\n\nevent: connected\ndata: {"workspaceId":"${defaultWorkspaceId}"}\n\n`,
+              `event: connected\ndata: {"workspaceId":"${defaultWorkspaceId}"}\n\n`,
               `event: workspace_change\ndata: ${JSON.stringify(selfChange)}\n\n`,
               `event: workspace_change\ndata: ${JSON.stringify(remoteChange)}\n\n`,
             ]),
           )
         },
-        { preconnect: globalThis.fetch.preconnect },
-      )
-
-      const layer = httpWorkspaceEventsLayer({
-        baseUrl: "http://localhost:3001",
-        workspaceId: defaultWorkspaceId,
         clientId: "tab-self",
         apiToken: "my-secret",
-      }).pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, mockFetch)))
+      })
 
       const collected = yield* Effect.gen(function* () {
         const client = yield* WorkspaceEventsClient
@@ -151,8 +132,8 @@ describe("httpWorkspaceEventsLayer", () => {
     Effect.gen(function* () {
       const validChange = makeChangeEvent({ clientId: "tab-other", entityId: "page-valid" })
 
-      const mockFetch: typeof globalThis.fetch = Object.assign(
-        () =>
+      const layer = makeEventsLayer({
+        onFetch: () =>
           Promise.resolve(
             makeSseResponse([
               `event: connected\ndata: {"workspaceId":"${defaultWorkspaceId}"}\n\n`,
@@ -160,14 +141,8 @@ describe("httpWorkspaceEventsLayer", () => {
               `event: workspace_change\ndata: ${JSON.stringify(validChange)}\n\n`,
             ]),
           ),
-        { preconnect: globalThis.fetch.preconnect },
-      )
-
-      const layer = httpWorkspaceEventsLayer({
-        baseUrl: "http://localhost:3001",
-        workspaceId: defaultWorkspaceId,
         clientId: "tab-self",
-      }).pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, mockFetch)))
+      })
 
       const collected = yield* Effect.gen(function* () {
         const client = yield* WorkspaceEventsClient
@@ -182,12 +157,12 @@ describe("httpWorkspaceEventsLayer", () => {
     }),
   )
 
-  it.effect("reconnects with bounded exponential backoff and transitions Reconnecting -> Offline -> Connected", () =>
+  it.effect("reconnects with bounded exponential backoff and resets failures after Connected", () =>
     Effect.gen(function* () {
       const attempts = { count: 0 }
 
-      const mockFetch: typeof globalThis.fetch = Object.assign(
-        () => {
+      const layer = makeEventsLayer({
+        onFetch: () => {
           attempts.count += 1
 
           if (attempts.count <= 3) {
@@ -200,22 +175,15 @@ describe("httpWorkspaceEventsLayer", () => {
             ]),
           )
         },
-        { preconnect: globalThis.fetch.preconnect },
-      )
-
-      const layer = httpWorkspaceEventsLayer({
-        baseUrl: "http://localhost:3001",
-        workspaceId: defaultWorkspaceId,
         clientId: "tab-self",
         initialReconnectDelayMs: 100,
         maxReconnectDelayMs: 250,
-        offlineThreshold: 3,
-      }).pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, mockFetch)))
+      })
 
       const fiber = yield* Effect.gen(function* () {
         const client = yield* WorkspaceEventsClient
 
-        return yield* client.stream.pipe(Stream.take(4), Stream.runCollect)
+        return yield* client.stream.pipe(Stream.take(5), Stream.runCollect)
       }).pipe(Effect.provide(layer), Effect.forkScoped)
 
       // Attempt 1 fails immediately -> sleeps 100ms (still 1 attempt at 99ms)
@@ -234,6 +202,7 @@ describe("httpWorkspaceEventsLayer", () => {
         WorkspaceEvent.cases.Reconnecting.make({}),
         WorkspaceEvent.cases.Offline.make({}),
         WorkspaceEvent.cases.Connected.make({}),
+        WorkspaceEvent.cases.Reconnecting.make({}),
       ])
       expect({
         attemptsBeforeFirstRetry,
@@ -242,6 +211,35 @@ describe("httpWorkspaceEventsLayer", () => {
         attemptsBeforeFirstRetry: 1,
         totalAttempts: 4,
       })
+    }),
+  )
+
+  it.effect("stops reconnecting cleanly when interrupted during backoff sleep", () =>
+    Effect.gen(function* () {
+      const attempts = { count: 0 }
+
+      const layer = makeEventsLayer({
+        onFetch: () => {
+          attempts.count += 1
+
+          return Promise.resolve(new Response("Unavailable", { status: 503 }))
+        },
+        clientId: "tab-self",
+        initialReconnectDelayMs: 100,
+        maxReconnectDelayMs: 250,
+      })
+
+      const fiber = yield* Effect.gen(function* () {
+        const client = yield* WorkspaceEventsClient
+
+        return yield* Stream.runDrain(client.stream)
+      }).pipe(Effect.provide(layer), Effect.forkScoped)
+
+      yield* TestClock.adjust("50 millis")
+      yield* Fiber.interrupt(fiber)
+      yield* TestClock.adjust("500 millis")
+
+      expect(attempts.count).toBe(1)
     }),
   )
 })

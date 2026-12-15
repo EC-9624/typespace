@@ -1,39 +1,32 @@
 import { Effect, Layer, Option, Ref, Schema } from "effect"
-import { Folder, FolderId, Page, PageId, Theme, TypespaceDoc } from "@typespace/shared/domain/document"
-import { FileKind, defaultFileKind } from "@typespace/shared/domain/file-kinds"
-import { DirectoryLayout, WorkspaceView } from "@typespace/shared/domain/views"
-import { WorkspaceSnapshot, WorkspaceStorageError, WorkspaceStorageService } from "@typespace/shared/domain/workspace"
+import { Folder, Page, defaultFileKind } from "../../shared/domain/document.ts"
+import {
+  WorkspaceSnapshot,
+  WorkspaceStorageError,
+  WorkspaceStorageService,
+} from "../../shared/domain/workspace.ts"
 
 const STORAGE_KEY = "typespace_studio_v2"
 
 const StoredFolder = Schema.Struct({
-  id: FolderId,
-  parentId: Schema.optionalKey(Schema.NullOr(FolderId)),
-  name: Schema.NonEmptyString,
-  isOpen: Schema.Boolean,
+  ...Folder.fields,
+  parentId: Folder.fields.parentId.pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
 })
 
 const StoredPage = Schema.Struct({
-  id: PageId,
-  folderId: Schema.NullOr(FolderId),
-  kind: Schema.optionalKey(FileKind),
-  title: Schema.String,
-  doc: TypespaceDoc,
+  ...Page.fields,
+  kind: Page.fields.kind.pipe(Schema.withDecodingDefaultKey(Effect.succeed(defaultFileKind))),
 })
 
 const StoredWorkspaceSnapshot = Schema.Struct({
-  theme: Theme,
+  ...WorkspaceSnapshot.fields,
   folders: Schema.Array(StoredFolder),
   pages: Schema.Array(StoredPage),
-  activePageId: Schema.NullOr(PageId),
-  activeView: Schema.optionalKey(WorkspaceView),
-  directoryLayout: Schema.optionalKey(DirectoryLayout),
 })
 
 const StoredWorkspaceSnapshotJson = Schema.fromJsonString(StoredWorkspaceSnapshot)
-const WorkspaceSnapshotJson = Schema.fromJsonString(WorkspaceSnapshot)
 const decodeStoredSnapshotJson = Schema.decodeUnknownOption(StoredWorkspaceSnapshotJson)
-const encodeSnapshotJson = Schema.encodeSync(WorkspaceSnapshotJson)
+const encodeSnapshotJson = Schema.encodeSync(StoredWorkspaceSnapshotJson)
 
 export const LocalStorageWorkspaceLayer: Layer.Layer<WorkspaceStorageService> = Layer.sync(
   WorkspaceStorageService,
@@ -47,7 +40,7 @@ export const LocalStorageWorkspaceLayer: Layer.Layer<WorkspaceStorageService> = 
           catch: (cause) => new WorkspaceStorageError({ operation: "localStorage.getItem", cause }),
         })
 
-        return raw === null ? Option.none() : Option.map(decodeStoredSnapshotJson(raw), normalizeStoredSnapshot)
+        return raw === null ? Option.none() : decodeStoredSnapshotJson(raw)
       }).pipe(Effect.withSpan("LocalStorageWorkspace.load")),
       save: Effect.fn("LocalStorageWorkspace.save")(function* (snapshot: WorkspaceSnapshot) {
         if (typeof globalThis.localStorage === "undefined") return
@@ -64,7 +57,9 @@ export const LocalStorageWorkspaceLayer: Layer.Layer<WorkspaceStorageService> = 
     }),
 )
 
-export function inMemoryWorkspaceStorageLayer(initial?: WorkspaceSnapshot): Layer.Layer<WorkspaceStorageService> {
+export function inMemoryWorkspaceStorageLayer(
+  initial?: WorkspaceSnapshot,
+): Layer.Layer<WorkspaceStorageService> {
   return Layer.effect(
     WorkspaceStorageService,
     Effect.gen(function* () {
@@ -79,29 +74,4 @@ export function inMemoryWorkspaceStorageLayer(initial?: WorkspaceSnapshot): Laye
       return WorkspaceStorageService.of({ load, save })
     }),
   )
-}
-
-function normalizeStoredSnapshot(
-  stored: typeof StoredWorkspaceSnapshot.Type,
-): WorkspaceSnapshot {
-  return WorkspaceSnapshot.make({
-    ...stored,
-    folders: stored.folders.map((folder) =>
-      Folder.make({
-        id: folder.id,
-        parentId: folder.parentId ?? null,
-        name: folder.name,
-        isOpen: folder.isOpen,
-      }),
-    ),
-    pages: stored.pages.map((page) =>
-      Page.make({
-        id: page.id,
-        folderId: page.folderId,
-        kind: page.kind ?? defaultFileKind,
-        title: page.title,
-        doc: page.doc,
-      }),
-    ),
-  })
 }

@@ -2,12 +2,12 @@ import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
 import { FolderId, PageId, WorkspaceId } from "../domain/document.ts"
 import {
+  ApiStorageError,
   FolderNotFoundError,
   InvalidMediaError,
   MediaNotFoundError,
   PageNotFoundError,
   VersionConflictError,
-  WorkspaceStorageError,
 } from "../domain/workspace.ts"
 import {
   CreateFolderInput,
@@ -30,7 +30,7 @@ const PageNotFound404 = PageNotFoundError.pipe(HttpApiSchema.status(404))
 const FolderNotFound404 = FolderNotFoundError.pipe(HttpApiSchema.status(404))
 const MediaNotFound404 = MediaNotFoundError.pipe(HttpApiSchema.status(404))
 const VersionConflict409 = VersionConflictError.pipe(HttpApiSchema.status(409))
-const WorkspaceStorage500 = WorkspaceStorageError.pipe(HttpApiSchema.status(500))
+const WorkspaceStorage500 = ApiStorageError.pipe(HttpApiSchema.status(500))
 
 const WorkspacesGroup = HttpApiGroup.make("workspaces").add(
   HttpApiEndpoint.get("getTree", "/api/workspaces/:wsId/tree", {

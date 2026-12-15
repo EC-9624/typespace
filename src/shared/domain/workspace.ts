@@ -1,6 +1,5 @@
 import { Context, Effect, Option, Schema } from "effect"
-import { Folder, Page, PageId, Theme, TypespaceDoc } from "./document.ts"
-import { DirectoryLayout, WorkspaceView } from "./views.ts"
+import { DirectoryLayout, Folder, Page, PageId, Theme, TypespaceDoc, WorkspaceView } from "./document.ts"
 
 export const WorkspaceSnapshot = Schema.Struct({
   theme: Theme,
@@ -27,15 +26,19 @@ export class FolderNotFoundError extends Schema.TaggedError<
   folderId: Schema.String,
 }) {}
 
-export class VersionConflictError extends Schema.TaggedError<
-  VersionConflictError,
-  { readonly brand: unique symbol }
->()("VersionConflictError", {
+export const VersionConflictInfo = Schema.Struct({
   pageId: PageId,
   expectedVersion: Schema.Finite,
   serverVersion: Schema.Finite,
   serverDoc: TypespaceDoc,
-}) {}
+})
+
+export interface VersionConflictInfo extends Schema.Schema.Type<typeof VersionConflictInfo> {}
+
+export class VersionConflictError extends Schema.TaggedError<
+  VersionConflictError,
+  { readonly brand: unique symbol }
+>()("VersionConflictError", VersionConflictInfo) {}
 
 export class WorkspaceStorageError extends Schema.TaggedError<
   WorkspaceStorageError,
@@ -43,6 +46,13 @@ export class WorkspaceStorageError extends Schema.TaggedError<
 >()("WorkspaceStorageError", {
   operation: Schema.String,
   cause: Schema.Defect(),
+}) {}
+
+export class ApiStorageError extends Schema.TaggedError<
+  ApiStorageError,
+  { readonly brand: unique symbol }
+>()("ApiStorageError", {
+  operation: Schema.String,
 }) {}
 
 export class InvalidMediaError extends Schema.TaggedError<
@@ -65,15 +75,6 @@ export const PageVersionEntry = Schema.Struct({
 })
 
 export interface PageVersionEntry extends Schema.Schema.Type<typeof PageVersionEntry> {}
-
-export const VersionConflictInfo = Schema.Struct({
-  pageId: PageId,
-  expectedVersion: Schema.Finite,
-  serverVersion: Schema.Finite,
-  serverDoc: TypespaceDoc,
-})
-
-export interface VersionConflictInfo extends Schema.Schema.Type<typeof VersionConflictInfo> {}
 
 export const WorkspaceLoadResult = Schema.Struct({
   snapshot: Schema.NullOr(WorkspaceSnapshot),

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
-import { type BlockNode, FolderId, Page, PageId, TypespaceDoc } from "./document.ts"
-import { defaultFileKind } from "./file-kinds.ts"
+import { type BlockNode, FolderId, Page, PageId, TypespaceDoc, defaultFileKind } from "./document.ts"
 import { exportPageToMarkdown } from "./export.ts"
 
 function makePage(content: ReadonlyArray<BlockNode>, title = "Quiet Tools"): Page {
@@ -101,11 +100,17 @@ describe("exportPageToMarkdown", () => {
           type: "image_block",
           attrs: { src: "javascript:alert(3)", caption: "Bad img", widthPct: 100 },
         },
+        {
+          type: "image_block",
+          attrs: { src: "data:image/svg+xml;base64,PHN2Zz4=", caption: "Svg img", widthPct: 100 },
+        },
       ],
       "Safe",
     )
 
-    expect(exportPageToMarkdown(page)).toBe(["# Safe", "js obf vbs data ftp", "![Bad img]()"].join("\n\n"))
+    expect(exportPageToMarkdown(page)).toBe(
+      ["# Safe", "js obf vbs data ftp", "![Bad img]()", "![Svg img]()"].join("\n\n"),
+    )
   })
 
   it("falls back to Untitled and preserves multi-line blockquote and callout prefixes", () => {

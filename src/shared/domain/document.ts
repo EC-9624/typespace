@@ -1,5 +1,14 @@
 import { Match, Schema } from "effect"
-import { FileKind, defaultFileKind } from "./file-kinds.ts"
+
+export const FileKind = Schema.Literals(["note"])
+
+export type FileKind = typeof FileKind.Type
+
+export const defaultFileKind: FileKind = "note"
+
+export const DirectoryLayout = Schema.Literals(["list", "grid"])
+
+export type DirectoryLayout = typeof DirectoryLayout.Type
 
 export const PageId = Schema.NonEmptyString.pipe(Schema.brand("PageId"))
 
@@ -98,6 +107,42 @@ export const Page = Schema.Struct({
 })
 
 export interface Page extends Schema.Schema.Type<typeof Page> {}
+
+export const WorkspaceView = Schema.TaggedUnion({
+  Directory: { folderId: Schema.NullOr(FolderId) },
+  File: { pageId: PageId },
+})
+
+export type WorkspaceView = typeof WorkspaceView.Type
+
+export function rootDirectoryView(): WorkspaceView {
+  return WorkspaceView.cases.Directory.make({ folderId: null })
+}
+
+export function directoryView(folderId: FolderId | null): WorkspaceView {
+  return WorkspaceView.cases.Directory.make({ folderId })
+}
+
+export function fileView(pageId: PageId): WorkspaceView {
+  return WorkspaceView.cases.File.make({ pageId })
+}
+
+export const isSameWorkspaceView: (a: WorkspaceView, b: WorkspaceView) => boolean =
+  Schema.toEquivalence(WorkspaceView)
+
+export function displayPageTitle(title: string): string {
+  const trimmed = title.trim()
+
+  return trimmed.length > 0 ? trimmed : "Untitled"
+}
+
+export function formatPlainTextSnippet(plainText: string, maxLength = 104): string {
+  const collapsed = plainText.replace(/\s+/g, " ").trim()
+
+  if (collapsed.length <= maxLength) return collapsed
+
+  return `${collapsed.slice(0, maxLength - 1).trimEnd()}…`
+}
 
 export function defaultEmptyDoc(): TypespaceDoc {
   return TypespaceDoc.make({

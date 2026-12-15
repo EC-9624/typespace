@@ -1,8 +1,8 @@
 import { Schema } from "effect"
-import type { IconName } from "../icons/icon-paths.ts"
+import type { IconName } from "../icons.ts"
 import type { BlockNode } from "./document.ts"
 
-export const BlockRegistryId = Schema.Literals([
+export const BlockKind = Schema.Literals([
   "paragraph",
   "heading1",
   "heading2",
@@ -14,14 +14,14 @@ export const BlockRegistryId = Schema.Literals([
   "image_block",
 ])
 
-export type BlockRegistryId = typeof BlockRegistryId.Type
+export type BlockKind = typeof BlockKind.Type
 
 export const BlockCategory = Schema.Literals(["text", "structure", "media"])
 
 export type BlockCategory = typeof BlockCategory.Type
 
 export interface BlockDescriptor {
-  readonly id: BlockRegistryId
+  readonly id: BlockKind
   readonly nodeType: BlockNode["type"]
   readonly defaultAttrs?: NonNullable<BlockNode["attrs"]>
   readonly label: string
@@ -29,13 +29,12 @@ export interface BlockDescriptor {
   readonly description: string
   readonly icon: IconName
   readonly keywords: ReadonlyArray<string>
-  readonly shortcutHint?: string
+  readonly shortcutHint: string
   readonly category: BlockCategory
   readonly turnInto: boolean
-  readonly markdownTrigger?: string
 }
 
-const BLOCK_DESCRIPTORS: Record<BlockRegistryId, BlockDescriptor> = {
+const BLOCK_DESCRIPTORS: Record<BlockKind, BlockDescriptor> = {
   paragraph: {
     id: "paragraph",
     nodeType: "paragraph",
@@ -60,7 +59,6 @@ const BLOCK_DESCRIPTORS: Record<BlockRegistryId, BlockDescriptor> = {
     shortcutHint: "#",
     category: "text",
     turnInto: true,
-    markdownTrigger: "# ",
   },
   heading2: {
     id: "heading2",
@@ -74,7 +72,6 @@ const BLOCK_DESCRIPTORS: Record<BlockRegistryId, BlockDescriptor> = {
     shortcutHint: "##",
     category: "text",
     turnInto: true,
-    markdownTrigger: "## ",
   },
   checklist_item: {
     id: "checklist_item",
@@ -88,7 +85,6 @@ const BLOCK_DESCRIPTORS: Record<BlockRegistryId, BlockDescriptor> = {
     shortcutHint: "[]",
     category: "structure",
     turnInto: true,
-    markdownTrigger: "[] ",
   },
   callout: {
     id: "callout",
@@ -113,7 +109,6 @@ const BLOCK_DESCRIPTORS: Record<BlockRegistryId, BlockDescriptor> = {
     shortcutHint: ">",
     category: "text",
     turnInto: true,
-    markdownTrigger: "> ",
   },
   code_block: {
     id: "code_block",
@@ -127,7 +122,6 @@ const BLOCK_DESCRIPTORS: Record<BlockRegistryId, BlockDescriptor> = {
     shortcutHint: "```",
     category: "structure",
     turnInto: true,
-    markdownTrigger: "```",
   },
   horizontal_rule: {
     id: "horizontal_rule",
@@ -140,7 +134,6 @@ const BLOCK_DESCRIPTORS: Record<BlockRegistryId, BlockDescriptor> = {
     shortcutHint: "---",
     category: "structure",
     turnInto: false,
-    markdownTrigger: "---",
   },
   image_block: {
     id: "image_block",
@@ -169,8 +162,8 @@ export const BLOCK_REGISTRY: ReadonlyArray<BlockDescriptor> = [
   BLOCK_DESCRIPTORS.image_block,
 ]
 
-export const TURN_INTO_BLOCK_IDS: ReadonlyArray<BlockRegistryId> = BLOCK_REGISTRY.flatMap(
-  (entry) => (entry.turnInto ? [entry.id] : []),
+export const TURN_INTO_BLOCKS: ReadonlyArray<BlockDescriptor> = BLOCK_REGISTRY.filter(
+  (entry) => entry.turnInto,
 )
 
 export function filterBlockRegistry(query: string): ReadonlyArray<BlockDescriptor> {
@@ -188,6 +181,6 @@ export function filterBlockRegistry(query: string): ReadonlyArray<BlockDescripto
   )
 }
 
-export function getBlockDescriptor(id: BlockRegistryId): BlockDescriptor {
+export function getBlockDescriptor(id: BlockKind): BlockDescriptor {
   return BLOCK_DESCRIPTORS[id]
 }

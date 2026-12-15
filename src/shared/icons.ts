@@ -1,37 +1,18 @@
-import { Data } from "effect"
-import { DESIGN_TOKENS } from "../design/tokens.ts"
-
 export const SVG_NS = "http://www.w3.org/2000/svg"
-const DEFAULT_SIZE = DESIGN_TOKENS.layout.iconSize
-const DEFAULT_STROKE_WIDTH = DESIGN_TOKENS.layout.iconStrokeWidth
+const DEFAULT_SIZE = 14
+const DEFAULT_STROKE_WIDTH = 1.8
 
-export type SvgPrimitive = Data.TaggedEnum<{
-  Path: { readonly d: string }
-  Line: { readonly x1: number; readonly y1: number; readonly x2: number; readonly y2: number }
-  Rect: {
-    readonly x: number
-    readonly y: number
-    readonly width: number
-    readonly height: number
-    readonly rx?: number | undefined
-    readonly ry?: number | undefined
-  }
-  Circle: {
-    readonly cx: number
-    readonly cy: number
-    readonly r: number
-    readonly fill?: string | undefined
-  }
-  Polyline: { readonly points: string }
-}>
+type SvgChildTag = "path" | "line" | "rect" | "circle" | "polyline"
 
-export const SvgPrimitive = Data.taggedEnum<SvgPrimitive>()
+export interface SvgPrimitive {
+  readonly tag: SvgChildTag
+  readonly attrs: Readonly<Record<string, string>>
+}
 
 export const ICONS = {
   // Navigation & chrome
   sidebar: [rect(3, 3, 18, 18, 2), path("M9 3v18")],
   chevronRight: [path("m9 18 6-6-6-6")],
-  chevronDown: [path("m6 9 6 6 6-6")],
   more: [
     circle(12, 12, 1, "currentColor"),
     circle(19, 12, 1, "currentColor"),
@@ -191,53 +172,20 @@ export function svgRootAttrs(options?: IconOptions) {
   } as const
 }
 
-type SvgChildTag = "path" | "line" | "rect" | "circle" | "polyline"
-
-export function describeSvgPrimitive(primitive: SvgPrimitive): {
-  readonly tag: SvgChildTag
-  readonly attrs: Record<string, string | undefined>
-} {
-  return SvgPrimitive.$match(primitive, {
-    Path: (item) => ({ tag: "path" as const, attrs: { d: item.d } }),
-    Line: (item) => ({
-      tag: "line" as const,
-      attrs: {
-        x1: String(item.x1),
-        y1: String(item.y1),
-        x2: String(item.x2),
-        y2: String(item.y2),
-      },
-    }),
-    Rect: (item) => ({
-      tag: "rect" as const,
-      attrs: {
-        x: String(item.x),
-        y: String(item.y),
-        width: String(item.width),
-        height: String(item.height),
-        rx: item.rx !== undefined ? String(item.rx) : undefined,
-        ry: item.ry !== undefined ? String(item.ry) : undefined,
-      },
-    }),
-    Circle: (item) => ({
-      tag: "circle" as const,
-      attrs: {
-        cx: String(item.cx),
-        cy: String(item.cy),
-        r: String(item.r),
-        fill: item.fill,
-      },
-    }),
-    Polyline: (item) => ({ tag: "polyline" as const, attrs: { points: item.points } }),
-  })
+function path(d: string): SvgPrimitive {
+  return { tag: "path", attrs: { d } }
 }
 
-function path(d: string) {
-  return SvgPrimitive.Path({ d })
-}
-
-function line(x1: number, y1: number, x2: number, y2: number) {
-  return SvgPrimitive.Line({ x1, y1, x2, y2 })
+function line(x1: number, y1: number, x2: number, y2: number): SvgPrimitive {
+  return {
+    tag: "line",
+    attrs: {
+      x1: String(x1),
+      y1: String(y1),
+      x2: String(x2),
+      y2: String(y2),
+    },
+  }
 }
 
 function rect(
@@ -247,14 +195,32 @@ function rect(
   height: number,
   rx?: number,
   ry?: number,
-) {
-  return SvgPrimitive.Rect({ x, y, width, height, rx, ry })
+): SvgPrimitive {
+  return {
+    tag: "rect",
+    attrs: {
+      x: String(x),
+      y: String(y),
+      width: String(width),
+      height: String(height),
+      ...(rx !== undefined && { rx: String(rx) }),
+      ...(ry !== undefined && { ry: String(ry) }),
+    },
+  }
 }
 
-function circle(cx: number, cy: number, r: number, fill?: string) {
-  return SvgPrimitive.Circle({ cx, cy, r, fill })
+function circle(cx: number, cy: number, r: number, fill?: string): SvgPrimitive {
+  return {
+    tag: "circle",
+    attrs: {
+      cx: String(cx),
+      cy: String(cy),
+      r: String(r),
+      ...(fill !== undefined && { fill }),
+    },
+  }
 }
 
-function polyline(points: string) {
-  return SvgPrimitive.Polyline({ points })
+function polyline(points: string): SvgPrimitive {
+  return { tag: "polyline", attrs: { points } }
 }

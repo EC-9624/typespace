@@ -1,13 +1,18 @@
-import { Folder, type FolderId, Page, type PageId } from "./document.ts"
-import { getFileKindDescriptor } from "./file-kinds.ts"
-import { WorkspaceView } from "./views.ts"
+import {
+  Folder,
+  type FolderId,
+  Page,
+  type PageId,
+  WorkspaceView,
+  displayPageTitle,
+} from "./document.ts"
 
 export type BreadcrumbSegment =
   | { readonly kind: "root"; readonly label: string; readonly folderId: null }
   | { readonly kind: "folder"; readonly label: string; readonly folderId: FolderId }
   | { readonly kind: "file"; readonly label: string; readonly pageId: PageId }
 
-export interface DirectoryChildren {
+interface DirectoryChildren {
   readonly folders: ReadonlyArray<Folder>
   readonly pages: ReadonlyArray<Page>
 }
@@ -63,14 +68,11 @@ export function getBreadcrumbSegments(
       const folderSegments =
         page.folderId !== null ? toFolderSegments(getFolderAncestors(folders, page.folderId)) : []
 
-      const trimmedTitle = page.title.trim()
-
-      const label =
-        trimmedTitle.length > 0
-          ? trimmedTitle
-          : getFileKindDescriptor(page.kind).placeholderTitle
-
-      const fileSegment: BreadcrumbSegment = { kind: "file", label, pageId: page.id }
+      const fileSegment: BreadcrumbSegment = {
+        kind: "file",
+        label: displayPageTitle(page.title),
+        pageId: page.id,
+      }
 
       return [ROOT_BREADCRUMB, ...folderSegments, fileSegment]
     },
@@ -88,19 +90,6 @@ export function getDirectoryChildren(
   }
 }
 
-export function getDescendantFolderIds(
-  folders: ReadonlyArray<Folder>,
-  folderId: FolderId,
-): ReadonlySet<FolderId> {
-  const childrenByParent = groupChildrenByParent(folders)
-  const visited = new Set<FolderId>([folderId])
-  const descendants = new Set<FolderId>()
-
-  collectDescendants(childrenByParent, folderId, visited, descendants)
-
-  return descendants
-}
-
 export function canMoveFolderInto(
   folders: ReadonlyArray<Folder>,
   folderId: FolderId,
@@ -112,9 +101,9 @@ export function canMoveFolderInto(
 
   if (targetParentId === folderId) return false
 
-  if (!folders.some((folder) => folder.id === targetParentId)) return false
+  const targetAncestors = getFolderAncestors(folders, targetParentId)
 
-  return !getDescendantFolderIds(folders, folderId).has(targetParentId)
+  return targetAncestors.length > 0 && !targetAncestors.some((folder) => folder.id === folderId)
 }
 
 export function reparentChildrenOnFolderDelete(
@@ -137,29 +126,14 @@ export function reparentChildrenOnFolderDelete(
     if (folder.id === deletedFolderId) return []
 
     if (folder.parentId === deletedFolderId) {
-      return [
-        Folder.make({
-          id: folder.id,
-          parentId: nextParentId,
-          name: folder.name,
-          isOpen: folder.isOpen,
-        }),
-      ]
+      return [Folder.make({ ...folder, parentId: nextParentId })]
     }
 
     return [folder]
   })
 
   const nextPages = pages.map((page) =>
-    page.folderId === deletedFolderId
-      ? Page.make({
-          id: page.id,
-          folderId: nextParentId,
-          kind: page.kind,
-          title: page.title,
-          doc: page.doc,
-        })
-      : page,
+    page.folderId === deletedFolderId ? Page.make({ ...page, folderId: nextParentId }) : page,
   )
 
   return {
@@ -173,8 +147,8 @@ export function flattenSidebarTree(
   pages: ReadonlyArray<Page>,
 ): ReadonlyArray<SidebarTreeEntry> {
   const folderIds = new Set(folders.map((folder) => folder.id))
-  const childrenByParent = groupChildrenByParent(folders)
-  const pagesByFolder = groupPagesByFolder(pages)
+  const childrenByParent = groupByFolderId(folders, (folder) => folder.parentId)
+  const pagesByFolder = groupByFolderId(pages, (page) => page.folderId)
   const visited = new Set<FolderId>()
   const entries: Array<SidebarTreeEntry> = []
 
@@ -247,63 +221,27 @@ function toFolderSegments(ancestors: ReadonlyArray<Folder>): ReadonlyArray<Bread
   }))
 }
 
-function groupChildrenByParent(
-  folders: ReadonlyArray<Folder>,
-): ReadonlyMap<FolderId, ReadonlyArray<Folder>> {
-  const grouped = new Map<FolderId, Array<Folder>>()
+function groupByFolderId<T>(
+  items: ReadonlyArray<T>,
+  getFolderId: (item: T) => FolderId | null,
+): ReadonlyMap<FolderId, ReadonlyArray<T>> {
+  const grouped = new Map<FolderId, Array<T>>()
 
-  folders.forEach((folder) => {
-    if (folder.parentId === null) return
+  items.forEach((item) => {
+    const folderId = getFolderId(item)
 
-    const existing = grouped.get(folder.parentId)
+    if (folderId === null) return
+
+    const existing = grouped.get(folderId)
 
     if (existing) {
-      existing.push(folder)
+      existing.push(item)
 
       return
     }
 
-    grouped.set(folder.parentId, [folder])
+    grouped.set(folderId, [item])
   })
 
   return grouped
-}
-
-function groupPagesByFolder(
-  pages: ReadonlyArray<Page>,
-): ReadonlyMap<FolderId, ReadonlyArray<Page>> {
-  const grouped = new Map<FolderId, Array<Page>>()
-
-  pages.forEach((page) => {
-    if (page.folderId === null) return
-
-    const existing = grouped.get(page.folderId)
-
-    if (existing) {
-      existing.push(page)
-
-      return
-    }
-
-    grouped.set(page.folderId, [page])
-  })
-
-  return grouped
-}
-
-function collectDescendants(
-  childrenByParent: ReadonlyMap<FolderId, ReadonlyArray<Folder>>,
-  currentId: FolderId,
-  visited: Set<FolderId>,
-  out: Set<FolderId>,
-): void {
-  const children = childrenByParent.get(currentId) ?? []
-
-  children.forEach((child) => {
-    if (visited.has(child.id)) return
-
-    visited.add(child.id)
-    out.add(child.id)
-    collectDescendants(childrenByParent, child.id, visited, out)
-  })
 }

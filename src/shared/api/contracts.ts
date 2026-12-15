@@ -1,6 +1,12 @@
 import { Schema } from "effect"
-import { FolderId, PageId, TypespaceDoc, WorkspaceId } from "../domain/document.ts"
-import { FileKind } from "../domain/file-kinds.ts"
+import {
+  FileKind,
+  Folder,
+  FolderId,
+  PageId,
+  TypespaceDoc,
+  WorkspaceId,
+} from "../domain/document.ts"
 
 export const PageMeta = Schema.Struct({
   id: PageId,
@@ -24,12 +30,9 @@ export const PageRecord = Schema.Struct({
 export interface PageRecord extends Schema.Schema.Type<typeof PageRecord> {}
 
 export const FolderRecord = Schema.Struct({
-  id: FolderId,
+  ...Folder.fields,
   workspaceId: WorkspaceId,
-  parentId: Schema.NullOr(FolderId),
-  name: Schema.NonEmptyString,
   sortOrder: Schema.Finite,
-  isOpen: Schema.Boolean,
   updatedAt: Schema.String,
 })
 
@@ -84,6 +87,8 @@ export const CreateFolderInput = Schema.Struct({
   workspaceId: WorkspaceId,
   name: Schema.NonEmptyString,
   parentId: Schema.optionalKey(Schema.NullOr(FolderId)),
+  isOpen: Schema.optionalKey(Schema.Boolean),
+  sortOrder: Schema.optionalKey(Schema.Finite),
 })
 
 export interface CreateFolderInput extends Schema.Schema.Type<typeof CreateFolderInput> {}
@@ -149,7 +154,7 @@ export interface MediaAssetRecord extends Schema.Schema.Type<typeof MediaAssetRe
 
 export const CLIENT_ID_HEADER = "x-typespace-client-id"
 
-export const WorkspaceChangeType = Schema.Literals([
+const WorkspaceChangeType = Schema.Literals([
   "page_created",
   "page_saved",
   "page_deleted",
@@ -158,8 +163,6 @@ export const WorkspaceChangeType = Schema.Literals([
   "folder_updated",
   "folder_deleted",
 ])
-
-export type WorkspaceChangeType = typeof WorkspaceChangeType.Type
 
 export const WorkspaceChangeEvent = Schema.Struct({
   type: WorkspaceChangeType,

@@ -1,5 +1,6 @@
 import { Match } from "effect"
 import type { BlockNode, InlineMark, InlineNode, Page } from "./document.ts"
+import { isSafeImageUrl, isSafeLinkHref } from "./url.ts"
 
 export function exportPageToMarkdown(page: Page): string {
   const lines: ReadonlyArray<string> = [
@@ -11,33 +12,20 @@ export function exportPageToMarkdown(page: Page): string {
   return lines.join("\n\n").replace(/\n{3,}/g, "\n\n").trim()
 }
 
-function sanitizeUrl(raw: string | undefined): string {
+function sanitizeLinkHref(raw: string | undefined): string {
   if (!raw) return ""
 
   const trimmed = raw.trim()
 
-  if (trimmed.length === 0) return ""
+  return isSafeLinkHref(trimmed) ? trimmed : ""
+}
 
-  const normalized = [...trimmed]
-    .filter((ch) => ch.charCodeAt(0) > 32)
-    .join("")
-    .toLowerCase()
+function sanitizeImageSrc(raw: string | undefined): string {
+  if (!raw) return ""
 
-  if (
-    normalized.startsWith("http://") ||
-    normalized.startsWith("https://") ||
-    normalized.startsWith("mailto:") ||
-    normalized.startsWith("data:image/") ||
-    normalized.startsWith("blob:") ||
-    normalized.startsWith("/") ||
-    normalized.startsWith("./") ||
-    normalized.startsWith("../") ||
-    normalized.startsWith("#")
-  ) {
-    return trimmed
-  }
+  const trimmed = raw.trim()
 
-  return ""
+  return isSafeImageUrl(trimmed) ? trimmed : ""
 }
 
 function applyMarkdownMark(text: string, mark: InlineMark): string {
@@ -49,7 +37,7 @@ function applyMarkdownMark(text: string, mark: InlineMark): string {
     Match.when("code", () => `\`${text}\``),
     Match.when("highlight", () => `==${text}==`),
     Match.when("link", () => {
-      const safeHref = sanitizeUrl(mark.attrs?.href)
+      const safeHref = sanitizeLinkHref(mark.attrs?.href)
 
       return safeHref.length > 0 ? `[${text}](${safeHref})` : text
     }),
@@ -99,7 +87,7 @@ function renderMarkdownBlock(node: BlockNode): string {
     }),
     Match.when("horizontal_rule", () => "---"),
     Match.when("image_block", () => {
-      const src = sanitizeUrl(node.attrs?.src)
+      const src = sanitizeImageSrc(node.attrs?.src)
       const caption = node.attrs?.caption ?? "Image"
 
       return src.length > 0 ? `![${caption}](${src})` : `![${caption}]()`

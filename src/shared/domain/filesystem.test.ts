@@ -1,16 +1,23 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Folder, FolderId, Page, PageId, defaultEmptyDoc } from "./document.ts"
-import { defaultFileKind } from "./file-kinds.ts"
+import {
+  Folder,
+  FolderId,
+  Page,
+  PageId,
+  defaultEmptyDoc,
+  defaultFileKind,
+  directoryView,
+  fileView,
+  rootDirectoryView,
+} from "./document.ts"
 import {
   canMoveFolderInto,
   flattenSidebarTree,
   getBreadcrumbSegments,
-  getDescendantFolderIds,
   getDirectoryChildren,
   getFolderAncestors,
   reparentChildrenOnFolderDelete,
 } from "./filesystem.ts"
-import { directoryView, fileView, rootDirectoryView } from "./views.ts"
 
 function makeFolder(
   id: string,
@@ -132,25 +139,19 @@ describe("getDirectoryChildren", () => {
   })
 })
 
-describe("getDescendantFolderIds", () => {
-  it("collects all strict descendants across arbitrary nesting depths", () => {
-    expect([...getDescendantFolderIds(sampleFolders, folderA.id)]).toEqual([folderB.id, folderC.id])
-    expect([...getDescendantFolderIds(sampleFolders, folderC.id)]).toEqual([])
-  })
-
-  it("handles cyclic folder graphs without infinite recursion", () => {
-    const cycA = makeFolder("cyc-a", "cyc-b", "A")
-    const cycB = makeFolder("cyc-b", "cyc-a", "B")
-
-    expect([...getDescendantFolderIds([cycA, cycB], cycA.id)]).toEqual([cycB.id])
-  })
-})
-
 describe("canMoveFolderInto", () => {
   it("rejects moving a folder into itself, any descendant, or a missing target", () => {
     expect(canMoveFolderInto(sampleFolders, folderA.id, folderA.id)).toBe(false)
     expect(canMoveFolderInto(sampleFolders, folderA.id, folderC.id)).toBe(false)
     expect(canMoveFolderInto(sampleFolders, folderA.id, FolderId.make("fld-missing"))).toBe(false)
+  })
+
+  it("rejects cyclic folder graphs safely without infinite recursion", () => {
+    const cycA = makeFolder("cyc-a", "cyc-b", "A")
+    const cycB = makeFolder("cyc-b", "cyc-a", "B")
+
+    expect(canMoveFolderInto([cycA, cycB], cycA.id, cycB.id)).toBe(false)
+    expect(canMoveFolderInto([cycA, cycB], cycB.id, cycA.id)).toBe(false)
   })
 
   it("allows moving a folder to root, a sibling, or an ancestor while rejecting unknown source", () => {

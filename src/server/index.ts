@@ -1,15 +1,16 @@
 import { Effect, Layer, Schedule } from "effect"
 import { HttpRouter } from "effect/http"
 import { sqliteDbLayer } from "./db/client.ts"
-import { InMemoryMediaServiceLayer, sqliteMediaServiceLayer } from "./features/media/media-service.ts"
+import { sqliteMediaServiceLayer } from "./features/media/media-service.ts"
 import { WorkspaceEventsLayer } from "./features/workspaces/events-service.ts"
 import { createTypespaceHttpRoutes } from "./http/router.ts"
 import { DrizzleServerRepoLayer } from "./repos/drizzle-server-repo.ts"
-import { InMemoryServerRepoLayer } from "./repos/in-memory-server-repo.ts"
 import { MediaService } from "./services.ts"
 
 const parsedPort = Number(Bun.env.PORT ?? "3001")
 const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3001
+const hostname = Bun.env.HOST?.trim() || "127.0.0.1"
+const MAX_REQUEST_BODY_BYTES = 12 * 1024 * 1024
 const databasePath = Bun.env.DATABASE_PATH ?? Bun.env.DATABASE_URL
 const mediaDir = Bun.env.MEDIA_DIR ?? "data/media"
 const apiToken = Bun.env.API_TOKEN?.trim()
@@ -36,22 +37,23 @@ const orphanCleanupLayer = Layer.effectDiscard(
 )
 
 function buildServerLayer() {
-  const routesLayer = createTypespaceHttpRoutes({
-    allowedOrigins,
-    apiToken,
-    staticDir,
-  })
+  const hasDatabasePath = databasePath !== undefined && databasePath.length > 0
+  const dbLayer = sqliteDbLayer(hasDatabasePath ? databasePath : ":memory:")
 
-  const storageLayer =
-    databasePath && databasePath.length > 0
-      ? Layer.mergeAll(DrizzleServerRepoLayer, sqliteMediaServiceLayer(mediaDir)).pipe(
-          Layer.provide(sqliteDbLayer(databasePath)),
-        )
-      : Layer.mergeAll(InMemoryServerRepoLayer, InMemoryMediaServiceLayer)
+  const persistenceLayer = Layer.mergeAll(
+    DrizzleServerRepoLayer,
+    sqliteMediaServiceLayer(hasDatabasePath ? mediaDir : undefined),
+    WorkspaceEventsLayer,
+  ).pipe(Layer.provide(dbLayer))
 
-  const persistenceLayer = Layer.mergeAll(storageLayer, WorkspaceEventsLayer)
-
-  return Layer.mergeAll(routesLayer, orphanCleanupLayer).pipe(Layer.provide(persistenceLayer))
+  return Layer.mergeAll(
+    createTypespaceHttpRoutes({
+      allowedOrigins,
+      apiToken,
+      staticDir,
+    }),
+    orphanCleanupLayer,
+  ).pipe(Layer.provide(persistenceLayer))
 }
 
 function parseAllowedOrigins(raw: string | undefined, activePort: number): ReadonlyArray<string> {
@@ -74,7 +76,9 @@ function parseAllowedOrigins(raw: string | undefined, activePort: number): Reado
 const webApp = HttpRouter.toWebHandler(buildServerLayer())
 
 const server = Bun.serve({
+  hostname,
   port,
+  maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
   // Disable Bun's 10s idle timeout so long-lived SSE connections stay open between keepalives.
   idleTimeout: 0,
   fetch: (request) => webApp.handler(request),

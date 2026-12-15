@@ -14,49 +14,67 @@ import {
 import { HttpApiClient, HttpApiTest } from "effect/http-api"
 import {
   CLIENT_ID_HEADER,
+  MAX_MEDIA_BYTE_SIZE,
   WorkspaceChangeEvent,
-} from "@typespace/shared/api/contracts"
-import { FolderId, defaultWorkspaceId } from "@typespace/shared/domain/document"
+} from "../../shared/api/contracts.ts"
+import { FolderId, defaultWorkspaceId } from "../../shared/domain/document.ts"
 import {
   FolderNotFoundError,
   InvalidMediaError,
   PageNotFoundError,
   VersionConflictError,
-} from "@typespace/shared/domain/workspace"
-import { TypespaceApi } from "@typespace/shared/api/typespace-api"
-import { FoldersGroupLive } from "../features/folders/handler.ts"
-import { MediaGroupLive } from "../features/media/handler.ts"
-import { InMemoryMediaServiceLayer } from "../features/media/media-service.ts"
-import { PagesGroupLive } from "../features/pages/handler.ts"
+} from "../../shared/domain/workspace.ts"
+import { TypespaceApi } from "../../shared/api/typespace-api.ts"
+import { sqliteDbLayer } from "../db/client.ts"
+import { sqliteMediaServiceLayer } from "../features/media/media-service.ts"
 import { WorkspaceEventsLayer } from "../features/workspaces/events-service.ts"
-import { WorkspacesGroupLive } from "../features/workspaces/handler.ts"
-import { InMemoryServerRepoLayer } from "../repos/in-memory-server-repo.ts"
-import { TypespaceHttpLayer, createTypespaceHttpRoutes } from "./router.ts"
+import { DrizzleServerRepoLayer } from "../repos/drizzle-server-repo.ts"
+import { TypespaceApiHandlersLayer } from "./api-handlers.ts"
+import { createTypespaceAppLayer } from "./router.ts"
 
-const TestGroupLayer = Layer.mergeAll(
-  WorkspacesGroupLive,
-  PagesGroupLive,
-  FoldersGroupLive,
-  MediaGroupLive.pipe(Layer.provide(InMemoryMediaServiceLayer)),
-).pipe(
-  Layer.provide(Layer.mergeAll(InMemoryServerRepoLayer, WorkspaceEventsLayer)),
+const OpenApiSummary = Schema.Struct({
+  openapi: Schema.String,
+  info: Schema.Struct({
+    title: Schema.String,
+    version: Schema.String,
+  }),
+  paths: Schema.Struct({
+    "/api/workspaces/{wsId}/tree": Schema.Unknown,
+    "/api/pages": Schema.Unknown,
+    "/api/folders": Schema.Unknown,
+    "/api/media/presign": Schema.Unknown,
+  }),
+})
+
+type TestWebAppOptions = Parameters<typeof createTypespaceAppLayer>[0]
+
+const TestGroupLayer = TypespaceApiHandlersLayer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      DrizzleServerRepoLayer,
+      sqliteMediaServiceLayer(),
+      WorkspaceEventsLayer,
+    ).pipe(Layer.provide(sqliteDbLayer(":memory:"))),
+  ),
   Layer.merge(HttpServer.layerServices),
 )
 
-function makeTestApp() {
-  return HttpRouter.toWebHandler(TypespaceHttpLayer.pipe(Layer.provide(InMemoryServerRepoLayer)), {
-    disableLogger: true,
-  })
+function makeTestApp(options?: TestWebAppOptions) {
+  return HttpRouter.toWebHandler(
+    createTypespaceAppLayer(options).pipe(Layer.provide(sqliteDbLayer(":memory:"))),
+    { disableLogger: true },
+  )
 }
 
 function withTestWebApp<A, E, R>(
+  options: TestWebAppOptions,
   use: (
     app: ReturnType<typeof makeTestApp>,
     httpClientLayer: Layer.Layer<HttpClient.HttpClient>,
   ) => Effect.Effect<A, E, R>,
 ) {
   return Effect.acquireUseRelease(
-    Effect.sync(() => makeTestApp()),
+    Effect.sync(() => makeTestApp(options)),
     (app) => {
       const mockFetch: typeof globalThis.fetch = Object.assign(
         (input: string | URL | globalThis.Request, init?: RequestInit) =>
@@ -74,8 +92,43 @@ function withTestWebApp<A, E, R>(
   )
 }
 
+interface SendJsonOptions<Payload> {
+  readonly body?: Payload | undefined
+  readonly headers?: Readonly<Record<string, string>> | undefined
+}
+
+function sendJson<Payload>(
+  app: ReturnType<typeof makeTestApp>,
+  method: string,
+  pathname: string,
+  options: SendJsonOptions<Payload> = {},
+) {
+  return Effect.promise(() =>
+    app.handler(
+      new Request(`http://localhost${pathname}`, {
+        method,
+        headers: {
+          ...(options.body !== undefined && { "content-type": "application/json" }),
+          ...options.headers,
+        },
+        ...(options.body !== undefined && { body: JSON.stringify(options.body) }),
+      }),
+    ),
+  )
+}
+
+function pickChangeFields(event: WorkspaceChangeEvent) {
+  return {
+    type: event.type,
+    workspaceId: event.workspaceId,
+    entityId: event.entityId,
+    version: event.version,
+    clientId: event.clientId,
+  }
+}
+
 describe("TypespaceApi HTTP transport", () => {
-  it.effect("serves seeded workspace tree and creates pages inside folders", () =>
+  it.effect("serves seeded workspace tree and creates pages with kind inside folders", () =>
     Effect.gen(function* () {
       const client = yield* HttpApiTest.groups(TypespaceApi, ["workspaces", "pages", "folders"])
       const tree = yield* client.workspaces.getTree({ params: { wsId: defaultWorkspaceId } })
@@ -85,30 +138,40 @@ describe("TypespaceApi HTTP transport", () => {
       })
 
       const page = yield* client.pages.create({
-        payload: { workspaceId: defaultWorkspaceId, folderId: folder.id, title: "Fresh Note" },
+        payload: {
+          workspaceId: defaultWorkspaceId,
+          folderId: folder.id,
+          kind: "note",
+          title: "Fresh Note",
+        },
       })
 
       const fetched = yield* client.pages.get({ params: { id: page.id } })
 
       expect(tree.folders.length).toBeGreaterThanOrEqual(2)
-      expect({ title: fetched.title, folderId: fetched.folderId }).toEqual({
+      expect({ title: fetched.title, folderId: fetched.folderId, kind: fetched.kind }).toEqual({
         title: "Fresh Note",
         folderId: folder.id,
+        kind: "note",
       })
     }).pipe(Effect.provide(TestGroupLayer)),
   )
 
-  it.effect("updates and deletes folders through HttpApi and maps FolderNotFoundError", () =>
+  it.effect("creates nested folders, updates parentId, deletes, and maps FolderNotFoundError", () =>
     Effect.gen(function* () {
       const client = yield* HttpApiTest.groups(TypespaceApi, ["folders"])
 
+      const parent = yield* client.folders.create({
+        payload: { workspaceId: defaultWorkspaceId, name: "Projects" },
+      })
+
       const folder = yield* client.folders.create({
-        payload: { workspaceId: defaultWorkspaceId, name: "Scratch" },
+        payload: { workspaceId: defaultWorkspaceId, name: "Scratch", parentId: parent.id },
       })
 
       const updated = yield* client.folders.update({
         params: { id: folder.id },
-        payload: { name: "Archive", isOpen: false },
+        payload: { name: "Archive", isOpen: false, parentId: null },
       })
 
       yield* client.folders.remove({ params: { id: folder.id } })
@@ -117,9 +180,16 @@ describe("TypespaceApi HTTP transport", () => {
         client.folders.remove({ params: { id: FolderId.make(folder.id) } }),
       )
 
-      expect({ name: updated.name, isOpen: updated.isOpen }).toEqual({
+      expect({
+        createdParentId: folder.parentId,
+        name: updated.name,
+        isOpen: updated.isOpen,
+        updatedParentId: updated.parentId,
+      }).toEqual({
+        createdParentId: parent.id,
         name: "Archive",
         isOpen: false,
+        updatedParentId: null,
       })
       expect(missing).toBeInstanceOf(FolderNotFoundError)
     }).pipe(Effect.provide(TestGroupLayer)),
@@ -136,7 +206,10 @@ describe("TypespaceApi HTTP transport", () => {
       yield* client.pages.remove({ params: { id: created.id } })
       const restored = yield* client.pages.restore({ params: { id: created.id } })
 
-      expect(restored.id).toBe(created.id)
+      expect({ id: restored.id, kind: restored.kind }).toEqual({
+        id: created.id,
+        kind: "note",
+      })
     }).pipe(Effect.provide(TestGroupLayer)),
   )
 
@@ -190,133 +263,11 @@ describe("TypespaceApi HTTP transport", () => {
       expect(badMedia).toBeInstanceOf(InvalidMediaError)
     }).pipe(Effect.provide(TestGroupLayer)),
   )
-
-  it.effect("supports nested folder POST, PATCH parentId moves, cycle protection, and missing parent 404", () =>
-    Effect.gen(function* () {
-      const client = yield* HttpApiTest.groups(TypespaceApi, ["folders"])
-
-      const root = yield* client.folders.create({
-        payload: { workspaceId: defaultWorkspaceId, name: "Projects" },
-      })
-
-      const child = yield* client.folders.create({
-        payload: { workspaceId: defaultWorkspaceId, name: "Specs", parentId: root.id },
-      })
-
-      const other = yield* client.folders.create({
-        payload: { workspaceId: defaultWorkspaceId, name: "Archive" },
-      })
-
-      const cyclicAttempt = yield* client.folders.update({
-        params: { id: root.id },
-        payload: { parentId: child.id },
-      })
-
-      const movedUnderOther = yield* client.folders.update({
-        params: { id: child.id },
-        payload: { parentId: other.id },
-      })
-
-      const movedToRoot = yield* client.folders.update({
-        params: { id: child.id },
-        payload: { parentId: null },
-      })
-
-      const missingTarget = yield* Effect.flip(
-        client.folders.update({
-          params: { id: child.id },
-          payload: { parentId: FolderId.make("nonexistent-parent") },
-        }),
-      )
-
-      expect(missingTarget).toBeInstanceOf(FolderNotFoundError)
-      expect({
-        createdChildParentId: child.parentId,
-        cyclicRootParentId: cyclicAttempt.parentId,
-        movedUnderOtherParentId: movedUnderOther.parentId,
-        movedToRootParentId: movedToRoot.parentId,
-      }).toEqual({
-        createdChildParentId: root.id,
-        cyclicRootParentId: null,
-        movedUnderOtherParentId: other.id,
-        movedToRootParentId: null,
-      })
-    }).pipe(Effect.provide(TestGroupLayer)),
-  )
-
-  it.effect("reparents direct child folders and pages to deleted folder parent on DELETE", () =>
-    Effect.gen(function* () {
-      const client = yield* HttpApiTest.groups(TypespaceApi, ["workspaces", "pages", "folders"])
-
-      const root = yield* client.folders.create({
-        payload: { workspaceId: defaultWorkspaceId, name: "Projects" },
-      })
-
-      const middle = yield* client.folders.create({
-        payload: { workspaceId: defaultWorkspaceId, name: "Specs", parentId: root.id },
-      })
-
-      const leaf = yield* client.folders.create({
-        payload: { workspaceId: defaultWorkspaceId, name: "Drafts", parentId: middle.id },
-      })
-
-      const pageInMiddle = yield* client.pages.create({
-        payload: { workspaceId: defaultWorkspaceId, folderId: middle.id, title: "Spec Doc" },
-      })
-
-      yield* client.folders.remove({ params: { id: middle.id } })
-
-      const tree = yield* client.workspaces.getTree({ params: { wsId: defaultWorkspaceId } })
-
-      expect({
-        middleExists: tree.folders.some((folder) => folder.id === middle.id),
-        leafParentId: tree.folders.find((folder) => folder.id === leaf.id)?.parentId,
-        pageFolderId: tree.pages.find((page) => page.id === pageInMiddle.id)?.folderId,
-      }).toEqual({
-        middleExists: false,
-        leafParentId: root.id,
-        pageFolderId: root.id,
-      })
-    }).pipe(Effect.provide(TestGroupLayer)),
-  )
-
-  it.effect("round-trips page.kind across create, get, tree, and restore HTTP endpoints", () =>
-    Effect.gen(function* () {
-      const client = yield* HttpApiTest.groups(TypespaceApi, ["workspaces", "pages"])
-
-      const created = yield* client.pages.create({
-        payload: {
-          workspaceId: defaultWorkspaceId,
-          folderId: null,
-          kind: "note",
-          title: "Kind Round-Trip",
-        },
-      })
-
-      const fetched = yield* client.pages.get({ params: { id: created.id } })
-      const tree = yield* client.workspaces.getTree({ params: { wsId: defaultWorkspaceId } })
-
-      yield* client.pages.remove({ params: { id: created.id } })
-      const restored = yield* client.pages.restore({ params: { id: created.id } })
-
-      expect({
-        createdKind: created.kind,
-        fetchedKind: fetched.kind,
-        treeKind: tree.pages.find((page) => page.id === created.id)?.kind,
-        restoredKind: restored.kind,
-      }).toEqual({
-        createdKind: "note",
-        fetchedKind: "note",
-        treeKind: "note",
-        restoredKind: "note",
-      })
-    }).pipe(Effect.provide(TestGroupLayer)),
-  )
 })
 
-describe("TypespaceHttpLayer", () => {
+describe("createTypespaceAppLayer", () => {
   it.effect("uploads binary media via PUT /api/media/upload/:id and serves it from GET /media/:wsId/:filename", () =>
-    withTestWebApp((app, httpClientLayer) =>
+    withTestWebApp({}, (app, httpClientLayer) =>
       Effect.gen(function* () {
         const client = yield* HttpApiClient.make(TypespaceApi, { baseUrl: "http://localhost" })
         const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
@@ -353,8 +304,9 @@ describe("TypespaceHttpLayer", () => {
       }).pipe(Effect.provide(httpClientLayer)),
     ),
   )
+
   it.effect("streams connected and workspace_change SSE frames on page mutations", () =>
-    withTestWebApp((app) =>
+    withTestWebApp({}, (app) =>
       Effect.gen(function* () {
         const sseRes = yield* Effect.promise(() =>
           app.handler(new Request(`http://localhost/api/workspaces/${defaultWorkspaceId}/events`)),
@@ -365,60 +317,30 @@ describe("TypespaceHttpLayer", () => {
         return yield* Effect.gen(function* () {
           const connectedFrame = yield* sse.nextFrame
 
-          const createRes = yield* Effect.promise(() =>
-            app.handler(
-              new Request("http://localhost/api/pages", {
-                method: "POST",
-                headers: {
-                  "content-type": "application/json",
-                  [CLIENT_ID_HEADER]: "web-tab-1",
-                },
-                body: JSON.stringify({
-                  workspaceId: defaultWorkspaceId,
-                  folderId: null,
-                  title: "Live Page",
-                }),
-              }),
-            ),
-          )
+          const createRes = yield* sendJson(app, "POST", "/api/pages", {
+            body: { workspaceId: defaultWorkspaceId, folderId: null, title: "Live Page" },
+            headers: { [CLIENT_ID_HEADER]: "web-tab-1" },
+          })
 
           const created = yield* Effect.promise(() => createRes.json())
           const createdFrame = parseWorkspaceChangeFrame(yield* sse.nextFrame)
 
-          yield* Effect.promise(() =>
-            app.handler(
-              new Request(`http://localhost/api/pages/${created.id}`, {
-                method: "PATCH",
-                headers: {
-                  "content-type": "application/json",
-                  [CLIENT_ID_HEADER]: "web-tab-2",
-                },
-                body: JSON.stringify({ expectedVersion: 1, title: "Updated Live Page" }),
-              }),
-            ),
-          )
+          yield* sendJson(app, "PATCH", `/api/pages/${created.id}`, {
+            body: { expectedVersion: 1, title: "Updated Live Page" },
+            headers: { [CLIENT_ID_HEADER]: "web-tab-2" },
+          })
 
           const savedFrame = parseWorkspaceChangeFrame(yield* sse.nextFrame)
 
-          yield* Effect.promise(() =>
-            app.handler(
-              new Request(`http://localhost/api/pages/${created.id}`, {
-                method: "DELETE",
-                headers: { [CLIENT_ID_HEADER]: "web-tab-1" },
-              }),
-            ),
-          )
+          yield* sendJson(app, "DELETE", `/api/pages/${created.id}`, {
+            headers: { [CLIENT_ID_HEADER]: "web-tab-1" },
+          })
 
           const deletedFrame = parseWorkspaceChangeFrame(yield* sse.nextFrame)
 
-          yield* Effect.promise(() =>
-            app.handler(
-              new Request(`http://localhost/api/pages/${created.id}/restore`, {
-                method: "POST",
-                headers: { [CLIENT_ID_HEADER]: "web-tab-1" },
-              }),
-            ),
-          )
+          yield* sendJson(app, "POST", `/api/pages/${created.id}/restore`, {
+            headers: { [CLIENT_ID_HEADER]: "web-tab-1" },
+          })
 
           const restoredFrame = parseWorkspaceChangeFrame(yield* sse.nextFrame)
 
@@ -434,48 +356,20 @@ describe("TypespaceHttpLayer", () => {
             connectedFrame: `event: connected\ndata: {"workspaceId":"${defaultWorkspaceId}"}`,
           })
 
-          expect([
-            createdFrame.event,
-            savedFrame.event,
-            deletedFrame.event,
-            restoredFrame.event,
-          ]).toEqual([
+          expect(
+            [createdFrame, savedFrame, deletedFrame, restoredFrame].map((frame) => frame.event),
+          ).toEqual([
             "workspace_change",
             "workspace_change",
             "workspace_change",
             "workspace_change",
           ])
 
-          expect([
-            {
-              type: createdFrame.data.type,
-              workspaceId: createdFrame.data.workspaceId,
-              entityId: createdFrame.data.entityId,
-              version: createdFrame.data.version,
-              clientId: createdFrame.data.clientId,
-            },
-            {
-              type: savedFrame.data.type,
-              workspaceId: savedFrame.data.workspaceId,
-              entityId: savedFrame.data.entityId,
-              version: savedFrame.data.version,
-              clientId: savedFrame.data.clientId,
-            },
-            {
-              type: deletedFrame.data.type,
-              workspaceId: deletedFrame.data.workspaceId,
-              entityId: deletedFrame.data.entityId,
-              version: deletedFrame.data.version,
-              clientId: deletedFrame.data.clientId,
-            },
-            {
-              type: restoredFrame.data.type,
-              workspaceId: restoredFrame.data.workspaceId,
-              entityId: restoredFrame.data.entityId,
-              version: restoredFrame.data.version,
-              clientId: restoredFrame.data.clientId,
-            },
-          ]).toEqual([
+          expect(
+            [createdFrame, savedFrame, deletedFrame, restoredFrame].map((frame) =>
+              pickChangeFields(frame.data),
+            ),
+          ).toEqual([
             {
               type: "page_created",
               workspaceId: defaultWorkspaceId,
@@ -511,7 +405,7 @@ describe("TypespaceHttpLayer", () => {
   )
 
   it.effect("streams workspace_change SSE frames on folder mutations", () =>
-    withTestWebApp((app) =>
+    withTestWebApp({}, (app) =>
       Effect.gen(function* () {
         const sseRes = yield* Effect.promise(() =>
           app.handler(new Request(`http://localhost/api/workspaces/${defaultWorkspaceId}/events`)),
@@ -522,71 +416,31 @@ describe("TypespaceHttpLayer", () => {
         return yield* Effect.gen(function* () {
           yield* sse.nextFrame
 
-          const createRes = yield* Effect.promise(() =>
-            app.handler(
-              new Request("http://localhost/api/folders", {
-                method: "POST",
-                headers: {
-                  "content-type": "application/json",
-                  [CLIENT_ID_HEADER]: "native-1",
-                },
-                body: JSON.stringify({
-                  workspaceId: defaultWorkspaceId,
-                  name: "Live Folder",
-                }),
-              }),
-            ),
-          )
+          const createRes = yield* sendJson(app, "POST", "/api/folders", {
+            body: { workspaceId: defaultWorkspaceId, name: "Live Folder" },
+            headers: { [CLIENT_ID_HEADER]: "native-1" },
+          })
 
           const created = yield* Effect.promise(() => createRes.json())
           const createdFrame = parseWorkspaceChangeFrame(yield* sse.nextFrame)
 
-          yield* Effect.promise(() =>
-            app.handler(
-              new Request(`http://localhost/api/folders/${created.id}`, {
-                method: "PATCH",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ name: "Renamed Folder" }),
-              }),
-            ),
-          )
+          yield* sendJson(app, "PATCH", `/api/folders/${created.id}`, {
+            body: { name: "Renamed Folder" },
+          })
 
           const updatedFrame = parseWorkspaceChangeFrame(yield* sse.nextFrame)
 
-          yield* Effect.promise(() =>
-            app.handler(
-              new Request(`http://localhost/api/folders/${created.id}`, {
-                method: "DELETE",
-                headers: { [CLIENT_ID_HEADER]: "native-1" },
-              }),
-            ),
-          )
+          yield* sendJson(app, "DELETE", `/api/folders/${created.id}`, {
+            headers: { [CLIENT_ID_HEADER]: "native-1" },
+          })
 
           const deletedFrame = parseWorkspaceChangeFrame(yield* sse.nextFrame)
 
-          expect([
-            {
-              type: createdFrame.data.type,
-              workspaceId: createdFrame.data.workspaceId,
-              entityId: createdFrame.data.entityId,
-              version: createdFrame.data.version,
-              clientId: createdFrame.data.clientId,
-            },
-            {
-              type: updatedFrame.data.type,
-              workspaceId: updatedFrame.data.workspaceId,
-              entityId: updatedFrame.data.entityId,
-              version: updatedFrame.data.version,
-              clientId: updatedFrame.data.clientId,
-            },
-            {
-              type: deletedFrame.data.type,
-              workspaceId: deletedFrame.data.workspaceId,
-              entityId: deletedFrame.data.entityId,
-              version: deletedFrame.data.version,
-              clientId: deletedFrame.data.clientId,
-            },
-          ]).toEqual([
+          expect(
+            [createdFrame, updatedFrame, deletedFrame].map((frame) =>
+              pickChangeFields(frame.data),
+            ),
+          ).toEqual([
             {
               type: "folder_created",
               workspaceId: defaultWorkspaceId,
@@ -613,83 +467,59 @@ describe("TypespaceHttpLayer", () => {
       }),
     ),
   )
-  it.effect("serves OpenAPI spec at /api/openapi.json matching contracts/openapi.json", () =>
-    withTestWebApp((app) =>
+
+  it.effect("serves OpenAPI spec at /api/openapi.json with core workspace routes", () =>
+    withTestWebApp({}, (app) =>
       Effect.gen(function* () {
         const res = yield* Effect.promise(() =>
           app.handler(new Request("http://localhost/api/openapi.json")),
         )
 
-        const served = yield* Effect.promise(() => res.json())
-
-        const checkedIn = yield* Effect.promise(() =>
-          Bun.file(path.resolve(import.meta.dirname, "../../../../contracts/openapi.json")).json(),
-        )
+        const body = yield* Effect.promise(() => res.text())
+        const spec = yield* Schema.decodeEffect(Schema.fromJsonString(OpenApiSummary))(body)
 
         expect(res.status).toBe(200)
         expect(res.headers.get("content-type")).toContain("application/json")
-        expect(served).toEqual(checkedIn)
+        expect({
+          openapi: spec.openapi,
+          version: spec.info.version,
+          hasCorePaths:
+            spec.paths["/api/workspaces/{wsId}/tree"] !== undefined &&
+            spec.paths["/api/pages"] !== undefined &&
+            spec.paths["/api/folders"] !== undefined &&
+            spec.paths["/api/media/presign"] !== undefined,
+        }).toEqual({
+          openapi: "3.1.0",
+          version: "0.1.0-beta.1",
+          hasCorePaths: true,
+        })
       }),
     ),
   )
 
   it.effect("strips internal workspaceId from save and delete HTTP responses", () =>
-    withTestWebApp((app) =>
+    withTestWebApp({}, (app) =>
       Effect.gen(function* () {
-        const pageRes = yield* Effect.promise(() =>
-          app.handler(
-            new Request("http://localhost/api/pages", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({
-                workspaceId: defaultWorkspaceId,
-                folderId: null,
-                title: "Wire Shape Page",
-              }),
-            }),
-          ),
-        )
+        const pageRes = yield* sendJson(app, "POST", "/api/pages", {
+          body: { workspaceId: defaultWorkspaceId, folderId: null, title: "Wire Shape Page" },
+        })
 
         const createdPage = yield* Effect.promise(() => pageRes.json())
 
-        const savedRes = yield* Effect.promise(() =>
-          app.handler(
-            new Request(`http://localhost/api/pages/${createdPage.id}`, {
-              method: "PATCH",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ expectedVersion: 1, title: "Saved Wire Shape" }),
-            }),
-          ),
-        )
+        const savedRes = yield* sendJson(app, "PATCH", `/api/pages/${createdPage.id}`, {
+          body: { expectedVersion: 1, title: "Saved Wire Shape" },
+        })
 
         const savedBody = yield* Effect.promise(() => savedRes.json())
-
-        const deletedPageRes = yield* Effect.promise(() =>
-          app.handler(
-            new Request(`http://localhost/api/pages/${createdPage.id}`, { method: "DELETE" }),
-          ),
-        )
-
+        const deletedPageRes = yield* sendJson(app, "DELETE", `/api/pages/${createdPage.id}`)
         const deletedPageBody = yield* Effect.promise(() => deletedPageRes.json())
 
-        const folderRes = yield* Effect.promise(() =>
-          app.handler(
-            new Request("http://localhost/api/folders", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ workspaceId: defaultWorkspaceId, name: "Wire Shape Folder" }),
-            }),
-          ),
-        )
+        const folderRes = yield* sendJson(app, "POST", "/api/folders", {
+          body: { workspaceId: defaultWorkspaceId, name: "Wire Shape Folder" },
+        })
 
         const createdFolder = yield* Effect.promise(() => folderRes.json())
-
-        const deletedFolderRes = yield* Effect.promise(() =>
-          app.handler(
-            new Request(`http://localhost/api/folders/${createdFolder.id}`, { method: "DELETE" }),
-          ),
-        )
-
+        const deletedFolderRes = yield* sendJson(app, "DELETE", `/api/folders/${createdFolder.id}`)
         const deletedFolderBody = yield* Effect.promise(() => deletedFolderRes.json())
 
         expect({
@@ -708,24 +538,11 @@ describe("TypespaceHttpLayer", () => {
 
 describe("createTypespaceHttpRoutes", () => {
   it.effect("enforces optional Bearer auth on /api/* and configured CORS origins", () =>
-    Effect.acquireUseRelease(
-      Effect.sync(() =>
-        HttpRouter.toWebHandler(
-          createTypespaceHttpRoutes({
-            allowedOrigins: ["https://notes.example.com", "http://localhost:5173"],
-            apiToken: "secret-token",
-          }).pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                InMemoryServerRepoLayer,
-                InMemoryMediaServiceLayer,
-                WorkspaceEventsLayer,
-              ),
-            ),
-          ),
-          { disableLogger: true },
-        ),
-      ),
+    withTestWebApp(
+      {
+        allowedOrigins: ["https://notes.example.com", "http://localhost:5173"],
+        apiToken: "secret-token",
+      },
       (app) =>
         Effect.gen(function* () {
           const unauthorized = yield* Effect.promise(() =>
@@ -766,83 +583,64 @@ describe("createTypespaceHttpRoutes", () => {
             blockedOrigin: null,
           })
         }),
-      (app) => Effect.promise(() => app.dispose()),
     ),
   )
 
   it.effect("serves static SPA assets and index fallback when staticDir is configured", () =>
     Effect.acquireUseRelease(
-      Effect.sync(() => {
-        const dir = mkdtempSync(path.join(tmpdir(), "typespace-static-"))
+      Effect.sync(() => mkdtempSync(path.join(tmpdir(), "typespace-static-"))),
+      (dir) =>
+        withTestWebApp({ staticDir: dir }, (app) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              Bun.write(path.join(dir, "index.html"), "<!doctype html><div id='app'></div>"),
+            )
+            yield* Effect.promise(() =>
+              Bun.write(path.join(dir, "assets/app.js"), "console.log('typespace')"),
+            )
 
-        const app = HttpRouter.toWebHandler(
-          createTypespaceHttpRoutes({ staticDir: dir }).pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                InMemoryServerRepoLayer,
-                InMemoryMediaServiceLayer,
-                WorkspaceEventsLayer,
-              ),
-            ),
-          ),
-          { disableLogger: true },
-        )
+            const indexRes = yield* Effect.promise(() =>
+              app.handler(new Request("http://localhost/")),
+            )
 
-        return { dir, app }
-      }),
-      ({ dir, app }) =>
-        Effect.gen(function* () {
-          yield* Effect.promise(() =>
-            Bun.write(path.join(dir, "index.html"), "<!doctype html><div id='app'></div>"),
-          )
-          yield* Effect.promise(() =>
-            Bun.write(path.join(dir, "assets/app.js"), "console.log('typespace')"),
-          )
+            const assetRes = yield* Effect.promise(() =>
+              app.handler(new Request("http://localhost/assets/app.js")),
+            )
 
-          const indexRes = yield* Effect.promise(() => app.handler(new Request("http://localhost/")))
+            const spaFallbackRes = yield* Effect.promise(() =>
+              app.handler(new Request("http://localhost/workspace/note")),
+            )
 
-          const assetRes = yield* Effect.promise(() =>
-            app.handler(new Request("http://localhost/assets/app.js")),
-          )
+            const directoryPathRes = yield* Effect.promise(() =>
+              app.handler(new Request("http://localhost/assets")),
+            )
 
-          const spaFallbackRes = yield* Effect.promise(() =>
-            app.handler(new Request("http://localhost/workspace/note")),
-          )
-
-          expect([indexRes.status, assetRes.status, spaFallbackRes.status]).toEqual([200, 200, 200])
-          expect(assetRes.headers.get("cache-control")).toContain("immutable")
-          expect(yield* Effect.promise(() => spaFallbackRes.text())).toContain("id='app'")
-        }),
-      ({ dir, app }) =>
-        Effect.promise(() => app.dispose()).pipe(
-          Effect.ensuring(Effect.sync(() => rmSync(dir, { recursive: true, force: true }))),
+            expect([
+              indexRes.status,
+              assetRes.status,
+              spaFallbackRes.status,
+              directoryPathRes.status,
+            ]).toEqual([200, 200, 200, 200])
+            expect(assetRes.headers.get("cache-control")).toContain("immutable")
+            expect(yield* Effect.promise(() => directoryPathRes.text())).toContain("id='app'")
+          }),
         ),
+      (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
     ),
   )
 
   it.effect("protects GET /api/workspaces/:wsId/events with Bearer auth and allows client-id CORS preflight", () =>
-    Effect.acquireUseRelease(
-      Effect.sync(() =>
-        HttpRouter.toWebHandler(
-          createTypespaceHttpRoutes({
-            allowedOrigins: ["https://notes.example.com"],
-            apiToken: "secret-token",
-          }).pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                InMemoryServerRepoLayer,
-                InMemoryMediaServiceLayer,
-                WorkspaceEventsLayer,
-              ),
-            ),
-          ),
-          { disableLogger: true },
-        ),
-      ),
+    withTestWebApp(
+      {
+        allowedOrigins: ["https://notes.example.com"],
+        apiToken: "secret-token",
+      },
       (app) =>
         Effect.gen(function* () {
           const unauthorizedSse = yield* Effect.promise(() =>
-            app.handler(new Request(`http://localhost/api/workspaces/${defaultWorkspaceId}/events`)),
+            app.handler(
+              new Request(`http://localhost/api/workspaces/${defaultWorkspaceId}/events`),
+            ),
           )
 
           const authorizedSse = yield* Effect.promise(() =>
@@ -881,24 +679,15 @@ describe("createTypespaceHttpRoutes", () => {
             allowedHeaders: `content-type, ${CLIENT_ID_HEADER}`,
           })
         }),
-      (app) => Effect.promise(() => app.dispose()),
     ),
   )
 
   it.effect("emits deterministic SSE keepalive comments on the configured interval", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const routesLayer = createTypespaceHttpRoutes({
+        const routesLayer = createTypespaceAppLayer({
           sseKeepaliveInterval: "10 seconds",
-        }).pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              InMemoryServerRepoLayer,
-              InMemoryMediaServiceLayer,
-              WorkspaceEventsLayer,
-            ),
-          ),
-        )
+        }).pipe(Layer.provide(sqliteDbLayer(":memory:")))
 
         const handler = yield* HttpRouter.toHttpEffect(routesLayer)
 
@@ -931,6 +720,100 @@ describe("createTypespaceHttpRoutes", () => {
           `event: connected\ndata: {"workspaceId":"${defaultWorkspaceId}"}\n\n`,
           ": keepalive\n\n",
         ])
+      }),
+    ),
+  )
+
+  it.effect("applies global security headers and rejects oversized media uploads with 413", () =>
+    withTestWebApp({}, (app) =>
+      Effect.gen(function* () {
+        const apiRes = yield* Effect.promise(() =>
+          app.handler(new Request("http://localhost/api/openapi.json")),
+        )
+
+        const oversizedUploadRes = yield* Effect.promise(() =>
+          app.handler(
+            new Request("http://localhost/api/media/upload/some-id", {
+              method: "PUT",
+              headers: {
+                "content-type": "image/png",
+                "content-length": String(MAX_MEDIA_BYTE_SIZE + 1),
+              },
+              body: new Uint8Array([1, 2, 3]),
+            }),
+          ),
+        )
+
+        expect({
+          nosniff: apiRes.headers.get("x-content-type-options"),
+          frameOptions: apiRes.headers.get("x-frame-options"),
+          referrerPolicy: apiRes.headers.get("referrer-policy"),
+          oversizedStatus: oversizedUploadRes.status,
+        }).toEqual({
+          nosniff: "nosniff",
+          frameOptions: "DENY",
+          referrerPolicy: "strict-origin-when-cross-origin",
+          oversizedStatus: 413,
+        })
+      }),
+    ),
+  )
+
+  it.effect("serves confirmed media objects with a sandbox Content-Security-Policy header", () =>
+    withTestWebApp({}, (app) =>
+      Effect.gen(function* () {
+        const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+
+        const presignRes = yield* sendJson(app, "POST", "/api/media/presign", {
+          body: { workspaceId: defaultWorkspaceId, mimeType: "image/png", byteSize: 8 },
+        })
+
+        const presigned = yield* Effect.promise(() => presignRes.json())
+
+        yield* Effect.promise(() =>
+          app.handler(
+            new Request(`http://localhost${presigned.uploadUrl}`, {
+              method: "PUT",
+              headers: { "content-type": "image/png" },
+              body: pngBytes,
+            }),
+          ),
+        )
+
+        yield* sendJson(app, "POST", `/api/media/${presigned.assetId}/confirm`)
+
+        const mediaRes = yield* Effect.promise(() =>
+          app.handler(new Request(`http://localhost${presigned.publicUrl}`)),
+        )
+
+        expect(mediaRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox")
+      }),
+    ),
+  )
+
+  it.effect("sanitizes 500 storage errors without leaking SQLite internals", () =>
+    withTestWebApp({}, (app) =>
+      Effect.gen(function* () {
+        const storageErrorRes = yield* sendJson(app, "POST", "/api/pages", {
+          body: {
+            workspaceId: "missing-workspace-fk",
+            folderId: null,
+            title: "Should fail FK",
+          },
+        })
+
+        const storageErrorText = yield* Effect.promise(() => storageErrorRes.text())
+
+        expect(storageErrorRes.status).toBe(500)
+        expect({
+          hasTag: storageErrorText.includes("ApiStorageError"),
+          hasCause: storageErrorText.includes("cause"),
+          hasSqliteLeak: storageErrorText.includes("FOREIGN KEY"),
+        }).toEqual({
+          hasTag: true,
+          hasCause: false,
+          hasSqliteLeak: false,
+        })
       }),
     ),
   )

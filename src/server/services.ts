@@ -1,5 +1,5 @@
 import { Context, Effect } from "effect"
-import type { FolderId, PageId, WorkspaceId } from "@typespace/shared/domain/document"
+import type { FolderId, PageId, WorkspaceId } from "../shared/domain/document.ts"
 import type {
   AllowedMediaMime,
   CreateFolderInput,
@@ -15,15 +15,16 @@ import type {
   SoftDeleteResult,
   UpdateFolderInput,
   WorkspaceTree,
-} from "@typespace/shared/api/contracts"
-import type {
-  FolderNotFoundError,
-  InvalidMediaError,
-  MediaNotFoundError,
-  PageNotFoundError,
-  VersionConflictError,
+} from "../shared/api/contracts.ts"
+import {
+  ApiStorageError,
+  type FolderNotFoundError,
+  type InvalidMediaError,
+  type MediaNotFoundError,
+  type PageNotFoundError,
+  type VersionConflictError,
   WorkspaceStorageError,
-} from "@typespace/shared/domain/workspace"
+} from "../shared/domain/workspace.ts"
 
 export class MediaService extends Context.Service<
   MediaService,
@@ -54,11 +55,11 @@ export class MediaService extends Context.Service<
   }
 >()("@typespace/MediaService") {}
 
-export interface RepoSavePageResult extends SavePageResult {
+interface RepoSavePageResult extends SavePageResult {
   readonly workspaceId: WorkspaceId
 }
 
-export interface RepoSoftDeleteResult extends SoftDeleteResult {
+interface RepoSoftDeleteResult extends SoftDeleteResult {
   readonly workspaceId: WorkspaceId
 }
 
@@ -88,3 +89,29 @@ export class ServerRepoService extends Context.Service<
     ) => Effect.Effect<RepoSoftDeleteResult, FolderNotFoundError | WorkspaceStorageError>
   }
 >()("@typespace/ServerRepo") {}
+
+export function toApiStorageError(err: WorkspaceStorageError): Effect.Effect<never, ApiStorageError> {
+  return Effect.logError(`Workspace storage failure during ${err.operation}`, err.cause).pipe(
+    Effect.andThen(Effect.fail(new ApiStorageError({ operation: err.operation }))),
+  )
+}
+
+export function tryStorage<A>(
+  operation: string,
+  fn: () => A,
+): Effect.Effect<A, WorkspaceStorageError> {
+  return Effect.try({
+    try: fn,
+    catch: (cause) => new WorkspaceStorageError({ operation, cause }),
+  })
+}
+
+export function tryStoragePromise<A>(
+  operation: string,
+  fn: () => Promise<A>,
+): Effect.Effect<A, WorkspaceStorageError> {
+  return Effect.tryPromise({
+    try: fn,
+    catch: (cause) => new WorkspaceStorageError({ operation, cause }),
+  })
+}

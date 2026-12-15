@@ -1,18 +1,7 @@
 import { Effect } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
-import { HttpApiBuilder } from "effect/http-api"
-import { TypespaceApi } from "@typespace/shared/api/typespace-api"
+import { MAX_MEDIA_BYTE_SIZE } from "../../../shared/api/contracts.ts"
 import { MediaService } from "../../services.ts"
-
-export const MediaGroupLive = HttpApiBuilder.group(TypespaceApi, "media", (handlers) =>
-  Effect.gen(function* () {
-    const media = yield* MediaService
-
-    return handlers
-      .handle("presign", (req) => media.presign(req.payload))
-      .handle("confirm", (req) => media.confirm(req.params.id))
-  }),
-)
 
 export const MediaBinaryRoutes = HttpRouter.use((router) =>
   Effect.gen(function* () {
@@ -30,6 +19,15 @@ export const MediaBinaryRoutes = HttpRouter.use((router) =>
         }
 
         const request = yield* HttpServerRequest.HttpServerRequest
+        const declaredLength = Number(request.headers["content-length"] ?? "")
+
+        if (Number.isFinite(declaredLength) && declaredLength > MAX_MEDIA_BYTE_SIZE) {
+          return HttpServerResponse.text(
+            `Image size must be between 1 byte and ${MAX_MEDIA_BYTE_SIZE} bytes`,
+            { status: 413 },
+          )
+        }
+
         const buffer = yield* request.arrayBuffer
         const contentType = request.headers["content-type"] ?? null
 
@@ -68,7 +66,11 @@ export const MediaBinaryRoutes = HttpRouter.use((router) =>
             HttpServerResponse.uint8Array(obj.bytes, {
               status: 200,
               contentType: obj.mimeType,
-              headers: { "cache-control": "public, max-age=31536000, immutable" },
+              headers: {
+                "cache-control": "public, max-age=31536000, immutable",
+                "x-content-type-options": "nosniff",
+                "content-security-policy": "default-src 'none'; sandbox",
+              },
             }),
           ),
           Effect.catchTags({

@@ -1,23 +1,35 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Layer } from "effect"
-import { FolderId, PageId, TypespaceDoc, defaultWorkspaceId } from "@typespace/shared/domain/document"
-import { defaultFileKind } from "@typespace/shared/domain/file-kinds"
+import {
+  FolderId,
+  PageId,
+  TypespaceDoc,
+  defaultFileKind,
+  defaultWorkspaceId,
+} from "../../shared/domain/document.ts"
 import {
   FolderNotFoundError,
   PageNotFoundError,
   VersionConflictError,
-} from "@typespace/shared/domain/workspace"
+} from "../../shared/domain/workspace.ts"
+import { sqliteDbLayer } from "../db/client.ts"
 import { ServerRepoService } from "../services.ts"
+import { DrizzleServerRepoLayer } from "./drizzle-server-repo.ts"
 
-export function defineServerRepoContract(
-  suiteName: string,
-  makeLayer: () => Layer.Layer<ServerRepoService>,
-) {
-  describe(`${suiteName} (ServerRepoService contract)`, () => {
-    it.effect("returns workspace tree with PageMeta excluding draftDoc", () =>
+type Repo = ReturnType<typeof ServerRepoService.of>
+
+function withRepo<A, E, R>(use: (repo: Repo) => Effect.Effect<A, E, R>) {
+  return Effect.gen(function* () {
+    const repo = yield* ServerRepoService
+
+    return yield* use(repo)
+  }).pipe(Effect.provide(DrizzleServerRepoLayer.pipe(Layer.provide(sqliteDbLayer(":memory:")))))
+}
+
+describe("DrizzleServerRepoLayer", () => {
+  it.effect("returns workspace tree with PageMeta excluding draftDoc", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const created = yield* repo.createPage({
           workspaceId: defaultWorkspaceId,
           folderId: null,
@@ -34,13 +46,13 @@ export function defineServerRepoContract(
           found: true,
           hasDraftDoc: false,
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("creates and updates a folder name and open state", () =>
+  it.effect("creates and updates a folder name and open state", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const folder = yield* repo.createFolder({
           workspaceId: defaultWorkspaceId,
           name: "Temporary",
@@ -55,13 +67,53 @@ export function defineServerRepoContract(
           name: "Systems Notes",
           isOpen: false,
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("atomically unfiles pages on folder deletion and fails with FolderNotFoundError on retry", () =>
+  it.effect("honors explicit isOpen and sortOrder when creating folders", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
+        const later = yield* repo.createFolder({
+          workspaceId: defaultWorkspaceId,
+          name: "Later Folder",
+          isOpen: false,
+          sortOrder: 20,
+        })
 
+        const earlier = yield* repo.createFolder({
+          workspaceId: defaultWorkspaceId,
+          name: "Earlier Folder",
+          isOpen: true,
+          sortOrder: 10,
+        })
+
+        const tree = yield* repo.getWorkspaceTree(defaultWorkspaceId)
+
+        const order = tree.folders
+          .filter((folder) => folder.id === later.id || folder.id === earlier.id)
+          .map((folder) => folder.id)
+
+        expect({
+          laterOpen: later.isOpen,
+          laterSortOrder: later.sortOrder,
+          earlierOpen: earlier.isOpen,
+          earlierSortOrder: earlier.sortOrder,
+          order,
+        }).toEqual({
+          laterOpen: false,
+          laterSortOrder: 20,
+          earlierOpen: true,
+          earlierSortOrder: 10,
+          order: [earlier.id, later.id],
+        })
+      }),
+    ),
+  )
+
+  it.effect("atomically unfiles pages on folder deletion and fails with FolderNotFoundError on retry", () =>
+    withRepo((repo) =>
+      Effect.gen(function* () {
         const folder = yield* repo.createFolder({
           workspaceId: defaultWorkspaceId,
           name: "Temporary",
@@ -80,13 +132,13 @@ export function defineServerRepoContract(
 
         expect(afterDelete.folderId).toBeNull()
         expect(err).toBeInstanceOf(FolderNotFoundError)
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("enforces optimistic locking and returns VersionConflictError on stale version", () =>
+  it.effect("enforces optimistic locking and returns VersionConflictError on stale version", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const created = yield* repo.createPage({
           workspaceId: defaultWorkspaceId,
           folderId: null,
@@ -116,7 +168,7 @@ export function defineServerRepoContract(
         )
 
         if (!(err instanceof VersionConflictError)) {
-          throw new Error("Expected VersionConflictError")
+          expect.unreachable("Expected VersionConflictError")
         }
 
         expect({
@@ -130,13 +182,34 @@ export function defineServerRepoContract(
           serverVersion: 2,
           serverDoc: v2Doc,
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("hides soft-deleted pages from getPage and workspace tree", () =>
+  it.effect("fails with PageNotFoundError when saving a missing page", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
+        const missingId = PageId.make("00000000-0000-4000-8000-777777777777")
 
+        const err = yield* Effect.flip(
+          repo.savePage(missingId, {
+            expectedVersion: 1,
+            title: "Ghost Edit",
+          }),
+        )
+
+        if (!(err instanceof PageNotFoundError)) {
+          expect.unreachable("Expected PageNotFoundError")
+        }
+
+        expect(err.pageId).toBe(missingId)
+      }),
+    ),
+  )
+
+  it.effect("hides soft-deleted pages from getPage and workspace tree", () =>
+    withRepo((repo) =>
+      Effect.gen(function* () {
         const created = yield* repo.createPage({
           workspaceId: defaultWorkspaceId,
           folderId: null,
@@ -150,40 +223,13 @@ export function defineServerRepoContract(
         expect(deleted.deletedAt.length).toBeGreaterThan(0)
         expect(notFound).toBeInstanceOf(PageNotFoundError)
         expect(treeWhileDeleted.pages.some((page) => page.id === created.id)).toBe(false)
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("preserves explicit client IDs when creating folders and pages", () =>
+  it.effect("restores a soft-deleted page cleanly", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-        const folderId = FolderId.make("client-fld-1")
-        const pageId = PageId.make("client-page-1")
-
-        const folder = yield* repo.createFolder({
-          id: folderId,
-          workspaceId: defaultWorkspaceId,
-          name: "Client Folder",
-        })
-
-        const page = yield* repo.createPage({
-          id: pageId,
-          workspaceId: defaultWorkspaceId,
-          folderId: folder.id,
-          title: "Client Page",
-        })
-
-        expect({ folderId: folder.id, pageId: page.id, pageFolderId: page.folderId }).toEqual({
-          folderId,
-          pageId,
-          pageFolderId: folderId,
-        })
-      }).pipe(Effect.provide(makeLayer())),
-    )
-
-    it.effect("restores a soft-deleted page cleanly", () =>
-      Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const created = yield* repo.createPage({
           workspaceId: defaultWorkspaceId,
           folderId: null,
@@ -199,12 +245,13 @@ export function defineServerRepoContract(
           restoredId: created.id,
           fetchedId: created.id,
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("keeps explicit client-ID createFolder and createPage idempotent", () =>
+  it.effect("preserves explicit client IDs and keeps createFolder and createPage idempotent", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
         const folderId = FolderId.make("idem-fld-1")
         const pageId = PageId.make("idem-page-1")
 
@@ -237,21 +284,27 @@ export function defineServerRepoContract(
         expect({
           folderIdA: folderA.id,
           folderIdB: folderB.id,
+          folderNameB: folderB.name,
           pageIdA: pageA.id,
           pageIdB: pageB.id,
+          pageFolderId: pageA.folderId,
+          pageTitleB: pageB.title,
         }).toEqual({
           folderIdA: folderId,
           folderIdB: folderId,
+          folderNameB: "First Folder",
           pageIdA: pageId,
           pageIdB: pageId,
+          pageFolderId: folderId,
+          pageTitleB: "First Page",
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("persists page sortOrder and returns workspace pages sorted by sortOrder ascending", () =>
+  it.effect("persists page sortOrder and returns workspace pages sorted by sortOrder ascending", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const first = yield* repo.createPage({
           workspaceId: defaultWorkspaceId,
           folderId: null,
@@ -278,13 +331,13 @@ export function defineServerRepoContract(
           .map((page) => page.id)
 
         expect(order).toEqual([first.id, second.id])
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("creates nested folders with parentId and falls back to null when parentId is missing", () =>
+  it.effect("creates nested folders with parentId and falls back to null when parentId is missing", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const parent = yield* repo.createFolder({
           workspaceId: defaultWorkspaceId,
           name: "Engineering",
@@ -316,13 +369,13 @@ export function defineServerRepoContract(
           treeChildParentId: parent.id,
           orphanParentId: null,
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("moves a folder under another folder and back to root via updateFolder", () =>
+  it.effect("moves a folder under another folder and back to root via updateFolder", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const folderA = yield* repo.createFolder({
           workspaceId: defaultWorkspaceId,
           name: "Folder A",
@@ -346,13 +399,13 @@ export function defineServerRepoContract(
           keptParentOnRename: folderA.id,
           rootParentId: null,
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("fails with FolderNotFoundError when moving a folder to a missing or deleted parent", () =>
+  it.effect("fails with FolderNotFoundError when moving a folder to a missing or deleted parent", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const target = yield* repo.createFolder({
           workspaceId: defaultWorkspaceId,
           name: "Move Target",
@@ -387,13 +440,13 @@ export function defineServerRepoContract(
           missingFolderId: missingId,
           deletedFolderId: deletedParent.id,
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("guards against cycles by keeping current parentId when moving a folder into itself or a descendant", () =>
+  it.effect("guards against cycles by keeping current parentId when moving a folder into itself or a descendant", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const root = yield* repo.createFolder({
           workspaceId: defaultWorkspaceId,
           name: "Root",
@@ -426,13 +479,13 @@ export function defineServerRepoContract(
           persistedRootParentId: null,
           persistedChildParentId: root.id,
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("reparents direct child folders and direct child pages to the deleted folder's parent", () =>
+  it.effect("reparents direct child folders and direct child pages to the deleted folder's parent", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const grandParent = yield* repo.createFolder({
           workspaceId: defaultWorkspaceId,
           name: "Grandparent",
@@ -487,13 +540,13 @@ export function defineServerRepoContract(
           middlePageFolderId: grandParent.id,
           childPageFolderId: childFolder.id,
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
+      }),
+    ),
+  )
 
-    it.effect("persists and returns page.kind across createPage, getPage, getWorkspaceTree, and restorePage", () =>
+  it.effect("persists and returns page.kind across createPage, getPage, getWorkspaceTree, and restorePage", () =>
+    withRepo((repo) =>
       Effect.gen(function* () {
-        const repo = yield* ServerRepoService
-
         const implicitKind = yield* repo.createPage({
           workspaceId: defaultWorkspaceId,
           folderId: null,
@@ -526,7 +579,25 @@ export function defineServerRepoContract(
           treeKind: "note",
           restoredKind: "note",
         })
-      }).pipe(Effect.provide(makeLayer())),
-    )
-  })
-}
+      }),
+    ),
+  )
+
+  it.effect("returns typed not-found errors for missing pages and folders", () =>
+    withRepo((repo) =>
+      Effect.gen(function* () {
+        const missingPageId = PageId.make("00000000-0000-4000-8000-999999999999")
+        const missingFolderId = FolderId.make("00000000-0000-4000-8000-888888888888")
+
+        const pageErr = yield* Effect.flip(repo.getPage(missingPageId))
+
+        const folderErr = yield* Effect.flip(
+          repo.updateFolder(missingFolderId, { name: "Missing" }),
+        )
+
+        expect(pageErr).toBeInstanceOf(PageNotFoundError)
+        expect(folderErr).toBeInstanceOf(FolderNotFoundError)
+      }),
+    ),
+  )
+})

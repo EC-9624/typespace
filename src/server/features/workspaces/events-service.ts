@@ -1,7 +1,7 @@
 import { Context, Effect, Layer, PubSub, Scope, Stream } from "effect"
 import { HttpServerRequest } from "effect/http"
-import type { WorkspaceId } from "@typespace/shared/domain/document"
-import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "@typespace/shared/api/contracts"
+import type { WorkspaceId } from "../../../shared/domain/document.ts"
+import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "../../../shared/api/contracts.ts"
 
 interface WorkspaceEvents {
   readonly publish: (event: WorkspaceChangeEvent) => Effect.Effect<void>
@@ -15,11 +15,13 @@ export class WorkspaceEventsService extends Context.Service<
   WorkspaceEvents
 >()("@typespace/WorkspaceEventsService") {}
 
+const MAX_EVENT_BUFFER_SIZE = 256
+
 export const WorkspaceEventsLayer: Layer.Layer<WorkspaceEventsService> = Layer.effect(
   WorkspaceEventsService,
   Effect.gen(function* () {
     const pubsub = yield* Effect.acquireRelease(
-      PubSub.unbounded<WorkspaceChangeEvent>(),
+      PubSub.sliding<WorkspaceChangeEvent>(MAX_EVENT_BUFFER_SIZE),
       (channel) => PubSub.shutdown(channel),
     )
 

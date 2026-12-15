@@ -1,8 +1,8 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Fiber, Stream } from "effect"
 import { HttpServerRequest } from "effect/http"
-import { WorkspaceId, defaultWorkspaceId } from "@typespace/shared/domain/document"
-import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "@typespace/shared/api/contracts"
+import { WorkspaceId, defaultWorkspaceId } from "../../../shared/domain/document.ts"
+import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "../../../shared/api/contracts.ts"
 import {
   WorkspaceEventsLayer,
   WorkspaceEventsService,

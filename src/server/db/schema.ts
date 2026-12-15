@@ -7,8 +7,7 @@ import {
   sqliteTable,
   text,
 } from "drizzle-orm/sqlite-core"
-import type { TypespaceDoc } from "@typespace/shared/domain/document"
-import type { FileKind } from "@typespace/shared/domain/file-kinds"
+import type { FileKind, TypespaceDoc } from "../../shared/domain/document.ts"
 
 const users = sqliteTable("users", {
   id: text().primaryKey(),

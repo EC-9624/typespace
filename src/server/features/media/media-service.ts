@@ -1,21 +1,21 @@
 import { rmSync } from "node:fs"
 import path from "node:path"
 import { and, eq, inArray, lte } from "drizzle-orm"
-import { Effect, Layer, Option, Ref, Schema } from "effect"
-import { PageId, WorkspaceId } from "@typespace/shared/domain/document"
+import { Effect, Layer, Option, Schema } from "effect"
+import { PageId, WorkspaceId } from "../../../shared/domain/document.ts"
 import {
   AllowedMediaMime,
   MAX_MEDIA_BYTE_SIZE,
   MediaAssetRecord,
   type PresignMediaInput,
   PresignMediaResult,
-} from "@typespace/shared/api/contracts"
+} from "../../../shared/api/contracts.ts"
 import {
   InvalidMediaError,
   MediaNotFoundError,
-  WorkspaceStorageError,
-} from "@typespace/shared/domain/workspace"
-import { MediaService } from "../../services.ts"
+  type WorkspaceStorageError,
+} from "../../../shared/domain/workspace.ts"
+import { MediaService, tryStorage, tryStoragePromise } from "../../services.ts"
 import { DbService } from "../../db/client.ts"
 import { media_assets } from "../../db/schema.ts"
 
@@ -44,145 +44,25 @@ const MAGIC_SIGNATURES: ReadonlyArray<{
 const FTYP_SIGNATURE = [0x66, 0x74, 0x79, 0x70]
 const AVIF_BRANDS = new Set(["avif", "avis", "mif1"])
 
-interface InMemoryMediaEntry {
-  readonly record: MediaAssetRecord
-  readonly bytes: Uint8Array | null
+interface MediaBlobStore {
+  readonly write: (key: string, bytes: Uint8Array) => Effect.Effect<void, WorkspaceStorageError>
+  readonly exists: (key: string) => Effect.Effect<boolean, WorkspaceStorageError>
+  readonly read: (key: string) => Effect.Effect<Uint8Array | null, WorkspaceStorageError>
+  readonly remove: (key: string) => Effect.Effect<void>
 }
 
-export const InMemoryMediaServiceLayer: Layer.Layer<MediaService> = Layer.effect(
-  MediaService,
-  Effect.gen(function* () {
-    const entriesRef = yield* Ref.make<Map<string, InMemoryMediaEntry>>(new Map())
-
-    const presign = Effect.fn("MediaService.presign")(function* (input: PresignMediaInput) {
-      const prepared = preparePresign(input)
-
-      if (prepared instanceof InvalidMediaError) {
-        return yield* prepared
-      }
-
-      const record = MediaAssetRecord.make({
-        id: prepared.result.assetId,
-        workspaceId: input.workspaceId,
-        pageId: input.pageId ?? null,
-        storageKey: prepared.result.storageKey,
-        publicUrl: prepared.result.publicUrl,
-        mimeType: prepared.mimeType,
-        byteSize: input.byteSize,
-        width: input.width ?? null,
-        height: input.height ?? null,
-        status: "pending",
-        createdAt: new Date().toISOString(),
-      })
-
-      yield* Ref.update(entriesRef, (prev) =>
-        new Map(prev).set(prepared.result.assetId, { record, bytes: null }),
-      )
-
-      return prepared.result
-    })
-
-    const upload = Effect.fn("MediaService.upload")(function* (
-      assetId: string,
-      bytes: Uint8Array,
-      contentType: string | null,
-    ) {
-      const entries = yield* Ref.get(entriesRef)
-      const existing = entries.get(assetId)
-
-      if (!existing) {
-        return yield* new MediaNotFoundError({ assetId })
-      }
-
-      const invalid = validateUploadPayload(bytes, existing.record.mimeType, contentType)
-
-      if (invalid !== null) {
-        return yield* invalid
-      }
-
-      yield* Ref.update(entriesRef, (prev) => {
-        const current = prev.get(assetId)
-
-        return current ? new Map(prev).set(assetId, { record: current.record, bytes }) : prev
-      })
-    })
-
-    const confirm = Effect.fn("MediaService.confirm")(function* (assetId: string) {
-      const entries = yield* Ref.get(entriesRef)
-      const existing = entries.get(assetId)
-
-      if (!existing) {
-        return yield* new MediaNotFoundError({ assetId })
-      }
-
-      if (!existing.bytes) {
-        return yield* new InvalidMediaError({ reason: "Media payload has not been uploaded" })
-      }
-
-      const ready = MediaAssetRecord.make({ ...existing.record, status: "ready" })
-
-      yield* Ref.update(entriesRef, (prev) =>
-        new Map(prev).set(assetId, { record: ready, bytes: existing.bytes }),
-      )
-
-      return ready
-    })
-
-    const readObject = Effect.fn("MediaService.readObject")(function* (storageKey: string) {
-      if (!validateSafeStorageKey(storageKey)) {
-        return yield* new MediaNotFoundError({ assetId: storageKey })
-      }
-
-      const entries = yield* Ref.get(entriesRef)
-      const entry = Array.from(entries.values()).find((item) => item.record.storageKey === storageKey)
-
-      if (!entry || entry.record.status !== "ready" || !entry.bytes) {
-        return yield* new MediaNotFoundError({ assetId: storageKey })
-      }
-
-      return { bytes: entry.bytes, mimeType: entry.record.mimeType }
-    })
-
-    const cleanupOrphans = Effect.fn("MediaService.cleanupOrphans")(function* (
-      olderThanMs = DEFAULT_ORPHAN_MAX_AGE_MS,
-    ) {
-      const cutoffMs = Date.now() - olderThanMs
-
-      return yield* Ref.modify(entriesRef, (prev) => {
-        const expiredIds = Array.from(prev.values()).flatMap((entry) =>
-          (entry.record.status === "pending" || entry.record.status === "orphaned") &&
-          Date.parse(entry.record.createdAt) <= cutoffMs
-            ? [entry.record.id]
-            : [],
-        )
-
-        if (expiredIds.length === 0) return [0, prev] as const
-
-        const next = new Map(prev)
-
-        expiredIds.forEach((id) => {
-          next.delete(id)
-        })
-
-        return [expiredIds.length, next] as const
-      })
-    })
-
-    return MediaService.of({ presign, upload, confirm, readObject, cleanupOrphans })
-  }),
-)
-
 export function sqliteMediaServiceLayer(
-  mediaDir = "data/media",
+  mediaDir?: string,
 ): Layer.Layer<MediaService, never, DbService> {
   return Layer.effect(
     MediaService,
     Effect.gen(function* () {
       const db = yield* DbService
+      const blobs = mediaDir === undefined ? memoryBlobStore() : diskBlobStore(mediaDir)
 
       const findSafeAsset = (assetId: string, operation: string) =>
         Effect.gen(function* () {
-          const row = yield* tryMediaDb(operation, () =>
+          const row = yield* tryStorage(operation, () =>
             db.select().from(media_assets).where(eq(media_assets.id, assetId)).limit(1).get(),
           )
 
@@ -200,7 +80,7 @@ export function sqliteMediaServiceLayer(
           return yield* prepared
         }
 
-        yield* tryMediaDb("media.presign", () =>
+        yield* tryStorage("media.presign", () =>
           db
             .insert(media_assets)
             .values({
@@ -234,23 +114,18 @@ export function sqliteMediaServiceLayer(
           return yield* invalid
         }
 
-        yield* tryMediaFs("media.upload.write", () =>
-          Bun.write(path.join(mediaDir, row.storage_key), bytes),
-        )
+        yield* blobs.write(row.storage_key, bytes)
       })
 
       const confirm = Effect.fn("SqliteMediaService.confirm")(function* (assetId: string) {
         const existing = yield* findSafeAsset(assetId, "media.confirm.lookup")
-
-        const exists = yield* tryMediaFs("media.confirm.exists", () =>
-          Bun.file(path.join(mediaDir, existing.storage_key)).exists(),
-        )
+        const exists = yield* blobs.exists(existing.storage_key)
 
         if (!exists) {
           return yield* new InvalidMediaError({ reason: "Media payload has not been uploaded" })
         }
 
-        const updated = yield* tryMediaDb("media.confirm", () =>
+        const updated = yield* tryStorage("media.confirm", () =>
           db
             .update(media_assets)
             .set({ status: "ready" })
@@ -271,7 +146,7 @@ export function sqliteMediaServiceLayer(
           return yield* new MediaNotFoundError({ assetId: storageKey })
         }
 
-        const row = yield* tryMediaDb("media.read.lookup", () =>
+        const row = yield* tryStorage("media.read.lookup", () =>
           db
             .select()
             .from(media_assets)
@@ -284,14 +159,11 @@ export function sqliteMediaServiceLayer(
           return yield* new MediaNotFoundError({ assetId: storageKey })
         }
 
-        const file = Bun.file(path.join(mediaDir, storageKey))
-        const exists = yield* tryMediaFs("media.read.exists", () => file.exists())
+        const bytes = yield* blobs.read(storageKey)
 
-        if (!exists) {
+        if (bytes === null) {
           return yield* new MediaNotFoundError({ assetId: storageKey })
         }
-
-        const bytes = yield* tryMediaFs("media.read.bytes", () => file.bytes())
 
         return { bytes, mimeType: parseStoredMime(row.mime_type) }
       })
@@ -301,7 +173,7 @@ export function sqliteMediaServiceLayer(
       ) {
         const cutoff = new Date(Date.now() - olderThanMs)
 
-        const expired = yield* tryMediaDb("media.cleanupOrphans", () =>
+        const expired = yield* tryStorage("media.cleanupOrphans", () =>
           db
             .delete(media_assets)
             .where(
@@ -314,13 +186,12 @@ export function sqliteMediaServiceLayer(
             .all(),
         )
 
-        yield* Effect.sync(() => {
-          expired.forEach((row) => {
-            if (!validateSafeStorageKey(row.storage_key)) return
-
-            rmSync(path.join(mediaDir, row.storage_key), { force: true })
-          })
-        })
+        yield* Effect.forEach(
+          expired,
+          (row) =>
+            validateSafeStorageKey(row.storage_key) ? blobs.remove(row.storage_key) : Effect.void,
+          { discard: true },
+        )
 
         return expired.length
       })
@@ -328,6 +199,47 @@ export function sqliteMediaServiceLayer(
       return MediaService.of({ presign, upload, confirm, readObject, cleanupOrphans })
     }),
   )
+}
+
+function memoryBlobStore(): MediaBlobStore {
+  const blobs = new Map<string, Uint8Array>()
+
+  return {
+    write: (key, bytes) =>
+      Effect.sync(() => {
+        blobs.set(key, bytes)
+      }),
+    exists: (key) => Effect.sync(() => blobs.has(key)),
+    read: (key) => Effect.sync(() => blobs.get(key) ?? null),
+    remove: (key) =>
+      Effect.sync(() => {
+        blobs.delete(key)
+      }),
+  }
+}
+
+function diskBlobStore(mediaDir: string): MediaBlobStore {
+  return {
+    write: (key, bytes) =>
+      tryStoragePromise("media.upload.write", () => Bun.write(path.join(mediaDir, key), bytes)).pipe(
+        Effect.asVoid,
+      ),
+    exists: (key) =>
+      tryStoragePromise("media.confirm.exists", () => Bun.file(path.join(mediaDir, key)).exists()),
+    read: (key) =>
+      Effect.gen(function* () {
+        const file = Bun.file(path.join(mediaDir, key))
+        const exists = yield* tryStoragePromise("media.read.exists", () => file.exists())
+
+        if (!exists) return null
+
+        return yield* tryStoragePromise("media.read.bytes", () => file.bytes())
+      }),
+    remove: (key) =>
+      Effect.sync(() => {
+        rmSync(path.join(mediaDir, key), { force: true })
+      }),
+  }
 }
 
 function preparePresign(input: PresignMediaInput) {
@@ -350,7 +262,10 @@ function preparePresign(input: PresignMediaInput) {
   const assetId = crypto.randomUUID()
   const mimeType = mimeOption.value
   const storageKey = `${input.workspaceId}/${assetId}.${MIME_EXTENSIONS[mimeType]}`
-  const publicUrl = `/media/${storageKey}`
+
+  if (!validateSafeStorageKey(storageKey)) {
+    return new InvalidMediaError({ reason: "Invalid media storage key" })
+  }
 
   return {
     mimeType,
@@ -358,23 +273,9 @@ function preparePresign(input: PresignMediaInput) {
       assetId,
       storageKey,
       uploadUrl: `/api/media/upload/${assetId}`,
-      publicUrl,
+      publicUrl: `/media/${storageKey}`,
     }),
   }
-}
-
-function tryMediaDb<A>(operation: string, fn: () => A) {
-  return Effect.try({
-    try: fn,
-    catch: (cause) => new WorkspaceStorageError({ operation, cause }),
-  })
-}
-
-function tryMediaFs<A>(operation: string, fn: () => Promise<A>) {
-  return Effect.tryPromise({
-    try: fn,
-    catch: (cause) => new WorkspaceStorageError({ operation, cause }),
-  })
 }
 
 function parseStoredMime(mimeType: string): AllowedMediaMime {
@@ -386,7 +287,9 @@ function validateSafeStorageKey(storageKey: string): boolean {
     return false
   }
 
-  return !storageKey.split("/").some((segment) => segment.length === 0 || segment === "." || segment === "..")
+  return !storageKey
+    .split("/")
+    .some((segment) => segment.length === 0 || segment === "." || segment === "..")
 }
 
 function validateUploadPayload(

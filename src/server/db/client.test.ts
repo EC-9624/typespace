@@ -5,10 +5,14 @@ import { Database } from "bun:sqlite"
 import { describe, expect, it } from "@effect/vitest"
 import { sql } from "drizzle-orm"
 import { Effect } from "effect"
-import { defaultWorkspaceId } from "@typespace/shared/domain/document"
-import { defaultFileKind } from "@typespace/shared/domain/file-kinds"
+import {
+  defaultFileKind,
+  defaultWorkspaceId,
+  seedFolders,
+  seedPages,
+} from "../../shared/domain/document.ts"
 import { DbService, sqliteDbLayer } from "./client.ts"
-import { pages } from "./schema.ts"
+import { folders, pages } from "./schema.ts"
 
 const INIT_MIGRATION_URL = new URL("./migrations/001_init.sql", import.meta.url)
 const SORT_ORDER_MIGRATION_URL = new URL("./migrations/002_page_sort_order.sql", import.meta.url)
@@ -97,6 +101,22 @@ describe("sqliteDbLayer", () => {
         userVersion: 3,
         hasKindColumn: true,
         hasSortOrderColumn: true,
+      })
+    }).pipe(Effect.provide(sqliteDbLayer(":memory:"))),
+  )
+
+  it.effect("seeds default workspace folders and pages on a brand-new database", () =>
+    Effect.gen(function* () {
+      const db = yield* DbService
+      const folderRows = db.select().from(folders).all()
+      const pageRows = db.select().from(pages).all()
+
+      expect({
+        folderCount: folderRows.length,
+        pageCount: pageRows.length,
+      }).toEqual({
+        folderCount: seedFolders.length,
+        pageCount: seedPages.length,
       })
     }).pipe(Effect.provide(sqliteDbLayer(":memory:"))),
   )

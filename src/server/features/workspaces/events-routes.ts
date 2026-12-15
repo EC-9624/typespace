@@ -1,6 +1,6 @@
 import { Duration, Effect, Option, Schedule, Schema, Stream } from "effect"
 import { HttpRouter, HttpServerResponse } from "effect/http"
-import { WorkspaceId } from "@typespace/shared/domain/document"
+import { WorkspaceId } from "../../../shared/domain/document.ts"
 import { WorkspaceEventsService } from "./events-service.ts"
 
 const DEFAULT_KEEPALIVE_INTERVAL: Duration.Input = "25 seconds"

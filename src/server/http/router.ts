@@ -1,16 +1,16 @@
 import { timingSafeEqual } from "node:crypto"
+import { existsSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
 import { Duration, Effect, Layer } from "effect"
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
-import { TypespaceApi } from "@typespace/shared/api/typespace-api"
-import { FoldersGroupLive } from "../features/folders/handler.ts"
-import { MediaBinaryRoutes, MediaGroupLive } from "../features/media/handler.ts"
-import { InMemoryMediaServiceLayer } from "../features/media/media-service.ts"
-import { PagesGroupLive } from "../features/pages/handler.ts"
+import { TypespaceApi } from "../../shared/api/typespace-api.ts"
+import { sqliteMediaServiceLayer } from "../features/media/media-service.ts"
+import { MediaBinaryRoutes } from "../features/media/routes.ts"
 import { createWorkspaceEventsRoutes } from "../features/workspaces/events-routes.ts"
 import { WorkspaceEventsLayer } from "../features/workspaces/events-service.ts"
-import { WorkspacesGroupLive } from "../features/workspaces/handler.ts"
+import { DrizzleServerRepoLayer } from "../repos/drizzle-server-repo.ts"
+import { TypespaceApiHandlersLayer } from "./api-handlers.ts"
 
 interface TypespaceHttpOptions {
   readonly allowedOrigins?: ReadonlyArray<string> | undefined
@@ -22,12 +22,7 @@ interface TypespaceHttpOptions {
 // Builds typed HTTP routes from `TypespaceApi`: validates inputs via Schema and maps TaggedErrors to status codes.
 const ApiRoutes = HttpApiBuilder.layer(TypespaceApi, {
   openapiPath: "/api/openapi.json",
-}).pipe(
-  Layer.provide(WorkspacesGroupLive),
-  Layer.provide(PagesGroupLive),
-  Layer.provide(FoldersGroupLive),
-  Layer.provide(MediaGroupLive),
-)
+}).pipe(Layer.provide(TypespaceApiHandlersLayer))
 
 export function createTypespaceHttpRoutes(options: TypespaceHttpOptions = {}) {
   const corsLayer = HttpRouter.cors(
@@ -57,12 +52,39 @@ export function createTypespaceHttpRoutes(options: TypespaceHttpOptions = {}) {
     staticLayer,
     corsLayer,
     authLayer,
+    securityHeadersLayer(),
   ).pipe(Layer.provide(HttpServer.layerServices))
 }
 
-export const TypespaceHttpLayer = createTypespaceHttpRoutes().pipe(
-  Layer.provide(Layer.mergeAll(InMemoryMediaServiceLayer, WorkspaceEventsLayer)),
-)
+export function createTypespaceAppLayer(
+  options: TypespaceHttpOptions & { readonly mediaDir?: string | undefined } = {},
+) {
+  return createTypespaceHttpRoutes(options).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        DrizzleServerRepoLayer,
+        sqliteMediaServiceLayer(options.mediaDir),
+        WorkspaceEventsLayer,
+      ),
+    ),
+  )
+}
+
+function securityHeadersLayer() {
+  return HttpRouter.middleware(
+    (httpEffect) =>
+      httpEffect.pipe(
+        Effect.map(
+          HttpServerResponse.setHeaders({
+            "x-content-type-options": "nosniff",
+            "x-frame-options": "DENY",
+            "referrer-policy": "strict-origin-when-cross-origin",
+          }),
+        ),
+      ),
+    { global: true },
+  )
+}
 
 function bearerAuthLayer(expectedToken: string) {
   const expectedBytes = Buffer.from(`Bearer ${expectedToken}`, "utf8")
@@ -115,19 +137,18 @@ function staticSpaRoutes(staticDir: string) {
       return HttpServerResponse.text("Not Found", { status: 404 })
     }
 
-    const requestedFile = Bun.file(candidate)
-    const exists = yield* Effect.promise(() => requestedFile.exists())
-    const targetFile = exists ? requestedFile : Bun.file(indexFile)
-    const targetExists = exists ? true : yield* Effect.promise(() => targetFile.exists())
+    const safeFilePath = resolveContainedStaticFile(resolvedRoot, candidate)
+    const fallbackFilePath = safeFilePath ?? resolveContainedStaticFile(resolvedRoot, indexFile)
 
-    if (!targetExists) {
+    if (fallbackFilePath === null) {
       return HttpServerResponse.text("Not Found", { status: 404 })
     }
 
+    const targetFile = Bun.file(fallbackFilePath)
     const bytes = yield* Effect.promise(() => targetFile.bytes())
 
     const cacheControl =
-      exists && pathname.startsWith("/assets/")
+      safeFilePath !== null && pathname.startsWith("/assets/")
         ? "public, max-age=31536000, immutable"
         : "no-cache"
 
@@ -144,4 +165,19 @@ function staticSpaRoutes(staticDir: string) {
       yield* router.add("GET", "/*", serveStatic)
     }),
   )
+}
+
+function resolveContainedStaticFile(resolvedRoot: string, candidate: string): string | null {
+  if (!existsSync(resolvedRoot)) return null
+
+  const stat = statSync(candidate, { throwIfNoEntry: false })
+
+  if (!stat || !stat.isFile()) return null
+
+  const realRoot = realpathSync(resolvedRoot)
+  const realCandidate = realpathSync(candidate)
+
+  if (!realCandidate.startsWith(`${realRoot}${path.sep}`)) return null
+
+  return realCandidate
 }

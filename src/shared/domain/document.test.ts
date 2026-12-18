@@ -1,11 +1,14 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Option, Schema } from "effect"
 import {
-  type BlockNode,
+  BlockNode,
   DirectoryLayout,
   FileKind,
+  Folder,
   FolderId,
+  Page,
   PageId,
+  Theme,
   TypespaceDoc,
   WorkspaceView,
   defaultEmptyDoc,
@@ -45,6 +48,82 @@ describe("DirectoryLayout", () => {
     expect(Option.getOrNull(decode("list"))).toBe("list")
     expect(Option.getOrNull(decode("grid"))).toBe("grid")
     expect(Option.isNone(decode("kanban"))).toBe(true)
+  })
+})
+
+describe("Theme", () => {
+  it("accepts light and dark themes and rejects unsupported values", () => {
+    const decode = Schema.decodeUnknownOption(Theme)
+
+    expect(Option.getOrNull(decode("light"))).toBe("light")
+    expect(Option.getOrNull(decode("dark"))).toBe("dark")
+    expect(Option.isNone(decode("sepia"))).toBe(true)
+  })
+})
+
+describe("BlockNode", () => {
+  it("rejects empty text leaves and invalid heading levels", () => {
+    const decode = Schema.decodeUnknownOption(BlockNode)
+
+    expect(Option.isNone(decode({ type: "paragraph", content: [{ type: "text", text: "" }] }))).toBe(
+      true,
+    )
+    expect(Option.isNone(decode({ type: "heading", attrs: { level: 3 } }))).toBe(true)
+    expect(Option.isSome(decode({ type: "heading", attrs: { level: 2 } }))).toBe(true)
+  })
+})
+
+describe("TypespaceDoc", () => {
+  it("requires at least one block and rejects empty content arrays", () => {
+    const decode = Schema.decodeUnknownOption(TypespaceDoc)
+
+    expect(Option.isNone(decode({ type: "doc", content: [] }))).toBe(true)
+    expect(Option.isSome(decode({ type: "doc", content: [{ type: "paragraph" }] }))).toBe(true)
+  })
+})
+
+describe("Folder", () => {
+  it("rejects empty or whitespace-only folder names", () => {
+    const decode = Schema.decodeUnknownOption(Folder)
+
+    expect(
+      Option.isNone(decode({ id: "fld-1", parentId: null, name: "   ", isOpen: true })),
+    ).toBe(true)
+    expect(Option.isNone(decode({ id: "fld-1", parentId: null, name: "", isOpen: true }))).toBe(
+      true,
+    )
+    expect(
+      Option.isSome(decode({ id: "fld-1", parentId: null, name: "Notes", isOpen: true })),
+    ).toBe(true)
+  })
+})
+
+describe("Page", () => {
+  it("decodes valid pages and rejects pages with empty doc content", () => {
+    const decode = Schema.decodeUnknownOption(Page)
+
+    expect(
+      Option.isSome(
+        decode({
+          id: "page-1",
+          folderId: null,
+          kind: "note",
+          title: "Memo",
+          doc: { type: "doc", content: [{ type: "paragraph" }] },
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Option.isNone(
+        decode({
+          id: "page-1",
+          folderId: null,
+          kind: "note",
+          title: "Memo",
+          doc: { type: "doc", content: [] },
+        }),
+      ),
+    ).toBe(true)
   })
 })
 
@@ -131,7 +210,7 @@ describe("extractPlainText", () => {
     const doc = makeDoc([
       {
         type: "heading",
-        attrs: { id: "h-1", level: 1 },
+        attrs: { level: 1 },
         content: [{ type: "text", text: "Multi" }, { type: "hard_break" }, { type: "text", text: "Line" }],
       },
       {
@@ -158,6 +237,12 @@ describe("formatPlainTextSnippet", () => {
     expect(formatPlainTextSnippet("abcdefghij", 6)).toBe("abcde…")
     expect(formatPlainTextSnippet("   ", 10)).toBe("")
   })
+
+  it("returns empty string when maxLength is zero or negative", () => {
+    expect(formatPlainTextSnippet("hello world", 0)).toBe("")
+    expect(formatPlainTextSnippet("hello world", -4)).toBe("")
+    expect(formatPlainTextSnippet("hello world", 1)).toBe("…")
+  })
 })
 
 describe("seedFolders", () => {
@@ -172,5 +257,15 @@ describe("seedPages", () => {
     expect(seedPages.length).toBeGreaterThanOrEqual(3)
     expect(seedPages.every((page) => page.title.length > 0)).toBe(true)
     expect(seedPages.some((page) => page.folderId === null)).toBe(true)
+  })
+
+  it("maintains referential integrity with seedFolders and decodes through Page schema", () => {
+    const folderIds = new Set(seedFolders.map((folder) => folder.id))
+    const decodePage = Schema.decodeUnknownOption(Page)
+
+    expect(
+      seedPages.every((page) => page.folderId === null || folderIds.has(page.folderId)),
+    ).toBe(true)
+    expect(seedPages.every((page) => Option.isSome(decodePage(page)))).toBe(true)
   })
 })

@@ -1,4 +1,10 @@
 import { describe, expect, it } from "@effect/vitest"
+import { Effect, Layer, Option, Schema } from "effect"
+import { TestClock } from "effect/testing"
+import { Command, UiSchema } from "effect/ui"
+import { Html } from "effect/ui/html"
+import { HtmlLocator, HtmlPlay, TestHtmlHost } from "effect/ui/html/testing"
+import { TestHost } from "effect/ui/testing"
 import {
   Folder,
   FolderId,
@@ -12,11 +18,24 @@ import {
   seedFolders,
   seedPages,
 } from "../../../shared/domain/document.ts"
-import { PageVersionEntry } from "../../../shared/domain/workspace.ts"
 import {
+  PageVersionEntry,
+  WorkspaceLoadResult,
+  WorkspaceSaveOutcome,
+  WorkspaceStorageError,
+  WorkspaceSyncService,
+} from "../../../shared/domain/workspace.ts"
+import {
+  AppMessage,
+  LoadWorkspace,
+  SAVE_DEBOUNCE_MS,
+  SaveWorkspace,
+  ScheduleDebouncedSave,
+  ScheduleUndoDismiss,
   buildInitialModel,
   findActivePage,
   moveFolderToParent,
+  openFolderAncestors,
   reorderFolderInList,
   reorderPageInList,
   resolveActiveView,
@@ -38,23 +57,241 @@ function makePage(id: string, title = "Sample", folderId: FolderId | null = null
   })
 }
 
-describe("buildInitialModel", () => {
-  it("initializes light mode, seed pages/folders, active File view, and list layout", () => {
-    const model = buildInitialModel()
+describe("LoadWorkspace", () => {
+  it.effect("loads workspace snapshot through WorkspaceSyncService and falls back cleanly on storage error", () =>
+    Effect.gen(function* () {
+      const Msg = UiSchema.TaggedEnum({
+        Trigger: {},
+        Done: { loaded: WorkspaceLoadResult },
+      })
 
-    expect(model.theme).toBe("light")
+      const Harness = Html.component({
+        name: "LoadWorkspaceHarness",
+        model: Schema.Struct({ status: Schema.String }),
+        message: Msg,
+      }).make({
+        init: () => ({ status: "idle" }),
+        update: {
+          Trigger: ($) =>
+            $.run(LoadWorkspace.make().pipe(Command.map((loaded) => Msg.Done({ loaded })))),
+          Done: ($, payload) =>
+            $.evolve({
+              status: payload.loaded.snapshot === null ? "empty" : payload.loaded.snapshot.theme,
+            }),
+        },
+        view: (h, model) =>
+          h.div.children(
+            h.div.attr("role", "status").children(model.status),
+            h.button.attr("type", "button").on("click", Msg.Trigger()).children("Load"),
+          ),
+      })
+
+      const initialSnapshot = snapshotOf({ ...buildInitialModel(), theme: "dark" })
+
+      const okSync = Layer.succeed(
+        WorkspaceSyncService,
+        WorkspaceSyncService.of({
+          load: Effect.succeed(
+            WorkspaceLoadResult.make({ snapshot: initialSnapshot, versions: [] }),
+          ),
+          save: () => Effect.succeed(WorkspaceSaveOutcome.cases.LocalSaved.make({})),
+        }),
+      )
+
+      const failingSync = Layer.succeed(
+        WorkspaceSyncService,
+        WorkspaceSyncService.of({
+          load: Effect.fail(new WorkspaceStorageError({ operation: "load", cause: new Error("io") })),
+          save: () => Effect.succeed(WorkspaceSaveOutcome.cases.LocalSaved.make({})),
+        }),
+      )
+
+      yield* Effect.gen(function* () {
+        const play = yield* HtmlPlay.make(Harness, {})
+
+        yield* play.click("Load")
+        yield* play.expect(HtmlLocator.role("status")).toHaveText("dark")
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            LoadWorkspace.layer.pipe(Layer.provide(okSync)),
+            TestHost.layer(),
+            TestHtmlHost.layer(),
+          ),
+        ),
+      )
+
+      yield* Effect.gen(function* () {
+        const play = yield* HtmlPlay.make(Harness, {})
+
+        yield* play.click("Load")
+        yield* play.expect(HtmlLocator.role("status")).toHaveText("empty")
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            LoadWorkspace.layer.pipe(Layer.provide(failingSync)),
+            TestHost.layer(),
+            TestHtmlHost.layer(),
+          ),
+        ),
+      )
+    }),
+  )
+})
+
+describe("SaveWorkspace", () => {
+  it.effect("forwards save to WorkspaceSyncService and maps WorkspaceStorageError to SaveFailed", () =>
+    Effect.gen(function* () {
+      const Msg = UiSchema.TaggedEnum({
+        Trigger: {},
+        Done: { outcome: WorkspaceSaveOutcome },
+      })
+
+      const baseModel = buildInitialModel()
+
+      const Harness = Html.component({
+        name: "SaveWorkspaceHarness",
+        model: Schema.Struct({ status: Schema.String }),
+        message: Msg,
+      }).make({
+        init: () => ({ status: "idle" }),
+        update: {
+          Trigger: ($) =>
+            $.run(
+              SaveWorkspace.make({
+                snapshot: snapshotOf(baseModel),
+                pageId: baseModel.activePageId,
+                expectedVersion: 1,
+              }).pipe(Command.map((outcome) => Msg.Done({ outcome }))),
+            ),
+          Done: ($, payload) =>
+            $.evolve({
+              status: WorkspaceSaveOutcome.match(payload.outcome, {
+                LocalSaved: () => "local",
+                Synced: (synced) => `synced:${synced.draftVersion}`,
+                Conflict: () => "conflict",
+                SaveFailed: (failed) => `failed:${failed.reason}`,
+              }),
+            }),
+        },
+        view: (h, model) =>
+          h.div.children(
+            h.div.attr("role", "status").children(model.status),
+            h.button.attr("type", "button").on("click", Msg.Trigger()).children("Save"),
+          ),
+      })
+
+      const failingSync = Layer.succeed(
+        WorkspaceSyncService,
+        WorkspaceSyncService.of({
+          load: Effect.succeed(WorkspaceLoadResult.make({ snapshot: null, versions: [] })),
+          save: () =>
+            Effect.fail(
+              new WorkspaceStorageError({ operation: "http.saveWorkspace", cause: new Error("net") }),
+            ),
+        }),
+      )
+
+      yield* Effect.gen(function* () {
+        const play = yield* HtmlPlay.make(Harness, {})
+
+        yield* play.click("Save")
+        yield* play.expect(HtmlLocator.role("status")).toHaveText("failed:http.saveWorkspace")
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            SaveWorkspace.layer.pipe(Layer.provide(failingSync)),
+            TestHost.layer(),
+            TestHtmlHost.layer(),
+          ),
+        ),
+      )
+    }),
+  )
+})
+
+describe("ScheduleDebouncedSave", () => {
+  it.effect(`emits FlushedDebouncedSave after ${SAVE_DEBOUNCE_MS}ms`, () =>
+    Effect.gen(function* () {
+      const Harness = Html.component({
+        name: "DebounceHarness",
+        model: Schema.Struct({ flushed: Schema.Boolean }),
+        message: AppMessage,
+      }).make({
+        init: ($) => $.set({ flushed: false }).run(ScheduleDebouncedSave.make()),
+        update: ($, msg) =>
+          AppMessage.guards.FlushedDebouncedSave(msg) ? $.evolve({ flushed: true }) : $.model,
+        view: (h, model) =>
+          h.div.attr("role", "status").children(model.flushed ? "flushed" : "waiting"),
+      })
+
+      const play = yield* HtmlPlay.make(Harness, {})
+
+      yield* TestClock.adjust(`${SAVE_DEBOUNCE_MS - 10} millis`)
+      yield* play.expect(HtmlLocator.role("status")).toHaveText("waiting")
+
+      yield* TestClock.adjust("10 millis")
+      yield* play.expect(HtmlLocator.role("status")).toHaveText("flushed")
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(TestHost.layer(), TestHtmlHost.layer()))),
+  )
+})
+
+describe("ScheduleUndoDismiss", () => {
+  it.effect("emits DismissedUndoToast after 5500ms", () =>
+    Effect.gen(function* () {
+      const Harness = Html.component({
+        name: "UndoDismissHarness",
+        model: Schema.Struct({ dismissed: Schema.Boolean }),
+        message: AppMessage,
+      }).make({
+        init: ($) => $.set({ dismissed: false }).run(ScheduleUndoDismiss.make()),
+        update: ($, msg) =>
+          AppMessage.guards.DismissedUndoToast(msg) ? $.evolve({ dismissed: true }) : $.model,
+        view: (h, model) =>
+          h.div.attr("role", "status").children(model.dismissed ? "dismissed" : "visible"),
+      })
+
+      const play = yield* HtmlPlay.make(Harness, {})
+
+      yield* TestClock.adjust("5400 millis")
+      yield* play.expect(HtmlLocator.role("status")).toHaveText("visible")
+
+      yield* TestClock.adjust("100 millis")
+      yield* play.expect(HtmlLocator.role("status")).toHaveText("dismissed")
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(TestHost.layer(), TestHtmlHost.layer()))),
+  )
+})
+
+describe("buildInitialModel", () => {
+  it("initializes unhydrated seed workspace with idle save flags and File view", () => {
+    const model = buildInitialModel()
+    const firstSeed = Option.getOrThrow(Option.fromNullishOr(seedPages[0]))
+
     expect(model.pages).toHaveLength(seedPages.length)
     expect({
+      theme: model.theme,
+      hydrated: model.hydrated,
+      saveInFlight: model.saveInFlight,
+      saveQueued: model.saveQueued,
+      dirtyPageId: model.dirtyPageId,
       folderCount: model.folders.length,
       versions: model.pageVersions.map((entry) => entry.version),
       activePageId: model.activePageId,
       activeView: model.activeView,
       directoryLayout: model.directoryLayout,
     }).toEqual({
+      theme: "light",
+      hydrated: false,
+      saveInFlight: false,
+      saveQueued: false,
+      dirtyPageId: null,
       folderCount: seedFolders.length,
       versions: seedPages.map(() => 1),
-      activePageId: seedPages[0]?.id,
-      activeView: fileView(seedPages[0]!.id),
+      activePageId: firstSeed.id,
+      activeView: fileView(firstSeed.id),
       directoryLayout: "list",
     })
   })
@@ -190,32 +427,41 @@ describe("reorderPageInList", () => {
   })
 })
 
+describe("openFolderAncestors", () => {
+  it("expands the target folder and every collapsed ancestor up to the root", () => {
+    const grand = Folder.make({ id: FolderId.make("f-g"), parentId: null, name: "Grand", isOpen: false })
+    const parent = Folder.make({ id: FolderId.make("f-p"), parentId: grand.id, name: "Parent", isOpen: false })
+    const sibling = Folder.make({ id: FolderId.make("f-s"), parentId: null, name: "Sibling", isOpen: false })
+
+    const opened = openFolderAncestors([grand, parent, sibling], parent.id)
+
+    expect(opened.map((folder) => ({ id: folder.id, isOpen: folder.isOpen }))).toEqual([
+      { id: grand.id, isOpen: true },
+      { id: parent.id, isOpen: true },
+      { id: sibling.id, isOpen: false },
+    ])
+  })
+})
+
 describe("moveFolderToParent", () => {
-  it("moves a folder under a new parent and opens the target parent while returning null on no-op or cycle", () => {
-    const parent = Folder.make({
-      id: FolderId.make("f-p"),
-      parentId: null,
-      name: "Parent",
-      isOpen: false,
-    })
+  it("moves a folder under a nested parent, expands ancestors, and returns null on no-op or cycle", () => {
+    const grand = Folder.make({ id: FolderId.make("f-g"), parentId: null, name: "Grand", isOpen: false })
+    const parent = Folder.make({ id: FolderId.make("f-p"), parentId: grand.id, name: "Parent", isOpen: false })
+    const child = Folder.make({ id: FolderId.make("f-c"), parentId: null, name: "Child", isOpen: true })
 
-    const child = Folder.make({
-      id: FolderId.make("f-c"),
-      parentId: null,
-      name: "Child",
-      isOpen: true,
-    })
+    const nested = Option.getOrThrow(
+      Option.fromNullishOr(moveFolderToParent([grand, parent, child], child.id, parent.id)),
+    )
 
-    const nested = moveFolderToParent([parent, child], child.id, parent.id)
-
-    expect(nested).not.toBeNull()
     expect({
-      childParent: nested?.find((f) => f.id === child.id)?.parentId,
-      parentOpen: nested?.find((f) => f.id === parent.id)?.isOpen,
-      cyclic: moveFolderToParent(nested!, parent.id, child.id),
-      sameParent: moveFolderToParent(nested!, child.id, parent.id),
+      childParent: nested.find((f) => f.id === child.id)?.parentId,
+      grandOpen: nested.find((f) => f.id === grand.id)?.isOpen,
+      parentOpen: nested.find((f) => f.id === parent.id)?.isOpen,
+      cyclic: moveFolderToParent(nested, parent.id, child.id),
+      sameParent: moveFolderToParent(nested, child.id, parent.id),
     }).toEqual({
       childParent: parent.id,
+      grandOpen: true,
       parentOpen: true,
       cyclic: null,
       sameParent: null,

@@ -44,11 +44,9 @@ function setupDragDropHarness() {
       get state() {
         return viewState.state
       },
-      updateState: (next: EditorState) => {
-        viewState.state = next
-      },
     },
     onReordered: (next) => {
+      viewState.state = next
       reorderedStates.push(next)
     },
   })
@@ -121,5 +119,31 @@ describe("attachBlockDragDrop", () => {
 
     expect(harness.guide.removed).toBe(true)
     expect(harness.reorderedStates.length).toBe(0)
+  })
+
+  it("moves blocks upward on drop and ignores self-drops and whitespace MIME payloads", () => {
+    const harness = setupDragDropHarness()
+
+    harness.container.dispatchEvent(makeDragEvent("drop", { clientY: 110, mimeValue: "0" }))
+    harness.container.dispatchEvent(makeDragEvent("drop", { clientY: 190, mimeValue: "   " }))
+    expect(harness.reorderedStates.length).toBe(0)
+
+    harness.container.dispatchEvent(makeDragEvent("drop", { clientY: 110, mimeValue: " 1 " }))
+
+    expect(harness.reorderedStates.length).toBe(1)
+    expect([
+      harness.currentState().doc.child(0).textContent,
+      harness.currentState().doc.child(1).textContent,
+    ]).toEqual(["Second", "First"])
+  })
+
+  it("hides the drop guide when window dragend fires", () => {
+    const harness = setupDragDropHarness()
+
+    harness.container.dispatchEvent(makeDragEvent("dragover", { clientY: 110, includeMimeType: true }))
+    expect(harness.guide.classList.contains("hidden")).toBe(false)
+
+    window.dispatchEvent(new Event("dragend"))
+    expect(harness.guide.classList.contains("hidden")).toBe(true)
   })
 })

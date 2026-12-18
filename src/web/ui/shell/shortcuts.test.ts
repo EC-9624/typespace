@@ -10,17 +10,17 @@ const HarnessModel = Schema.Struct({
   lastAction: Schema.String,
 })
 
-function makeShortcutHarness() {
+function makeShortcutHarness(overrides?: Partial<AppModel>) {
   return Html.component({
     name: "ShortcutHarness",
     model: HarnessModel,
     message: AppMessage,
   }).make({
     init: () => ({
-      app: buildInitialModel(),
+      app: { ...buildInitialModel(), ...overrides },
       lastAction: "none",
     }),
-    subscriptions: ({ model }) => [appShellShortcuts(model.app)],
+    subscriptions: (ctx) => [appShellShortcuts(ctx.model.app)],
     update: ($, msg) => {
       if (AppMessage.guards.OpenedSearchPalette(msg)) {
         return {
@@ -32,6 +32,13 @@ function makeShortcutHarness() {
       if (AppMessage.guards.ClosedSearchPalette(msg)) {
         return {
           app: { ...$.model.app, searchOpen: false },
+          lastAction: msg._tag,
+        }
+      }
+
+      if (AppMessage.guards.ClickedToggleSidebar(msg)) {
+        return {
+          app: { ...$.model.app, sidebarOpen: !$.model.app.sidebarOpen },
           lastAction: msg._tag,
         }
       }
@@ -75,7 +82,7 @@ describe("appShellShortcuts", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("ignores shortcuts while IME is composing or Escape when search is closed", () =>
+  it.effect("ignores IME composing, held repeats, AltGr/Shift modifiers, and Escape on desktop", () =>
     Effect.gen(function* () {
       const scene = yield* HtmlScene.make(makeShortcutHarness(), {})
 
@@ -84,8 +91,46 @@ describe("appShellShortcuts", () => {
         .expectIgnored()
         .fireDocument("keydown", { key: "k", meta: true, composing: true })
         .expectIgnored()
+        .fireDocument("keydown", { key: "k", meta: true, repeat: true })
+        .expectIgnored()
+        .fireDocument("keydown", { key: "k", ctrl: true, alt: true })
+        .expectIgnored()
+        .fireDocument("keydown", { key: "\\", meta: true, shift: true })
+        .expectIgnored()
+        .fireDocument("keydown", { key: "s", ctrl: true, alt: true })
+        .expectIgnored()
         .expect(HtmlLocator.role("status"))
         .toHaveText("none")
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("gates Cmd+\\ and Cmd+S while searchOpen is true", () =>
+    Effect.gen(function* () {
+      const scene = yield* HtmlScene.make(makeShortcutHarness({ searchOpen: true }), {})
+
+      scene
+        .fireDocument("keydown", { key: "\\", meta: true })
+        .expectIgnored()
+        .fireDocument("keydown", { key: "s", meta: true })
+        .expectIgnored()
+        .expect(HtmlLocator.role("status"))
+        .toHaveText("none")
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("closes the mobile sidebar drawer on Escape when open", () =>
+    Effect.gen(function* () {
+      const scene = yield* HtmlScene.make(
+        makeShortcutHarness({ mobileViewport: true, sidebarOpen: true }),
+        {},
+      )
+
+      scene
+        .fireDocument("keydown", { key: "Escape" })
+        .expect(HtmlLocator.role("status"))
+        .toHaveText("ClickedToggleSidebar")
+        .fireDocument("keydown", { key: "Escape" })
+        .expectIgnored()
     }).pipe(Effect.scoped),
   )
 })

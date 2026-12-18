@@ -46,11 +46,18 @@ interface ImageAttrPatch {
 
 interface ImageDragState {
   active: boolean
+  pointerId: number | null
   side: "left" | "right"
   startX: number
   startWidth: number
   currentWidth: number
   abort: AbortController | null
+}
+
+interface ImageUploadState {
+  gen: number
+  abort: AbortController | null
+  expectedSrc: string | null
 }
 
 export function createImageNodeView(
@@ -63,11 +70,18 @@ export function createImageNodeView(
 
   const dragState: ImageDragState = {
     active: false,
+    pointerId: null,
     side: "right",
     startX: 0,
     startWidth: 100,
     currentWidth: 100,
     abort: null,
+  }
+
+  const uploadState: ImageUploadState = {
+    gen: 0,
+    abort: null,
+    expectedSrc: null,
   }
 
   const uiState = { urlMode: false, destroyed: false }
@@ -141,11 +155,11 @@ export function createImageNodeView(
   )
 
   const imageStatus = el("div", {
-    attrs: { role: "alert", "aria-live": "polite" },
-    className: "px-3.5 pb-2.5 text-[11px] text-[var(--ed-accent)] hidden",
+    attrs: { role: "alert" },
+    className: "mt-1.5 px-3.5 text-[11px] text-[var(--ed-accent)] hidden",
   })
 
-  const emptyControls = el("div", { className: "w-full" }, fileInput, idleRow, urlRow, imageStatus)
+  const emptyControls = el("div", { className: "w-full" }, fileInput, idleRow, urlRow)
 
   const replaceBtn = el("button", {
     className:
@@ -202,7 +216,15 @@ export function createImageNodeView(
   )
 
   dom.appendChild(frame)
+  dom.appendChild(imageStatus)
   dom.appendChild(captionInput)
+
+  const cancelPendingUpload = () => {
+    uploadState.gen += 1
+    uploadState.abort?.abort()
+    uploadState.abort = null
+    uploadState.expectedSrc = null
+  }
 
   const setImageStatus = (message: string | null) => {
     if (!message) {
@@ -217,7 +239,11 @@ export function createImageNodeView(
   }
 
   const applyWidth = (widthPct: number) => {
+    const bleedMargin = widthPct > 100 ? `${(100 - widthPct) / 2}%` : ""
+
     dom.style.width = `${widthPct}%`
+    dom.style.marginLeft = bleedMargin
+    dom.style.marginRight = bleedMargin
     dom.setAttribute("data-width-pct", String(widthPct))
     resizeHandles.forEach((handle) => {
       handle.el.setAttribute("aria-valuenow", String(widthPct))
@@ -229,10 +255,12 @@ export function createImageNodeView(
 
     if (pos === undefined) return
 
-    const baseAttrs = (view.state.doc.nodeAt(pos) ?? nodeState.node).attrs
+    const current = view.state.doc.nodeAt(pos)
+
+    if (current === null || current.type.name !== "image_block") return
 
     const tr = view.state.tr.setNodeMarkup(pos, undefined, {
-      ...baseAttrs,
+      ...current.attrs,
       ...patch,
     })
 
@@ -268,7 +296,6 @@ export function createImageNodeView(
     img.style.display = hasImage ? "block" : "none"
     emptyControls.style.display = hasImage ? "none" : "block"
     imageActions.style.display = hasImage ? "" : "none"
-    replaceBtn.style.display = hasImage ? "" : "none"
     captionInput.style.display = hasImage ? "block" : "none"
     resizeHandles.forEach((handle) => {
       handle.el.style.display = hasImage ? "flex" : "none"
@@ -282,12 +309,16 @@ export function createImageNodeView(
     }
 
     uiState.urlMode = false
-    img.src = attrs.src
+
+    if (img.getAttribute("src") !== attrs.src) {
+      img.setAttribute("src", attrs.src)
+    }
+
     img.alt = attrs.caption
     captionInput.className =
       attrs.caption.length > 0
         ? CAPTION_BASE_CLASS
-        : `${CAPTION_BASE_CLASS} opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity`
+        : `${CAPTION_BASE_CLASS} opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity`
 
     if (document.activeElement !== captionInput) {
       captionInput.value = attrs.caption
@@ -306,15 +337,24 @@ export function createImageNodeView(
     }
 
     setImageStatus(null)
+    cancelPendingUpload()
+
+    const expectedGen = uploadState.gen
+    const uploadAbort = new AbortController()
+    const uploadSignal = uploadAbort.signal
+    const previewState = { applied: false }
+
+    uploadState.abort = uploadAbort
 
     void uploadImageWithPreview(file, clients, {
+      signal: uploadSignal,
       onPreview: (dataUrl) => {
-        if (!uiState.destroyed) {
-          updateNodeAttrs({ src: dataUrl })
-        }
+        uploadState.expectedSrc = dataUrl
+        updateNodeAttrs({ src: dataUrl })
+        previewState.applied = true
       },
       isStillCurrent: (dataUrl) => {
-        if (uiState.destroyed) return false
+        if (uiState.destroyed || uploadSignal.aborted || uploadState.gen !== expectedGen) return false
 
         const pos = getPos()
 
@@ -322,13 +362,18 @@ export function createImageNodeView(
 
         const current = view.state.doc.nodeAt(pos)
 
-        return current !== null && current.type.name === "image_block" && current.attrs.src === dataUrl
+        if (current === null || current.type.name !== "image_block") return false
+
+        if (previewState.applied && current.attrs.src !== dataUrl) return false
+
+        return true
       },
       onUploaded: (publicUrl) => {
+        uploadState.expectedSrc = publicUrl
         updateNodeAttrs({ src: publicUrl }, false)
       },
       onError: () => {
-        if (!uiState.destroyed) {
+        if (!uiState.destroyed && !uploadSignal.aborted && uploadState.gen === expectedGen) {
           setImageStatus("Unable to read image file.")
         }
       },
@@ -344,6 +389,7 @@ export function createImageNodeView(
       return
     }
 
+    cancelPendingUpload()
     setImageStatus(null)
     updateNodeAttrs({ src: candidate })
   }
@@ -353,7 +399,11 @@ export function createImageNodeView(
 
     if (pos === undefined) return
 
-    const tr = deleteTopLevelBlockTr(view.state, pos, nodeState.node.nodeSize)
+    const current = view.state.doc.nodeAt(pos)
+
+    if (current === null || current.type.name !== "image_block") return
+
+    const tr = deleteTopLevelBlockTr(view.state, pos, current.nodeSize)
 
     if (tr) {
       view.dispatch(tr)
@@ -371,12 +421,11 @@ export function createImageNodeView(
   }
 
   const onUrlKeydown = (event: KeyboardEvent) => {
+    if (isImeComposingKey(event)) return
+
     if (event.key === "Enter") {
       event.preventDefault()
       event.stopPropagation()
-
-      if (isImeComposingKey(event)) return
-
       submitImageUrl()
 
       return
@@ -398,12 +447,10 @@ export function createImageNodeView(
   }
 
   const onCaptionKeydown = (event: KeyboardEvent) => {
-    if (event.key !== "Enter") return
+    if (event.key !== "Enter" || isImeComposingKey(event)) return
 
     event.preventDefault()
-
-    if (isImeComposingKey(event)) return
-
+    event.stopPropagation()
     commitCaption()
     captionInput.blur()
   }
@@ -429,6 +476,8 @@ export function createImageNodeView(
   const onPointerMove = (event: PointerEvent) => {
     if (!dragState.active) return
 
+    if (dragState.pointerId !== null && event.pointerId !== dragState.pointerId) return
+
     const containerWidth = view.dom.clientWidth > 0 ? view.dom.clientWidth : 680
     const deltaX = event.clientX - dragState.startX
     const signedDelta = dragState.side === "right" ? deltaX : -deltaX
@@ -444,6 +493,7 @@ export function createImageNodeView(
     if (!dragState.active) return
 
     dragState.active = false
+    dragState.pointerId = null
     dragState.abort?.abort()
     dragState.abort = null
     sizePill.classList.add("hidden")
@@ -455,12 +505,19 @@ export function createImageNodeView(
     }
   }
 
+  const onPointerFinish = (event: PointerEvent) => {
+    if (dragState.pointerId !== null && event.pointerId !== dragState.pointerId) return
+
+    finishDrag()
+  }
+
   const startDrag = (side: "left" | "right", event: PointerEvent) => {
     dragState.abort?.abort()
     const dragAbort = new AbortController()
     const dragSignal = dragAbort.signal
 
     dragState.active = true
+    dragState.pointerId = event.pointerId
     dragState.side = side
     dragState.startX = event.clientX
     dragState.startWidth = readImageAttrs(nodeState.node).widthPct
@@ -471,8 +528,9 @@ export function createImageNodeView(
     sizePill.classList.remove("hidden")
 
     window.addEventListener("pointermove", onPointerMove, { signal: dragSignal })
-    window.addEventListener("pointerup", finishDrag, { signal: dragSignal })
-    window.addEventListener("pointercancel", finishDrag, { signal: dragSignal })
+    window.addEventListener("pointerup", onPointerFinish, { signal: dragSignal })
+    window.addEventListener("pointercancel", onPointerFinish, { signal: dragSignal })
+    window.addEventListener("blur", finishDrag, { signal: dragSignal })
   }
 
   const onResizeKeydown = (event: KeyboardEvent) => {
@@ -482,7 +540,13 @@ export function createImageNodeView(
 
     event.preventDefault()
     event.stopPropagation()
-    updateNodeAttrs({ widthPct: clampImageWidth(transform(readImageAttrs(nodeState.node).widthPct)) })
+
+    const currentWidth = readImageAttrs(nodeState.node).widthPct
+    const nextWidth = clampImageWidth(transform(currentWidth))
+
+    if (nextWidth !== currentWidth) {
+      updateNodeAttrs({ widthPct: nextWidth })
+    }
   }
 
   const listeners = new AbortController()
@@ -505,6 +569,7 @@ export function createImageNodeView(
   replaceBtn.addEventListener(
     "click",
     onStopped(() => {
+      cancelPendingUpload()
       exitUrlMode()
       updateNodeAttrs({ src: "" })
     }),
@@ -520,13 +585,23 @@ export function createImageNodeView(
   resizeHandles.forEach((handle) => {
     handle.el.addEventListener(
       "pointerdown",
-      onStopped((event: PointerEvent) => startDrag(handle.side, event)),
+      (event: PointerEvent) => {
+        if (event.button !== 0) return
+
+        event.preventDefault()
+        event.stopPropagation()
+        startDrag(handle.side, event)
+      },
       { signal },
     )
     handle.el.addEventListener("keydown", onResizeKeydown, { signal })
     handle.el.addEventListener(
       "dblclick",
-      onStopped(() => updateNodeAttrs({ widthPct: 100 })),
+      onStopped(() => {
+        if (readImageAttrs(nodeState.node).widthPct !== 100) {
+          updateNodeAttrs({ widthPct: 100 })
+        }
+      }),
       { signal },
     )
   })
@@ -535,6 +610,21 @@ export function createImageNodeView(
     dom,
     update(updatedNode) {
       if (updatedNode.type.name !== "image_block") return false
+
+      const prevSrc = readImageAttrs(nodeState.node).src
+      const nextSrc = readImageAttrs(updatedNode).src
+
+      if (nextSrc !== prevSrc) {
+        const isExpectedSrc = nextSrc === uploadState.expectedSrc
+
+        if (isExpectedSrc) {
+          uploadState.expectedSrc = null
+        }
+
+        if (!isExpectedSrc) {
+          cancelPendingUpload()
+        }
+      }
 
       nodeState.node = updatedNode
       syncFromNode(updatedNode)
@@ -558,7 +648,11 @@ export function createImageNodeView(
     },
     destroy() {
       uiState.destroyed = true
+      cancelPendingUpload()
+      dragState.active = false
+      dragState.pointerId = null
       dragState.abort?.abort()
+      dragState.abort = null
       listeners.abort()
     },
   }
@@ -585,7 +679,7 @@ function createResizeHandle(side: "left" | "right"): HTMLDivElement {
         "aria-valuemax": "114",
         "aria-valuenow": "100",
       },
-      className: `absolute ${side}-0 top-1/2 -translate-y-1/2 w-4 h-16 flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 cursor-ew-resize transition-opacity`,
+      className: `absolute ${side}-0 top-1/2 -translate-y-1/2 w-4 h-16 flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 cursor-ew-resize transition-opacity`,
     },
     el("span", {
       attrs: { "aria-hidden": "true" },

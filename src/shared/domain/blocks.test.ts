@@ -29,6 +29,13 @@ describe("BlockCategory", () => {
     expect(Option.getOrNull(decode("structure"))).toBe("structure")
     expect(Option.getOrNull(decode("media"))).toBe("media")
   })
+
+  it("rejects unknown block categories", () => {
+    const decode = Schema.decodeUnknownOption(BlockCategory)
+
+    expect(Option.isNone(decode("embed"))).toBe(true)
+    expect(Option.isNone(decode(""))).toBe(true)
+  })
 })
 
 describe("BLOCK_REGISTRY", () => {
@@ -75,6 +82,12 @@ describe("filterBlockRegistry", () => {
     expect(filterBlockRegistry("TODO").map((entry) => entry.id)).toEqual(["checklist_item"])
     expect(filterBlockRegistry("blockquote").map((entry) => entry.id)).toEqual(["blockquote"])
     expect(filterBlockRegistry("photo").map((entry) => entry.id)).toEqual(["image_block"])
+  })
+
+  it("matches shortcut hints like img and descriptions across registry entries", () => {
+    expect(filterBlockRegistry("img").map((entry) => entry.id)).toEqual(["image_block"])
+    expect(filterBlockRegistry("editorial").map((entry) => entry.id)).toEqual(["callout"])
+    expect(filterBlockRegistry("Pull Quote").map((entry) => entry.id)).toEqual(["blockquote"])
   })
 
   it("returns an empty list when no block matches the query", () => {

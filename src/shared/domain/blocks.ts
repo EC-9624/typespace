@@ -150,17 +150,9 @@ const BLOCK_DESCRIPTORS: Record<BlockKind, BlockDescriptor> = {
   },
 }
 
-export const BLOCK_REGISTRY: ReadonlyArray<BlockDescriptor> = [
-  BLOCK_DESCRIPTORS.paragraph,
-  BLOCK_DESCRIPTORS.heading1,
-  BLOCK_DESCRIPTORS.heading2,
-  BLOCK_DESCRIPTORS.checklist_item,
-  BLOCK_DESCRIPTORS.callout,
-  BLOCK_DESCRIPTORS.blockquote,
-  BLOCK_DESCRIPTORS.code_block,
-  BLOCK_DESCRIPTORS.horizontal_rule,
-  BLOCK_DESCRIPTORS.image_block,
-]
+export const BLOCK_REGISTRY: ReadonlyArray<BlockDescriptor> = BlockKind.literals.map(
+  (id) => BLOCK_DESCRIPTORS[id],
+)
 
 export const TURN_INTO_BLOCKS: ReadonlyArray<BlockDescriptor> = BLOCK_REGISTRY.filter(
   (entry) => entry.turnInto,
@@ -177,6 +169,7 @@ export function filterBlockRegistry(query: string): ReadonlyArray<BlockDescripto
       entry.shortLabel.toLowerCase().includes(normalized) ||
       entry.description.toLowerCase().includes(normalized) ||
       entry.id.toLowerCase().includes(normalized) ||
+      entry.shortcutHint.toLowerCase().includes(normalized) ||
       entry.keywords.some((keyword) => keyword.toLowerCase().includes(normalized)),
   )
 }

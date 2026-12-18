@@ -1,6 +1,6 @@
-import { Effect, Option, Schema } from "effect"
+import { Effect, Match, Option, Schema, Stream } from "effect"
 
-import { Command, UiSchema, type View } from "effect/ui"
+import { Command, Subscription, UiSchema, type View } from "effect/ui"
 
 import { Html, HtmlSubscription } from "effect/ui/html"
 
@@ -59,13 +59,18 @@ const SidebarProps = Schema.Struct({
   dismissMenus: Schema.optionalKey(Schema.Boolean),
 })
 
+const CopyFeedback = Schema.Struct({
+  pageId: PageId,
+  status: Schema.Literals(["copied", "failed"]),
+})
+
 const SidebarModel = Schema.Struct({
   openMenu: Schema.NullOr(SidebarTarget),
   renaming: Schema.NullOr(SidebarTarget),
   renameDraft: Schema.String,
   dragging: Schema.NullOr(SidebarTarget),
   dragOverTarget: Schema.NullOr(DragTarget),
-  copiedPageId: Schema.NullOr(PageId),
+  copyFeedback: Schema.NullOr(CopyFeedback),
 })
 
 export const SidebarEvents = UiSchema.TaggedEnum({
@@ -101,6 +106,7 @@ export const SidebarMessage = UiSchema.TaggedEnum({
   CanceledRename: {},
   ClickedCopyMarkdown: { pageId: PageId, content: Schema.String },
   CompletedCopy: { pageId: PageId },
+  FailedCopy: { pageId: PageId },
   ResetCopied: {},
   StartedDrag: { target: SidebarTarget },
   EndedDrag: {},
@@ -123,7 +129,7 @@ export const CopyPageMarkdown = Command.make(
     Effect.tryPromise(() => navigator.clipboard.writeText(args.content)).pipe(
       Effect.match({
         onSuccess: () => SidebarMessage.CompletedCopy({ pageId: args.pageId }),
-        onFailure: () => SidebarMessage.CompletedCopy({ pageId: args.pageId }),
+        onFailure: () => SidebarMessage.FailedCopy({ pageId: args.pageId }),
       }),
     ),
 )
@@ -142,17 +148,29 @@ export const Sidebar = Html.component({
   events: SidebarEvents,
 }).make({
   subscriptions: (ctx) => {
-    if (ctx.model.openMenu === null && ctx.model.renaming === null) return []
+    const entries = flattenSidebarTree(ctx.props.folders, ctx.props.pages)
+    const activeOpenMenu = resolveActiveOpenMenu(ctx.props.dismissMenus, ctx.model.openMenu, entries)
 
-    return [
+    const resetMenuSub =
+      ctx.model.openMenu !== null &&
+      activeOpenMenu === null &&
+      Subscription.make(
+        "Typespace.Sidebar.ResetMenu",
+        [ctx.props.dismissMenus === true, ctx.model.openMenu.kind, ctx.model.openMenu.id],
+        () => Stream.make(SidebarMessage.ToggledMenu({ target: null })),
+      )
+
+    const escapeSub =
+      (activeOpenMenu !== null || ctx.model.renaming !== null) &&
       HtmlSubscription.onDocument("keydown", (payload) => {
         if (payload.composing) return undefined
 
         if (payload.key === "Escape") return SidebarMessage.PressedEscape()
 
         return undefined
-      }),
-    ]
+      })
+
+    return [resetMenuSub, escapeSub]
   },
   init: () => ({
     openMenu: null,
@@ -160,19 +178,19 @@ export const Sidebar = Html.component({
     renameDraft: "",
     dragging: null,
     dragOverTarget: null,
-    copiedPageId: null,
+    copyFeedback: null,
   }),
   update: {
     DispatchedEvent: ($, payload) => {
       const reset = $.evolve({ openMenu: null, dragging: null, dragOverTarget: null })
 
-      if (!isValidSidebarEvent($.props.folders, payload.event)) return reset
+      if (!isValidSidebarEvent($.props.folders, $.props.pages, payload.event)) return reset
 
       return reset.emit(payload.event)
     },
     ClickedCreateFolder: ($, payload) => {
       const folderId = FolderId.make(`fld-${crypto.randomUUID()}`)
-      const name = Schema.NonEmptyString.make(`Folder ${$.props.folders.length + 1}`)
+      const name = nextDefaultFolderName($.props.folders)
 
       return $.evolve({
         openMenu: null,
@@ -200,9 +218,10 @@ export const Sidebar = Html.component({
       if (target === null) return $.model
 
       const nextModel = { ...$.model, renaming: null, renameDraft: "" }
+      const trimmed = $.model.renameDraft.trim()
 
       if (target.kind === "folder") {
-        const validName = decodeNonEmptyName($.model.renameDraft.trim())
+        const validName = decodeNonEmptyName(trimmed)
 
         if (Option.isNone(validName)) return nextModel
 
@@ -211,10 +230,12 @@ export const Sidebar = Html.component({
         )
       }
 
+      if (trimmed.length === 0) return nextModel
+
       return $.set(nextModel).emit(
         SidebarEvents.RenamedPage({
           pageId: target.id,
-          title: displayPageTitle($.model.renameDraft),
+          title: trimmed,
         }),
       )
     },
@@ -222,8 +243,14 @@ export const Sidebar = Html.component({
     ClickedCopyMarkdown: ($, payload) =>
       $.run(CopyPageMarkdown.make({ pageId: payload.pageId, content: payload.content })),
     CompletedCopy: ($, payload) =>
-      $.evolve({ copiedPageId: payload.pageId }).run(ScheduleResetCopied.make()),
-    ResetCopied: ($) => $.evolve({ copiedPageId: null }),
+      $.evolve({ copyFeedback: { pageId: payload.pageId, status: "copied" } }).run(
+        ScheduleResetCopied.make(),
+      ),
+    FailedCopy: ($, payload) =>
+      $.evolve({ copyFeedback: { pageId: payload.pageId, status: "failed" } }).run(
+        ScheduleResetCopied.make(),
+      ),
+    ResetCopied: ($) => $.evolve({ copyFeedback: null }),
     StartedDrag: ($, payload) => $.evolve({ openMenu: null, dragging: payload.target }),
     EndedDrag: ($) => $.evolve({ dragging: null, dragOverTarget: null }),
     ChangedDragTarget: ($, payload) =>
@@ -242,13 +269,20 @@ export const Sidebar = Html.component({
       return $.model
     },
   },
-  view: (h, model) =>
-    renderSidebarView({
-      h,
-      props: h.props,
-      model,
-      openMenu: h.props.dismissMenus ? null : model.openMenu,
-    }),
+  view: (h, model) => {
+    const entries = flattenSidebarTree(h.props.folders, h.props.pages)
+    const activeOpenMenu = resolveActiveOpenMenu(h.props.dismissMenus, model.openMenu, entries)
+
+    return renderSidebarView(
+      {
+        h,
+        props: h.props,
+        model,
+        openMenu: activeOpenMenu,
+      },
+      entries,
+    )
+  },
 })
 
 interface SidebarRenderContext {
@@ -258,14 +292,54 @@ interface SidebarRenderContext {
   readonly openMenu: SidebarTarget | null
 }
 
+function nextDefaultFolderName(folders: ReadonlyArray<Folder>) {
+  const existing = new Set(folders.map((folder) => folder.name.trim().toLowerCase()))
+
+  const candidate = Array.from({ length: folders.length + 1 }, (_, index) => index + 1).find(
+    (num) => !existing.has(`folder ${num}`),
+  )
+
+  return Schema.NonEmptyString.make(`Folder ${candidate ?? folders.length + 1}`)
+}
+
+function resolveActiveOpenMenu(
+  dismissMenus: boolean | undefined,
+  openMenu: SidebarTarget | null,
+  entries: ReadonlyArray<SidebarTreeEntry>,
+): SidebarTarget | null {
+  if (dismissMenus || openMenu === null) return null
+
+  const exists = entries.some((entry) =>
+    openMenu.kind === "folder"
+      ? entry.kind === "folder" && entry.folder.id === openMenu.id
+      : entry.kind === "file" && entry.page.id === openMenu.id,
+  )
+
+  return exists ? openMenu : null
+}
+
 function isValidSidebarEvent(
   folders: ReadonlyArray<Folder>,
+  pages: ReadonlyArray<Page>,
   event: typeof SidebarEvents.Type,
 ): boolean {
   return SidebarEvents.matchOrElse(
     event,
     {
-      MovedFolderToParent: (ev) => canMoveFolderInto(folders, ev.folderId, ev.parentId),
+      MovedPageToFolder: (ev) => {
+        const page = pages.find((item) => item.id === ev.pageId)
+
+        return page !== undefined && page.folderId !== ev.folderId
+      },
+      MovedFolderToParent: (ev) => {
+        const folder = folders.find((item) => item.id === ev.folderId)
+
+        return (
+          folder !== undefined &&
+          folder.parentId !== ev.parentId &&
+          canMoveFolderInto(folders, ev.folderId, ev.parentId)
+        )
+      },
       ReorderedPage: (ev) => ev.pageId !== ev.targetPageId,
       ReorderedFolder: (ev) => {
         if (ev.folderId === ev.targetFolderId) return false
@@ -279,14 +353,23 @@ function isValidSidebarEvent(
   )
 }
 
-function renderSidebarView(ctx: SidebarRenderContext) {
+function renderSidebarView(
+  ctx: SidebarRenderContext,
+  entries: ReadonlyArray<SidebarTreeEntry>,
+) {
   const h = ctx.h
-  const entries = flattenSidebarTree(ctx.props.folders, ctx.props.pages)
   const listIsTall = entries.length >= 8
   const isRootDragOver = DragTarget.is("Root")(ctx.model.dragOverTarget)
 
   const isRootDirectoryActive =
     WorkspaceView.guards.Directory(ctx.props.activeView) && ctx.props.activeView.folderId === null
+
+  const copyAnnouncement =
+    ctx.model.copyFeedback === null
+      ? ""
+      : ctx.model.copyFeedback.status === "copied"
+        ? "Copied Markdown to clipboard"
+        : "Could not copy Markdown to clipboard"
 
   return h.aside
     .attr("aria-label", "Workspace sidebar")
@@ -296,33 +379,48 @@ function renderSidebarView(ctx: SidebarRenderContext) {
     .children(
       renderSidebarHeader(h),
       renderSidebarSearch(h),
-      attachRootDropTarget(
-        h.nav
-          .key("sidebar-nav")
-          .attr("aria-label", "Directories and pages")
-          .class(
-            "flex-1 min-h-0 overflow-y-auto overflow-x-visible typespace-scroll space-y-1 px-1.5 py-1 -mx-1.5 rounded-lg transition-colors",
-            isRootDragOver &&
-              "bg-[var(--ed-accent-soft)]/40 ring-1 ring-inset ring-[var(--ed-accent)]/60",
-          ),
-      ).children(
-        renderWorkspaceRootRow(h, isRootDirectoryActive, isRootDragOver),
-        h.ul
-          .key("sidebar-tree")
-          .attr("role", "list")
-          .class("list-none m-0 p-0 space-y-0.5")
-          .children(
-            ...entries.map((entry, idx) =>
-              renderTreeEntry(ctx, entry, listIsTall && idx >= entries.length - 3),
+      h.nav
+        .key("sidebar-nav")
+        .attr("aria-label", "Directories and pages")
+        .class(
+          "flex-1 min-h-0 flex flex-col overflow-y-auto overflow-x-visible typespace-scroll space-y-1 px-1.5 py-1 -mx-1.5 rounded-lg",
+        )
+        .children(
+          renderWorkspaceRootRow(h, isRootDirectoryActive, isRootDragOver),
+          h.ul
+            .key("sidebar-tree")
+            .attr("role", "list")
+            .class("list-none m-0 p-0 space-y-0.5")
+            .children(
+              ...entries.map((entry, idx) =>
+                renderTreeEntry(ctx, entry, listIsTall && idx >= entries.length - 3),
+              ),
             ),
+          attachRootDropTarget(
+            h.div
+              .key("sidebar-root-drop-zone")
+              .attr("data-testid", "sidebar-root-drop-zone")
+              .attr("aria-hidden", "true")
+              .class(
+                "flex-1 min-h-10 rounded-md transition-colors",
+                isRootDragOver &&
+                  "bg-[var(--ed-accent-soft)]/50 ring-1 ring-inset ring-[var(--ed-accent)]/60",
+              ),
           ),
-      ),
+        ),
       renderSidebarFooter(h, ctx.props.theme),
+      h.div
+        .attr("role", "status")
+        .attr("aria-live", "polite")
+        .attr("aria-atomic", "true")
+        .class("sr-only")
+        .children(copyAnnouncement),
       ctx.openMenu !== null &&
         h.div
           .key("sidebar-menu-backdrop")
+          .attr("data-testid", "sidebar-menu-backdrop")
           .attr("aria-hidden", "true")
-          .class("fixed inset-0 z-30")
+          .class("fixed inset-0 z-40")
           .on("click", () => SidebarMessage.ToggledMenu({ target: null })),
     )
 }
@@ -339,10 +437,10 @@ function attachRootDropTarget<Node, Tag extends Html.ContainerTag>(
 
 function handleRootDrop(
   data: Readonly<Record<string, string>>,
-): typeof SidebarMessage.Type | undefined {
+): typeof SidebarMessage.Type {
   const dragged = decodeDraggedItem(data)
 
-  if (dragged === null) return undefined
+  if (dragged === null) return SidebarMessage.EndedDrag()
 
   if (dragged.kind === "folder") {
     return dispatchEvent(
@@ -577,6 +675,7 @@ function renderRenameWrapper(
   key: string,
   ariaLabel: string,
   indentStyle: Html.Style,
+  placeholder?: string,
 ) {
   return ctx.h.div
     .key(key)
@@ -586,6 +685,7 @@ function renderRenameWrapper(
       ctx.h.input
         .attr("type", "text")
         .attr("aria-label", ariaLabel)
+        .attr("placeholder", placeholder)
         .class(
           "w-full h-7 px-2 rounded-md border border-[var(--ed-accent)] bg-[var(--ed-elevated)] text-xs text-[var(--ed-ink)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ed-accent)]/35",
         )
@@ -625,18 +725,20 @@ function renderItemContextMenu(
     readonly onDelete: () => typeof SidebarMessage.Type
   },
 ) {
+  const moveTo = options.moveTo
+
   return menuPopover(h, {
     label: options.label,
     className: options.openUpward
-      ? "absolute right-1 z-40 w-44 p-1 origin-bottom-right bottom-full mb-1"
-      : "absolute right-1 z-40 w-44 p-1 origin-top-right top-full mt-1",
+      ? "absolute right-1 z-50 w-44 p-1 origin-bottom-right bottom-full mb-1"
+      : "absolute right-1 z-50 w-44 p-1 origin-top-right top-full mt-1",
     onClose: () => SidebarMessage.ToggledMenu({ target: null }),
   }).children(
     ...options.actions,
-    options.moveTo !== null &&
+    moveTo !== null &&
       h.div
         .attr("role", "group")
-        .attr("aria-label", options.moveTo.groupLabel)
+        .attr("aria-label", moveTo.groupLabel)
         .class("mt-1 pt-1 border-t border-[var(--ed-border)] space-y-0.5")
         .children(
           menuSectionLabel(h, "Move to", "px-2 py-0.5"),
@@ -646,20 +748,20 @@ function renderItemContextMenu(
               menuRow(h, {
                 label: "Workspace (Root)",
                 role: "menuitemradio",
-                checked: options.moveTo.currentFolderId === null,
+                checked: moveTo.currentFolderId === null,
                 compact: true,
-                onClick: () => options.moveTo!.onSelect(null),
-              }).key(`${options.moveTo.keyPrefix}root`),
-              ...options.moveTo.targets.map((targetFolder) =>
+                onClick: () => moveTo.onSelect(null),
+              }).key(`${moveTo.keyPrefix}root`),
+              ...moveTo.targets.map((targetFolder) =>
                 menuRow(h, {
                   label: targetFolder.name,
                   icon: "folder",
                   iconOptions: { size: 12 },
                   role: "menuitemradio",
-                  checked: options.moveTo!.currentFolderId === targetFolder.id,
+                  checked: moveTo.currentFolderId === targetFolder.id,
                   compact: true,
-                  onClick: () => options.moveTo!.onSelect(targetFolder.id),
-                }).key(`${options.moveTo!.keyPrefix}${targetFolder.id}`),
+                  onClick: () => moveTo.onSelect(targetFolder.id),
+                }).key(`${moveTo.keyPrefix}${targetFolder.id}`),
               ),
             ),
         ),
@@ -687,7 +789,12 @@ function renderPageRow(
   const displayTitle = displayPageTitle(page.title)
   const active = WorkspaceView.guards.File(ctx.props.activeView) && ctx.props.activeView.pageId === page.id
   const menuOpen = isTarget(ctx.openMenu, "page", page.id)
-  const copied = ctx.model.copiedPageId === page.id
+
+  const copyStatus =
+    ctx.model.copyFeedback !== null && ctx.model.copyFeedback.pageId === page.id
+      ? ctx.model.copyFeedback.status
+      : null
+
   const isDraggingSelf = isTarget(ctx.model.dragging, "page", page.id)
 
   const dropPosition =
@@ -701,10 +808,10 @@ function renderPageRow(
   const indentStyle = { paddingLeft: `${depth * TREE_INDENT_STEP_PX + 4}px` }
 
   if (isTarget(ctx.model.renaming, "page", page.id)) {
-    return renderRenameWrapper(ctx, page.id, `Rename ${displayTitle}`, indentStyle)
+    return renderRenameWrapper(ctx, page.id, `Rename ${displayTitle}`, indentStyle, "Untitled")
   }
 
-  return h.div
+  const baseRow = h.div
     .key(page.id)
     .style(indentStyle)
     .class(
@@ -717,126 +824,138 @@ function renderPageRow(
     .draggable({ [PAGE_DRAG_MIME]: page.id }, { effectAllowed: "move" })
     .on("dragstart", () => SidebarMessage.StartedDrag({ target: { kind: "page", id: page.id } }))
     .on("dragend", () => SidebarMessage.EndedDrag())
-    .dropTarget({ accepts: [PAGE_DRAG_MIME], dropEffect: "move" })
-    .on("dragover", (payload) => {
-      if (isDraggingSelf) return undefined
 
-      return SidebarMessage.ChangedDragTarget({
-        target: DragTarget.Page({
-          pageId: page.id,
-          position: computeDropPosition(payload.y, payload.height),
-        }),
-      })
-    })
-    .on("dragleave", () => {
-      if (dropPosition === null) return undefined
-
-      return SidebarMessage.ClearedDragTarget({
-        target: DragTarget.Page({ pageId: page.id, position: dropPosition }),
-      })
-    })
-    .on("drop", (payload) => {
-      const dragged = decodeDraggedItem(payload.data)
-
-      if (dragged === null || dragged.kind !== "page") return undefined
-
-      return dispatchEvent(
-        SidebarEvents.ReorderedPage({
-          pageId: dragged.id,
-          targetPageId: page.id,
-          position: computeDropPosition(payload.y, payload.height),
-        }),
-      )
-    })
-    .children(
-      dropPosition !== null && renderDropIndicatorLine(h, dropPosition),
-      h.button
-        .attr("type", "button")
-        .attr("aria-current", active ? "page" : undefined)
-        .class(
-          "flex-1 min-w-0 flex items-center gap-2 px-1.5 py-1.5 text-left text-xs cursor-pointer",
-          active ? "font-medium text-[var(--ed-ink)]" : "text-[var(--ed-ink-2)]",
+  const row = isDraggingSelf
+    ? baseRow
+    : baseRow
+        .dropTarget({ accepts: [PAGE_DRAG_MIME], dropEffect: "move" })
+        .on("dragover", (payload) =>
+          SidebarMessage.ChangedDragTarget({
+            target: DragTarget.Page({
+              pageId: page.id,
+              position: computeDropPosition(payload.y, payload.height),
+            }),
+          }),
         )
-        .on("click", () => dispatchEvent(SidebarEvents.SelectedPage({ pageId: page.id })))
-        .children(
-          h.span.class("text-[var(--ed-ink-muted)] shrink-0").children(renderIcon(h, "file")),
-          h.span.class("truncate").children(displayTitle),
-        ),
-      renderMoreMenuTrigger(h, {
-        target: { kind: "page", id: page.id },
-        label: `Page actions for ${displayTitle}`,
-        menuOpen,
-        dimWhenIdle: active,
+        .on("dragleave", () => {
+          if (dropPosition === null) return undefined
+
+          return SidebarMessage.ClearedDragTarget({
+            target: DragTarget.Page({ pageId: page.id, position: dropPosition }),
+          })
+        })
+        .on("drop", (payload) => {
+          const dragged = decodeDraggedItem(payload.data)
+
+          if (dragged === null || dragged.kind !== "page") return SidebarMessage.EndedDrag()
+
+          return dispatchEvent(
+            SidebarEvents.ReorderedPage({
+              pageId: dragged.id,
+              targetPageId: page.id,
+              position: computeDropPosition(payload.y, payload.height),
+            }),
+          )
+        })
+
+  const copyLabel = Match.value(copyStatus).pipe(
+    Match.when("copied", () => "Copied"),
+    Match.when("failed", () => "Copy failed"),
+    Match.when(null, () => "Copy Markdown"),
+    Match.exhaustive,
+  )
+
+  return row.children(
+    dropPosition !== null && renderDropIndicatorLine(h, dropPosition),
+    h.button
+      .attr("type", "button")
+      .attr("aria-current", active ? "page" : undefined)
+      .class(
+        "flex-1 min-w-0 flex items-center gap-2 px-1.5 py-1.5 text-left text-xs cursor-pointer",
+        active ? "font-medium text-[var(--ed-ink)]" : "text-[var(--ed-ink-2)]",
+      )
+      .on("click", () => dispatchEvent(SidebarEvents.SelectedPage({ pageId: page.id })))
+      .children(
+        h.span.class("text-[var(--ed-ink-muted)] shrink-0").children(renderIcon(h, "file")),
+        h.span.class("truncate").children(displayTitle),
+      ),
+    renderMoreMenuTrigger(h, {
+      target: { kind: "page", id: page.id },
+      label: `Page actions for ${displayTitle}`,
+      menuOpen,
+      dimWhenIdle: active,
+    }),
+    menuOpen &&
+      renderItemContextMenu(h, {
+        label: `Actions for ${displayTitle}`,
+        openUpward,
+        actions: [
+          prevSibling !== undefined &&
+            menuRow(h, {
+              label: "Move up",
+              icon: "arrowUp",
+              onClick: () =>
+                dispatchEvent(
+                  SidebarEvents.ReorderedPage({
+                    pageId: page.id,
+                    targetPageId: prevSibling.id,
+                    position: "before",
+                  }),
+                ),
+            }),
+          nextSibling !== undefined &&
+            menuRow(h, {
+              label: "Move down",
+              icon: "arrowDown",
+              onClick: () =>
+                dispatchEvent(
+                  SidebarEvents.ReorderedPage({
+                    pageId: page.id,
+                    targetPageId: nextSibling.id,
+                    position: "after",
+                  }),
+                ),
+            }),
+          menuRow(h, {
+            label: "Rename",
+            icon: "edit",
+            onClick: () =>
+              SidebarMessage.StartedRename({
+                target: { kind: "page", id: page.id },
+                currentName: page.title,
+              }),
+          }),
+          menuRow(h, {
+            label: copyLabel,
+            icon: copyStatus === "copied" ? "check" : "copy",
+            onClick: () =>
+              SidebarMessage.ClickedCopyMarkdown({
+                pageId: page.id,
+                content: exportPageToMarkdown(page),
+              }),
+          }),
+          menuRow(h, {
+            label: "Duplicate",
+            icon: "duplicate",
+            onClick: () => dispatchEvent(SidebarEvents.DuplicatedPage({ pageId: page.id })),
+          }),
+        ],
+        moveTo:
+          ctx.props.folders.length > 0
+            ? {
+                groupLabel: "Move to folder",
+                currentFolderId: page.folderId,
+                targets: ctx.props.folders,
+                keyPrefix: "move-",
+                onSelect: (folderId) =>
+                  folderId === page.folderId
+                    ? SidebarMessage.ToggledMenu({ target: null })
+                    : dispatchEvent(SidebarEvents.MovedPageToFolder({ pageId: page.id, folderId })),
+              }
+            : null,
+        onDelete: () => dispatchEvent(SidebarEvents.DeletedPage({ pageId: page.id })),
       }),
-      menuOpen &&
-        renderItemContextMenu(h, {
-          label: `Actions for ${displayTitle}`,
-          openUpward,
-          actions: [
-            prevSibling !== undefined &&
-              menuRow(h, {
-                label: "Move up",
-                icon: "arrowUp",
-                onClick: () =>
-                  dispatchEvent(
-                    SidebarEvents.ReorderedPage({
-                      pageId: page.id,
-                      targetPageId: prevSibling.id,
-                      position: "before",
-                    }),
-                  ),
-              }),
-            nextSibling !== undefined &&
-              menuRow(h, {
-                label: "Move down",
-                icon: "arrowDown",
-                onClick: () =>
-                  dispatchEvent(
-                    SidebarEvents.ReorderedPage({
-                      pageId: page.id,
-                      targetPageId: nextSibling.id,
-                      position: "after",
-                    }),
-                  ),
-              }),
-            menuRow(h, {
-              label: "Rename",
-              icon: "edit",
-              onClick: () =>
-                SidebarMessage.StartedRename({
-                  target: { kind: "page", id: page.id },
-                  currentName: page.title,
-                }),
-            }),
-            menuRow(h, {
-              label: copied ? "Copied" : "Copy Markdown",
-              icon: copied ? "check" : "copy",
-              onClick: () =>
-                SidebarMessage.ClickedCopyMarkdown({
-                  pageId: page.id,
-                  content: exportPageToMarkdown(page),
-                }),
-            }),
-            menuRow(h, {
-              label: "Duplicate",
-              icon: "duplicate",
-              onClick: () => dispatchEvent(SidebarEvents.DuplicatedPage({ pageId: page.id })),
-            }),
-          ],
-          moveTo:
-            ctx.props.folders.length > 0
-              ? {
-                  groupLabel: "Move to folder",
-                  currentFolderId: page.folderId,
-                  targets: ctx.props.folders,
-                  keyPrefix: "move-",
-                  onSelect: (folderId) =>
-                    dispatchEvent(SidebarEvents.MovedPageToFolder({ pageId: page.id, folderId })),
-                }
-              : null,
-          onDelete: () => dispatchEvent(SidebarEvents.DeletedPage({ pageId: page.id })),
-        }),
-    )
+  )
 }
 
 function renderFolderRow(
@@ -870,14 +989,30 @@ function renderFolderRow(
     canMoveFolderInto(allFolders, folder.id, candidate.id),
   )
 
+  const folderSiblings = allFolders.filter((candidate) => candidate.parentId === folder.parentId)
+  const siblingIndex = folderSiblings.findIndex((item) => item.id === folder.id)
+  const prevSibling = siblingIndex > 0 ? folderSiblings[siblingIndex - 1] : undefined
+  const nextSibling = siblingIndex >= 0 ? folderSiblings[siblingIndex + 1] : undefined
+
   const indentStyle = { paddingLeft: `${depth * TREE_INDENT_STEP_PX + 2}px` }
 
   if (isTarget(ctx.model.renaming, "folder", folder.id)) {
     return renderRenameWrapper(ctx, folder.id, `Rename ${folder.name}`, indentStyle)
   }
 
-  return h.div
-    .key(folder.id)
+  const draggingFolderId = ctx.model.dragging?.kind === "folder" ? ctx.model.dragging.id : null
+
+  const canDropFolderInside =
+    draggingFolderId === null || canMoveFolderInto(allFolders, draggingFolderId, folder.id)
+
+  const canDropFolderSlot =
+    draggingFolderId === null ||
+    (draggingFolderId !== folder.id &&
+      canMoveFolderInto(allFolders, draggingFolderId, folder.parentId))
+
+  const acceptsFolderDrop = !isDraggingSelf && (canDropFolderInside || canDropFolderSlot)
+
+  const baseInnerRow = h.div
     .style(indentStyle)
     .class(
       "group relative flex items-center gap-0.5 rounded-md transition-colors",
@@ -893,145 +1028,186 @@ function renderFolderRow(
       SidebarMessage.StartedDrag({ target: { kind: "folder", id: folder.id } }),
     )
     .on("dragend", () => SidebarMessage.EndedDrag())
-    .dropTarget({ accepts: [PAGE_DRAG_MIME, FOLDER_DRAG_MIME], dropEffect: "move" })
-    .on("dragover", (payload) => {
-      if (ctx.model.dragging?.kind === "folder") {
-        if (isDraggingSelf) return undefined
 
-        const zone = computeFolderDropZone(payload.y, payload.height)
+  const innerRow = acceptsFolderDrop
+    ? baseInnerRow
+        .dropTarget({ accepts: [FOLDER_DRAG_MIME], dropEffect: "move" })
+        .on("dragover", (payload) => {
+          const zone = computeFolderDropZone(payload.y, payload.height)
 
-        if (zone === "inside") {
-          if (!canMoveFolderInto(allFolders, ctx.model.dragging.id, folder.id)) return undefined
+          if (zone === "inside") {
+            if (!canDropFolderInside) return undefined
+
+            return SidebarMessage.ChangedDragTarget({
+              target: DragTarget.FolderDrop({ folderId: folder.id }),
+            })
+          }
+
+          if (!canDropFolderSlot) return undefined
 
           return SidebarMessage.ChangedDragTarget({
-            target: DragTarget.FolderDrop({ folderId: folder.id }),
+            target: DragTarget.FolderSlot({ folderId: folder.id, position: zone }),
           })
-        }
-
-        if (!canMoveFolderInto(allFolders, ctx.model.dragging.id, folder.parentId)) return undefined
-
-        return SidebarMessage.ChangedDragTarget({
-          target: DragTarget.FolderSlot({ folderId: folder.id, position: zone }),
         })
-      }
+        .on("dragleave", () => {
+          if (folderSlotPosition !== null) {
+            return SidebarMessage.ClearedDragTarget({
+              target: DragTarget.FolderSlot({ folderId: folder.id, position: folderSlotPosition }),
+            })
+          }
 
-      return SidebarMessage.ChangedDragTarget({
-        target: DragTarget.FolderDrop({ folderId: folder.id }),
-      })
-    })
-    .on("dragleave", () => {
-      if (folderSlotPosition !== null) {
-        return SidebarMessage.ClearedDragTarget({
-          target: DragTarget.FolderSlot({ folderId: folder.id, position: folderSlotPosition }),
+          if (isDragOverFolder) {
+            return SidebarMessage.ClearedDragTarget({
+              target: DragTarget.FolderDrop({ folderId: folder.id }),
+            })
+          }
+
+          return undefined
         })
-      }
+        .on("drop", (payload) => {
+          const dragged = decodeDraggedItem(payload.data)
 
-      if (isDragOverFolder) {
-        return SidebarMessage.ClearedDragTarget({
-          target: DragTarget.FolderDrop({ folderId: folder.id }),
+          if (dragged === null || dragged.kind !== "folder") return SidebarMessage.EndedDrag()
+
+          const zone = computeFolderDropZone(payload.y, payload.height)
+
+          if (zone === "inside") {
+            return dispatchEvent(
+              SidebarEvents.MovedFolderToParent({ folderId: dragged.id, parentId: folder.id }),
+            )
+          }
+
+          return dispatchEvent(
+            SidebarEvents.ReorderedFolder({
+              folderId: dragged.id,
+              targetFolderId: folder.id,
+              position: zone,
+            }),
+          )
         })
-      }
+    : baseInnerRow
 
-      return undefined
-    })
+  return h.div
+    .key(folder.id)
+    .dropTarget({ accepts: [PAGE_DRAG_MIME], dropEffect: "move" })
+    .on("dragenter", () =>
+      SidebarMessage.ChangedDragTarget({ target: DragTarget.FolderDrop({ folderId: folder.id }) }),
+    )
+    .on("dragleave", () =>
+      SidebarMessage.ClearedDragTarget({ target: DragTarget.FolderDrop({ folderId: folder.id }) }),
+    )
     .on("drop", (payload) => {
       const dragged = decodeDraggedItem(payload.data)
 
-      if (dragged === null) return undefined
-
-      if (dragged.kind === "folder") {
-        const zone = computeFolderDropZone(payload.y, payload.height)
-
-        if (zone === "inside") {
-          return dispatchEvent(
-            SidebarEvents.MovedFolderToParent({ folderId: dragged.id, parentId: folder.id }),
-          )
-        }
-
-        return dispatchEvent(
-          SidebarEvents.ReorderedFolder({
-            folderId: dragged.id,
-            targetFolderId: folder.id,
-            position: zone,
-          }),
-        )
-      }
+      if (dragged === null || dragged.kind !== "page") return SidebarMessage.EndedDrag()
 
       return dispatchEvent(
         SidebarEvents.MovedPageToFolder({ pageId: dragged.id, folderId: folder.id }),
       )
     })
     .children(
-      folderSlotPosition !== null && renderDropIndicatorLine(h, folderSlotPosition),
-      h.button
-        .attr("type", "button")
-        .attr("aria-label", folder.isOpen ? `Collapse ${folder.name}` : `Expand ${folder.name}`)
-        .attr("aria-expanded", folder.isOpen ? "true" : "false")
-        .class(
-          "w-5 h-5 inline-flex items-center justify-center rounded hover:bg-[var(--ed-subtle-hover)] shrink-0 cursor-pointer transition-colors",
-          hasChildren ? "text-[var(--ed-ink-muted)]" : "text-[var(--ed-ink-muted)]/50",
-        )
-        .on("click", () => dispatchEvent(SidebarEvents.ToggledFolder({ folderId: folder.id })))
-        .children(
-          h.span
-            .attr("data-open", folder.isOpen ? "true" : "false")
-            .class("typespace-chevron")
-            .children(renderIcon(h, "chevronRight", { size: 12 })),
-        ),
-      h.button
-        .attr("type", "button")
-        .attr("aria-current", active ? "page" : undefined)
-        .class(
-          "flex-1 min-w-0 flex items-center gap-1.5 py-1.5 pr-1 text-left text-xs font-medium cursor-pointer",
-          active ? "text-[var(--ed-ink)]" : "text-[var(--ed-ink-2)]",
-        )
-        .on("click", () => dispatchEvent(SidebarEvents.SelectedDirectory({ folderId: folder.id })))
-        .children(
-          h.span
-            .class(active ? "text-[var(--ed-ink)] shrink-0" : "text-[var(--ed-ink-2)] shrink-0")
-            .children(renderIcon(h, folder.isOpen ? "folderOpen" : "folder")),
-          h.span.class("truncate").children(folder.name),
-        ),
-      renderMoreMenuTrigger(h, {
-        target: { kind: "folder", id: folder.id },
-        label: `Folder actions for ${folder.name}`,
-        menuOpen,
-        dimWhenIdle: active,
-      }),
-      menuOpen &&
-        renderItemContextMenu(h, {
-          label: `Actions for ${folder.name}`,
-          openUpward,
-          actions: [
-            menuRow(h, {
-              label: "New note",
-              icon: "plus",
-              onClick: () => dispatchEvent(SidebarEvents.CreatedPage({ folderId: folder.id })),
-            }),
-            menuRow(h, {
-              label: "New subfolder",
-              icon: "folderPlus",
-              onClick: () => SidebarMessage.ClickedCreateFolder({ parentId: folder.id }),
-            }),
-            menuRow(h, {
-              label: "Rename",
-              icon: "edit",
-              onClick: () =>
-                SidebarMessage.StartedRename({
-                  target: { kind: "folder", id: folder.id },
-                  currentName: folder.name,
-                }),
-            }),
-          ],
-          moveTo: {
-            groupLabel: "Move folder to",
-            currentFolderId: folder.parentId,
-            targets: validMoveTargets,
-            keyPrefix: "move-folder-",
-            onSelect: (parentId) =>
-              dispatchEvent(SidebarEvents.MovedFolderToParent({ folderId: folder.id, parentId })),
-          },
-          onDelete: () => dispatchEvent(SidebarEvents.DeletedFolder({ folderId: folder.id })),
+      innerRow.children(
+        folderSlotPosition !== null && renderDropIndicatorLine(h, folderSlotPosition),
+        h.button
+          .attr("type", "button")
+          .attr("aria-label", folder.isOpen ? `Collapse ${folder.name}` : `Expand ${folder.name}`)
+          .attr("aria-expanded", folder.isOpen ? "true" : "false")
+          .class(
+            "w-5 h-5 inline-flex items-center justify-center rounded hover:bg-[var(--ed-subtle-hover)] shrink-0 cursor-pointer transition-colors",
+            hasChildren ? "text-[var(--ed-ink-muted)]" : "text-[var(--ed-ink-muted)]/50",
+          )
+          .on("click", () => dispatchEvent(SidebarEvents.ToggledFolder({ folderId: folder.id })))
+          .children(
+            h.span
+              .attr("data-open", folder.isOpen ? "true" : "false")
+              .class("typespace-chevron")
+              .children(renderIcon(h, "chevronRight", { size: 12 })),
+          ),
+        h.button
+          .attr("type", "button")
+          .attr("aria-current", active ? "page" : undefined)
+          .class(
+            "flex-1 min-w-0 flex items-center gap-1.5 py-1.5 pr-1 text-left text-xs font-medium cursor-pointer",
+            active ? "text-[var(--ed-ink)]" : "text-[var(--ed-ink-2)]",
+          )
+          .on("click", () => dispatchEvent(SidebarEvents.SelectedDirectory({ folderId: folder.id })))
+          .children(
+            h.span
+              .class(active ? "text-[var(--ed-ink)] shrink-0" : "text-[var(--ed-ink-2)] shrink-0")
+              .children(renderIcon(h, folder.isOpen ? "folderOpen" : "folder")),
+            h.span.class("truncate").children(folder.name),
+          ),
+        renderMoreMenuTrigger(h, {
+          target: { kind: "folder", id: folder.id },
+          label: `Folder actions for ${folder.name}`,
+          menuOpen,
+          dimWhenIdle: active,
         }),
+        menuOpen &&
+          renderItemContextMenu(h, {
+            label: `Actions for ${folder.name}`,
+            openUpward,
+            actions: [
+              prevSibling !== undefined &&
+                menuRow(h, {
+                  label: "Move up",
+                  icon: "arrowUp",
+                  onClick: () =>
+                    dispatchEvent(
+                      SidebarEvents.ReorderedFolder({
+                        folderId: folder.id,
+                        targetFolderId: prevSibling.id,
+                        position: "before",
+                      }),
+                    ),
+                }),
+              nextSibling !== undefined &&
+                menuRow(h, {
+                  label: "Move down",
+                  icon: "arrowDown",
+                  onClick: () =>
+                    dispatchEvent(
+                      SidebarEvents.ReorderedFolder({
+                        folderId: folder.id,
+                        targetFolderId: nextSibling.id,
+                        position: "after",
+                      }),
+                    ),
+                }),
+              menuRow(h, {
+                label: "New note",
+                icon: "plus",
+                onClick: () => dispatchEvent(SidebarEvents.CreatedPage({ folderId: folder.id })),
+              }),
+              menuRow(h, {
+                label: "New subfolder",
+                icon: "folderPlus",
+                onClick: () => SidebarMessage.ClickedCreateFolder({ parentId: folder.id }),
+              }),
+              menuRow(h, {
+                label: "Rename",
+                icon: "edit",
+                onClick: () =>
+                  SidebarMessage.StartedRename({
+                    target: { kind: "folder", id: folder.id },
+                    currentName: folder.name,
+                  }),
+              }),
+            ],
+            moveTo: {
+              groupLabel: "Move folder to",
+              currentFolderId: folder.parentId,
+              targets: validMoveTargets,
+              keyPrefix: "move-folder-",
+              onSelect: (parentId) =>
+                parentId === folder.parentId
+                  ? SidebarMessage.ToggledMenu({ target: null })
+                  : dispatchEvent(
+                      SidebarEvents.MovedFolderToParent({ folderId: folder.id, parentId }),
+                    ),
+            },
+            onDelete: () => dispatchEvent(SidebarEvents.DeletedFolder({ folderId: folder.id })),
+          }),
+      ),
     )
 }

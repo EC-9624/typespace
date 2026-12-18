@@ -15,6 +15,7 @@ const MenuMsg = UiSchema.TaggedEnum({
 
 const MenuEvents = UiSchema.TaggedEnum({
   Picked: { item: Schema.String },
+  Hovered: { item: Schema.String },
   Closed: {},
 })
 
@@ -46,7 +47,7 @@ describe("popoverSurface", () => {
 })
 
 describe("menuPopover", () => {
-  it.effect("mounts focus management and closes on Tab keydown", () =>
+  it.effect("mounts focus management with tabindex -1 and closes on Tab and Escape keydown", () =>
     Effect.gen(function* () {
       const Harness = Html.component({
         name: "MenuPopoverHarness",
@@ -78,17 +79,19 @@ describe("menuPopover", () => {
       scene
         .expectMount(MountMenuFocus({}))
         .expect(HtmlLocator.role("menu", { name: "Page actions" }))
-        .toExist()
+        .toHaveAttribute("tabindex", "-1")
         .keydown(HtmlLocator.role("menu", { name: "Page actions" }), "ArrowDown")
         .expectIgnored()
         .keydown(HtmlLocator.role("menu", { name: "Page actions" }), "Tab")
+        .emitted(MenuEvents.Closed())
+        .keydown(HtmlLocator.role("menu", { name: "Page actions" }), "Escape")
         .emitted(MenuEvents.Closed())
     }).pipe(Effect.scoped),
   )
 })
 
 describe("menuSectionLabel", () => {
-  it.effect("renders uppercase muted section heading text", () =>
+  it.effect("renders decorative uppercase section heading hidden from assistive tech", () =>
     Effect.gen(function* () {
       const Harness = Html.component({
         name: "MenuSectionLabelHarness",
@@ -102,14 +105,15 @@ describe("menuSectionLabel", () => {
 
       const rendered = yield* HtmlServer.renderToHtml(Harness, {})
 
+      expect(rendered.html).toContain('role="presentation"')
+      expect(rendered.html).toContain('aria-hidden="true"')
       expect(rendered.html).toContain("Turn into")
-      expect(rendered.html).toContain("uppercase tracking-wider")
     }),
   )
 })
 
 describe("menuRow", () => {
-  it.effect("emits click action for standard menu items and supports disabled state", () =>
+  it.effect("emits click action for enabled items and suppresses clicks on disabled items", () =>
     Effect.gen(function* () {
       const Harness = Html.component({
         name: "MenuRowHarness",
@@ -142,14 +146,18 @@ describe("menuRow", () => {
       const scene = yield* HtmlScene.make(Harness, {})
 
       scene
+        .expect(HtmlLocator.role("menuitem", { name: "Duplicate" }))
+        .toHaveAttribute("tabindex", "-1")
         .expect(HtmlLocator.role("menuitem", { name: "Move up" }))
         .toHaveAttribute("disabled", "")
+        .fire(HtmlLocator.role("menuitem", { name: "Move up" }), "click")
+        .expectIgnored()
         .click(HtmlLocator.role("menuitem", { name: "Duplicate" }))
         .emitted(MenuEvents.Picked({ item: "duplicate" }))
     }).pipe(Effect.scoped),
   )
 
-  it.effect("supports radio checked state and option rows with description and shortcut hint", () =>
+  it.effect("supports radio checked state, option rows, and pointerenter handlers", () =>
     Effect.gen(function* () {
       const Harness = Html.component({
         name: "MenuRowVariantsHarness",
@@ -160,7 +168,7 @@ describe("menuRow", () => {
         init: () => ({}),
         update: {
           Picked: ($, payload) => $.emit(MenuEvents.Picked({ item: payload.item })),
-          Hovered: ($) => $.model,
+          Hovered: ($, payload) => $.emit(MenuEvents.Hovered({ item: payload.item })),
           Closed: ($) => $.model,
         },
         view: (h) =>
@@ -191,10 +199,39 @@ describe("menuRow", () => {
       scene
         .expect(HtmlLocator.role("menuitemradio", { name: "Heading 1" }))
         .toHaveAttribute("aria-checked", "true")
+        .expect(HtmlLocator.role("menuitemradio", { name: "Heading 1" }))
+        .toHaveAttribute("tabindex", "-1")
         .expect(HtmlLocator.role("option"))
         .toHaveAttribute("aria-selected", "true")
         .expect(Locator.text("Note"))
         .toExist()
+        .fire(HtmlLocator.role("option"), "pointerenter")
+        .emitted(MenuEvents.Hovered({ item: "callout" }))
     }).pipe(Effect.scoped),
+  )
+
+  it.effect("applies text-xs on iconBox rows without a description", () =>
+    Effect.gen(function* () {
+      const Harness = Html.component({
+        name: "MenuRowIconBoxHarness",
+        model: Schema.Struct({}),
+        message: MenuMsg,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          menuRow(h, {
+            label: "Paragraph",
+            icon: "paragraph",
+            iconBox: true,
+            onClick: () => MenuMsg.Picked({ item: "paragraph" }),
+          }),
+      })
+
+      const rendered = yield* HtmlServer.renderToHtml(Harness, {})
+
+      expect(rendered.html).toContain("text-xs")
+      expect(rendered.html).toContain("gap-2.5 px-2 py-1.5 rounded-lg")
+    }),
   )
 })

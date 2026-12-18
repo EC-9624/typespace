@@ -18,6 +18,7 @@ import type {
 } from "../shared/api/contracts.ts"
 import {
   ApiStorageError,
+  type EntityConflictError,
   type FolderNotFoundError,
   type InvalidMediaError,
   type MediaNotFoundError,
@@ -32,6 +33,9 @@ export class MediaService extends Context.Service<
     readonly presign: (
       input: PresignMediaInput,
     ) => Effect.Effect<PresignMediaResult, InvalidMediaError | WorkspaceStorageError>
+    readonly assertPendingUpload: (
+      assetId: string,
+    ) => Effect.Effect<void, InvalidMediaError | MediaNotFoundError | WorkspaceStorageError>
     readonly upload: (
       assetId: string,
       bytes: Uint8Array,
@@ -68,18 +72,25 @@ export class ServerRepoService extends Context.Service<
   {
     readonly getWorkspaceTree: (workspaceId: WorkspaceId) => Effect.Effect<WorkspaceTree, WorkspaceStorageError>
     readonly getPage: (id: PageId) => Effect.Effect<PageRecord, PageNotFoundError | WorkspaceStorageError>
-    readonly createPage: (input: CreatePageInput) => Effect.Effect<PageRecord, WorkspaceStorageError>
+    readonly createPage: (
+      input: CreatePageInput,
+    ) => Effect.Effect<PageRecord, EntityConflictError | WorkspaceStorageError>
     readonly savePage: (
       id: PageId,
       input: SavePageInput,
-    ) => Effect.Effect<RepoSavePageResult, PageNotFoundError | VersionConflictError | WorkspaceStorageError>
+    ) => Effect.Effect<
+      RepoSavePageResult,
+      PageNotFoundError | FolderNotFoundError | VersionConflictError | WorkspaceStorageError
+    >
     readonly softDeletePage: (
       id: PageId,
     ) => Effect.Effect<RepoSoftDeleteResult, PageNotFoundError | WorkspaceStorageError>
     readonly restorePage: (
       id: PageId,
     ) => Effect.Effect<PageMeta, PageNotFoundError | WorkspaceStorageError>
-    readonly createFolder: (input: CreateFolderInput) => Effect.Effect<FolderRecord, WorkspaceStorageError>
+    readonly createFolder: (
+      input: CreateFolderInput,
+    ) => Effect.Effect<FolderRecord, EntityConflictError | WorkspaceStorageError>
     readonly updateFolder: (
       id: FolderId,
       input: UpdateFolderInput,

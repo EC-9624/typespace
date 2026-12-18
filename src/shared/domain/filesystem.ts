@@ -84,6 +84,17 @@ export function getDirectoryChildren(
   pages: ReadonlyArray<Page>,
   folderId: FolderId | null,
 ): DirectoryChildren {
+  if (folderId === null) {
+    const folderIds = new Set(folders.map((folder) => folder.id))
+
+    return {
+      folders: folders.filter(
+        (folder) => folder.parentId === null || !folderIds.has(folder.parentId),
+      ),
+      pages: pages.filter((page) => page.folderId === null || !folderIds.has(page.folderId)),
+    }
+  }
+
   return {
     folders: folders.filter((folder) => folder.parentId === folderId),
     pages: pages.filter((page) => page.folderId === folderId),
@@ -120,13 +131,23 @@ export function reparentChildrenOnFolderDelete(
     }
   }
 
-  const nextParentId = target.parentId === deletedFolderId ? null : target.parentId
+  const remainingFolderIds = new Set(
+    folders.flatMap((folder) => (folder.id === deletedFolderId ? [] : [folder.id])),
+  )
+
+  const nextParentId =
+    target.parentId !== null && remainingFolderIds.has(target.parentId) ? target.parentId : null
 
   const nextFolders = folders.flatMap((folder) => {
     if (folder.id === deletedFolderId) return []
 
     if (folder.parentId === deletedFolderId) {
-      return [Folder.make({ ...folder, parentId: nextParentId })]
+      return [
+        Folder.make({
+          ...folder,
+          parentId: nextParentId === folder.id ? null : nextParentId,
+        }),
+      ]
     }
 
     return [folder]
@@ -149,6 +170,7 @@ export function flattenSidebarTree(
   const folderIds = new Set(folders.map((folder) => folder.id))
   const childrenByParent = groupByFolderId(folders, (folder) => folder.parentId)
   const pagesByFolder = groupByFolderId(pages, (page) => page.folderId)
+  const reachableFolderIds = collectReachableFolderIds(folders, folderIds, childrenByParent)
   const visited = new Set<FolderId>()
   const entries: Array<SidebarTreeEntry> = []
 
@@ -188,12 +210,40 @@ export function flattenSidebarTree(
   })
 
   pages.forEach((page) => {
-    if (page.folderId === null || !folderIds.has(page.folderId)) {
+    if (page.folderId === null || !reachableFolderIds.has(page.folderId)) {
       entries.push({ kind: "file", page, depth: 0 })
     }
   })
 
   return entries
+}
+
+function collectReachableFolderIds(
+  folders: ReadonlyArray<Folder>,
+  folderIds: ReadonlySet<FolderId>,
+  childrenByParent: ReadonlyMap<FolderId, ReadonlyArray<Folder>>,
+): ReadonlySet<FolderId> {
+  const reachable = new Set<FolderId>()
+
+  const mark = (folderId: FolderId): void => {
+    if (reachable.has(folderId)) return
+
+    reachable.add(folderId)
+
+    const children = childrenByParent.get(folderId) ?? []
+
+    children.forEach((child) => {
+      mark(child.id)
+    })
+  }
+
+  folders.forEach((folder) => {
+    if (folder.parentId === null || !folderIds.has(folder.parentId)) {
+      mark(folder.id)
+    }
+  })
+
+  return reachable
 }
 
 function collectAncestors(

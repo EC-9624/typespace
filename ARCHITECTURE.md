@@ -11,7 +11,7 @@
 flowchart TB
     subgraph WebClient["Web Client (Vite + effect/ui + Vanilla ProseMirror Island)"]
       SHELL["2-Zone effect/ui Shell<br/>(Sidebar · Header · Canvas · Directory View · Popovers)"]
-      PM["EditorEngine Service<br/>(Vanilla ProseMirror Island in Custom Element)"]
+      PM["EditorEngine Service<br/>(Vanilla ProseMirror Island via MountProseMirror)"]
       BUF["WorkspaceSync & Events Client<br/>(localStorage buffer · HttpApi · SSE)"]
       SHELL <-->|"Stream<EditorEvent> / Command"| PM
       SHELL <--> BUF
@@ -44,7 +44,7 @@ flowchart TB
 ## 2. Database Schema (SQLite via `bun:sqlite` + Drizzle)
 
 ### Design Decisions Baked Into the Schema
-1. **Single Persistence Path (`:memory:` & Disk)**: `sqliteDbLayer(filename)` runs the exact same SQLite migrations (`001_init.sql` → `003_file_kind.sql`), foreign-key constraints, and Drizzle queries whether running against `:memory:` (default dev & tests) or a persisted WAL file (`DATABASE_PATH`). Brand-new databases seed the welcome workspace once (`INSERT OR IGNORE INTO workspaces` returning `changes > 0`); existing or upgraded databases are never overwritten.
+1. **Single Persistence Path (`:memory:` & Disk)**: `sqliteDbLayer(filename)` runs the exact same SQLite migrations (`001_init.sql` → `004_folder_indexes.sql`), foreign-key constraints, and Drizzle queries whether running against `:memory:` (default dev & tests) or a persisted WAL file (`DATABASE_PATH`). Brand-new databases seed the welcome workspace once inside a single atomic `IMMEDIATE` transaction (`INSERT OR IGNORE INTO workspaces` returning `changes > 0`); existing or upgraded databases are never overwritten.
 2. **Soft Deletes (`deleted_at`) & Nested Reparenting**: Supports our minimalist **Undo Toast** (`POST /api/pages/:id/restore`) and safe nested folder deletion (atomically reparents both direct child folders and direct child pages to the deleted folder's `parent_id`, with cycle protection via `canMoveFolderInto`).
 3. **Optimistic Concurrency Control (`draft_version`)**: Every autosave sends `expectedVersion`. SQLite enforces `WHERE id = $1 AND draft_version = $2` so two open browser tabs never silently clobber each other.
 4. **Extensible File Kinds (`kind`) + Canonical ProseMirror JSON + Plain-Text Projection**: `pages.kind` (`'note'` default via migration `003_file_kind.sql`) prepares the workspace for future non-prose file types (`canvas`, `database`) while storing strict ProseMirror JSON (`TypespaceDoc`) and `plain_text` for search and Markdown copy.
@@ -117,7 +117,8 @@ erDiagram
 
 ### Critical Indexes & Constraints
 - **Sidebar Tree Fetch**: `CREATE INDEX pages_ws_folder_idx ON pages (workspace_id, folder_id, updated_at DESC) WHERE deleted_at IS NULL;`
-- **Sidebar Page Ordering**: `CREATE INDEX pages_ws_sort_idx ON pages (workspace_id, sort_order, updated_at) WHERE deleted_at IS NULL;`
+- **Sidebar Page Ordering**: `CREATE INDEX pages_ws_sort_idx ON pages (workspace_id, sort_order ASC, updated_at DESC) WHERE deleted_at IS NULL;`
+- **Folder Tree & Reparenting**: `CREATE INDEX folders_ws_sort_idx ON folders (workspace_id, sort_order ASC, updated_at ASC) WHERE deleted_at IS NULL;` and `CREATE INDEX folders_ws_parent_idx ON folders (workspace_id, parent_id) WHERE deleted_at IS NULL;`
 - **Orphaned Media Cleanup**: `CREATE INDEX media_pending_idx ON media_assets (status, created_at) WHERE status IN ('pending', 'orphaned');`
 
 ---
@@ -131,15 +132,15 @@ Because Effect 4.2 ships schema-first `HttpApi`, the route definitions in `src/s
 | `GET /api/workspaces/:wsId/tree` | Loads folders + lightweight page metadata (omits `draft_doc` JSON for fast initial paint) | `{ folders, pages }` |
 | `GET /api/workspaces/:wsId/events` | Server-Sent Events (SSE) stream protected by optional Bearer auth; emits `event: connected`, `event: workspace_change` (`WorkspaceChangeEvent` JSON), and periodic `: keepalive` comments (25s) | `text/event-stream; charset=utf-8` |
 | `GET /api/pages/:id` | Loads full page including `draft_doc` & `draft_version` | `PageRecord` \| `PageNotFoundError` |
-| `POST /api/pages` | Creates new page in optional `folderId` with optional `kind` (defaults to `"note"`; attaches optional `x-typespace-client-id`) | `PageRecord` |
-| `PATCH /api/pages/:id` | Debounced autosave (`expectedVersion`, optional `folderId`, `title`, `sortOrder`, `draftDoc`) | `{ id, draftVersion, updatedAt }` \| `VersionConflictError (409)` |
-| `DELETE /api/pages/:id` | Sets `deleted_at = NOW()` (soft delete) | `{ id, deletedAt }` |
-| `POST /api/pages/:id/restore` | Clears `deleted_at` (powers Undo Toast) | `PageMeta` |
-| `POST /api/folders` / `PATCH` / `DELETE` | Create nested folder (`parentId`), rename, toggle open, reorder, move (`parentId`, cycle-guarded), or delete folder (deleting a folder atomically reparents direct child folders & pages to the deleted folder's `parent_id`) | `FolderRecord` \| `FolderNotFoundError` |
-| `POST /api/media/presign` | Validates MIME (`image/jpeg, png, webp, avif, gif`) & `byteSize <= 10MB`, inserts asset, returns upload/public URL | `{ assetId, storageKey, uploadUrl, publicUrl }` \| `InvalidMediaError` |
-| `PUT /api/media/upload/:id` | Validates image magic bytes & size, writes binary object | `204 No Content` |
-| `POST /api/media/:id/confirm` | Verifies uploaded payload exists, marks `ready` (unconfirmed assets are rejected by `GET /media/*` and swept by orphan cleanup) | `MediaAssetRecord` \| `InvalidMediaError` |
-| `GET /media/:wsId/:filename` | Serves confirmed (`ready`) stored binary image | Binary image response |
+| `POST /api/pages` | Creates new page in optional `folderId` with optional `kind` (defaults to `"note"`; attaches optional `x-typespace-client-id`; workspace-scoped ID collision guard) | `PageRecord` \| `EntityConflictError (409)` |
+| `PATCH /api/pages/:id` | Debounced autosave (`expectedVersion`, optional `folderId`, `title`, `sortOrder`, `draftDoc`) | `{ id, draftVersion, updatedAt }` \| `PageNotFoundError (404)` \| `FolderNotFoundError (404)` \| `VersionConflictError (409)` |
+| `DELETE /api/pages/:id` | Sets `deleted_at = NOW()` (soft delete) | `{ id, deletedAt }` \| `PageNotFoundError (404)` |
+| `POST /api/pages/:id/restore` | Clears `deleted_at` (resets invalid/deleted `folder_id` to `null`; powers Undo Toast) | `PageMeta` \| `PageNotFoundError (404)` |
+| `POST /api/folders` / `PATCH` / `DELETE` | Create nested folder (`parentId`), rename, toggle open, reorder, move (`parentId`, cycle-guarded), or delete folder (atomically reparents direct child folders & pages to deleted folder's `parent_id`) | `FolderRecord` (`POST`/`PATCH`) \| `SoftDeleteResult` (`DELETE`) \| `FolderNotFoundError (404)` \| `EntityConflictError (409)` |
+| `POST /api/media/presign` | Validates MIME (`image/jpeg, png, webp, avif, gif`) & `byteSize <= 10MB`, inserts asset, returns upload/public URL | `{ assetId, storageKey, uploadUrl, publicUrl }` \| `InvalidMediaError (400)` |
+| `PUT /api/media/upload/:id` | Verifies asset is `pending`, enforces bounded 10MB body size (`413`), validates image magic bytes & updates `byte_size`, writes binary object | `204 No Content` |
+| `POST /api/media/:id/confirm` | Verifies uploaded payload exists and status is not `orphaned`, marks `ready` (unconfirmed assets are rejected by `GET /media/*` and swept by orphan cleanup) | `MediaAssetRecord` \| `InvalidMediaError (400)` \| `MediaNotFoundError (404)` |
+| `GET /media/:wsId/:filename` | Serves confirmed (`ready`) stored binary image (`Cache-Control: private` when `API_TOKEN` is set, `public` otherwise) | Binary image response |
 
 ---
 
@@ -152,20 +153,20 @@ sequenceDiagram
     participant User
     participant PM as ProseMirror Island
     participant UI as effect/ui Editor
-    participant IDB as Local Crash Buffer
+    participant LS as localStorage Buffer
     participant API as Effect HttpApi
     participant PG as SQLite (Drizzle)
 
     User->>PM: Types / Drags block / Resizes image
-    PM->>UI: Stream Event: DocChanged(json)
-    UI->>IDB: Immediate write (crash-safe local copy)
+    PM->>UI: Stream Event: DocChanged(doc, docId)
     UI->>UI: ScheduleDebouncedSave (600ms quiet debounce, auto-cancels prior)
+    UI->>LS: Persist snapshot to localStorage buffer (inside WorkspaceSyncService.save)
     UI->>API: PATCH /api/pages/:id (expectedVersion: 14, draftDoc)
     API->>PG: UPDATE pages SET draft_doc=$1, draft_version=15 WHERE id=$2 AND draft_version=14
     alt Version matches
       PG-->>API: 1 row updated (draft_version = 15)
       API-->>UI: 200 OK { draftVersion: 15 }
-      UI->>IDB: Clear dirty flag (transient Saved confirmation)
+      UI->>UI: Update pageVersions & show transient Saved confirmation
     else Another tab saved version 15 first
       PG-->>API: 0 rows updated
       API-->>UI: 409 VersionConflictError { serverVersion, serverDoc }
@@ -191,13 +192,13 @@ Because web UI `Command`s and `Subscription`s depend only on Effect `Context.Ser
 
 ```text
 Day 1 (Local-First / Zero Infra):
-  AppLayer = LocalWorkspaceSync + NoopWorkspaceEvents + LocalMediaClient + EditorEngineBrowserLayer
+  AppLayer = localWorkspaceSyncLayer(LocalStorageWorkspaceLayer) + noopWorkspaceEventsLayer + localMediaClientLayer + editorEngineBrowserLayer
 
 Day 2 (Full-Stack SQLite Server + Live SSE):
-  AppLayer = HttpWorkspaceSync  + HttpWorkspaceEvents + HttpMediaClient  + EditorEngineBrowserLayer
+  AppLayer = httpWorkspaceSyncLayer + httpWorkspaceEventsLayer + httpMediaClientLayer + editorEngineBrowserLayer
 
 CI / Automated Tests (Browser-Free):
-  TestLayer = InMemoryWorkspaceStorage + TestWorkspaceEvents + MockMediaClient + EditorEngineHeadlessLayer
+  TestLayer = localWorkspaceSyncLayer(inMemoryWorkspaceStorageLayer()) + testWorkspaceEventsLayer + localMediaClientLayer + editorEngineHeadlessLayer
 ```
 
 ---
@@ -220,6 +221,7 @@ typespace/
     │   │   ├── document.ts           # TypespaceDoc, Block schemas, Folder (parentId), Page (kind), FileKind, DirectoryLayout, WorkspaceView, seeds
     │   │   ├── blocks.ts             # Declarative BLOCK_REGISTRY & filterBlockRegistry
     │   │   ├── filesystem.ts         # Recursive ancestors, breadcrumbs, cycle-safe moves, delete reparenting, tree flatten
+    │   │   ├── url.ts                # Safe link/image URL validation & normalization
     │   │   ├── workspace.ts          # WorkspaceStorageService, WorkspaceSyncService & domain errors
     │   │   └── export.ts             # Pure TypespaceDoc -> Markdown exporter
     │   └── api/
@@ -240,12 +242,13 @@ typespace/
     │   │   ├── schema.ts             # Self-contained ProseMirror Schema matching TypespaceDoc
     │   │   ├── contract.ts           # Pure Schema EditorEngineService tag, EditorAction & EditorEvent unions (zero ProseMirror imports)
     │   │   ├── engine-core.ts        # Shared ProseMirror state, dispatch & selection engine core
-    │   │   ├── commands/             # mark-commands, block-commands
-    │   │   ├── plugins.ts            # Input rules (#, >, [], ---, ```), slash trigger, keymap, selection/link inspectors
+    │   │   ├── commands/             # mark-commands, block-commands (including slash trigger & active block helpers)
+    │   │   ├── plugins.ts            # Input rules (#, >, [], ---, ```), keymap, selection/link inspectors
     │   │   ├── drag-drop.ts          # Block drag/drop reordering plugin
     │   │   ├── node-views/           # shared (DOM/icon/upload helpers), checklist-view, image-view
-    │   │   ├── engine-browser.ts     # Scoped browserLayer EditorView engine
-    │   │   └── engine-headless.ts    # Thin headless testLayer engine wrapper
+    │   │   ├── engine-browser.ts     # Scoped editorEngineBrowserLayer EditorView engine
+    │   │   ├── engine-headless.ts    # Thin editorEngineHeadlessLayer test wrapper
+    │   │   └── test-helpers.ts       # Test-only DOM/editor fixtures (excluded from coverage)
     │   └── ui/                       # Pure effect/ui + effect/ui/html Features
     │       ├── drag-drop.ts          # Shared sidebar & directory drag-MIME decoding
     │       ├── primitives/           # button, icon-button, popover, floating-pill, icons
@@ -264,7 +267,7 @@ typespace/
         ├── db/
         │   ├── client.ts             # bun:sqlite + Drizzle client layer (WAL, busy_timeout, user_version migrations, initial seed)
         │   ├── schema.ts             # Drizzle sqliteTable schema (snake_case)
-        │   └── migrations/           # 001_init.sql, 002_page_sort_order.sql, 003_file_kind.sql
+        │   └── migrations/           # 001_init.sql, 002_page_sort_order.sql, 003_file_kind.sql, 004_folder_indexes.sql
         ├── features/                 # Domain & streaming services
         │   ├── workspaces/           # events-service.ts (PubSub), events-routes.ts (SSE)
         │   └── media/                # media-service.ts (SQLite metadata + memory/disk blobs), routes.ts (binary upload/serve)

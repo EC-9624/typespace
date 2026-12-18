@@ -30,7 +30,7 @@ bun install
 Optional server environment variables (`src/server/index.ts`):
 - `HOST` (default `127.0.0.1`; set `HOST=0.0.0.0` explicitly for LAN or container deployments)
 - `PORT` (default `3001`)
-- `DATABASE_PATH` (omit for zero-config `:memory:` SQLite; set a `.db` path for persistent WAL SQLite on disk)
+- `DATABASE_PATH` (or fallback `DATABASE_URL`; omit or set `:memory:` for zero-config in-memory SQLite; set a `.db` path for persistent WAL SQLite on disk)
 - `MEDIA_DIR` (default `data/media`, used when `DATABASE_PATH` is set)
 - `CORS_ORIGINS` (comma-separated origins; defaults to localhost dev/server origins)
 - `API_TOKEN` (when set, requires `Authorization: Bearer <token>` on `/api/*`)
@@ -39,7 +39,7 @@ Optional server environment variables (`src/server/index.ts`):
 ### Security & Deployment Notes
 - **Local-only by default**: `src/server/index.ts` binds to `127.0.0.1` and caps request bodies at 12 MB (`MAX_MEDIA_BYTE_SIZE` is 10 MB). When exposing the server beyond localhost, set `API_TOKEN` and restrict `CORS_ORIGINS`.
 - **`VITE_API_TOKEN` is for local/private builds only**: Vite inlines `VITE_*` variables into the client JS bundle. Never set `VITE_API_TOKEN` when serving a public SPA — for internet-facing personal deployments, protect Typespace behind reverse-proxy authentication (such as Cloudflare Access, Tailscale, or an auth proxy).
-- **Media URLs**: Confirmed uploads under `GET /media/:wsId/:filename` are served as unguessable UUID capability URLs with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox` (so `<img>` tags load without custom headers while blocking script execution).
+- **Media URLs**: Confirmed uploads under `GET /media/:wsId/:filename` are served as unguessable UUID capability URLs with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Cache-Control: private` when `API_TOKEN` is set (`public` otherwise), so `<img>` tags load without custom headers while blocking script execution and shared-proxy caching on protected instances.
 
 ---
 

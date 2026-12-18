@@ -59,6 +59,36 @@ const emptyLoadedWorkspace = WorkspaceLoadResult.make({ snapshot: null, versions
 
 const localSaved = WorkspaceSaveOutcome.cases.LocalSaved.make({})
 
+function requirePage(pages: ReadonlyArray<Page>, index: number): Page {
+  const page = pages[index]
+
+  if (page === undefined) {
+    expect.unreachable(`Expected page at index ${index}`)
+  }
+
+  return page
+}
+
+function requireFolder(folders: ReadonlyArray<Folder>, index: number): Folder {
+  const folder = folders[index]
+
+  if (folder === undefined) {
+    expect.unreachable(`Expected folder at index ${index}`)
+  }
+
+  return folder
+}
+
+function requirePageById(pages: ReadonlyArray<Page>, id: PageId): Page {
+  const page = pages.find((entry) => entry.id === id)
+
+  if (page === undefined) {
+    expect.unreachable(`Expected page ${id}`)
+  }
+
+  return page
+}
+
 function makeBootedStory() {
   return Effect.gen(function* () {
     const story = yield* Story.make(AppShell, {})
@@ -108,7 +138,7 @@ function makeRemoteLoadResult(options: {
   })
 }
 
-function selectionOverlayEvent() {
+function selectionOverlayEvent(docId?: PageId) {
   return AppMessage.ReceivedEditorEvent({
     event: EditorEvent.cases.SelectionChanged.make({
       bubble: SelectionBubbleInfo.make({
@@ -135,11 +165,12 @@ function selectionOverlayEvent() {
         top: 90,
         left: 0,
       }),
+      ...(docId !== undefined && { docId }),
     }),
   })
 }
 
-describe("AppShell workspace and view toggles", () => {
+describe("AppShell", () => {
   it.effect("toggles workspace theme via Sidebar event and persists the change", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
@@ -184,7 +215,7 @@ describe("AppShell folder management", () => {
         Sidebar,
         SidebarEvents.CreatedFolder({
           id: folderId,
-          name: Schema.NonEmptyString.make("Folder 3"),
+          name: Schema.NonEmptyString.make("Folder 1"),
           parentId: null,
         }),
       )
@@ -206,9 +237,7 @@ describe("AppShell folder management", () => {
   it.effect("toggles folder expansion state and persists it", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
-      const folder = story.model.folders[0]
-
-      if (!folder) throw new Error("Expected seeded folder")
+      const folder = requireFolder(story.model.folders, 0)
 
       story.childEmit(Sidebar, SidebarEvents.ToggledFolder({ folderId: folder.id }))
 
@@ -217,41 +246,63 @@ describe("AppShell folder management", () => {
     }),
   )
 
-  it.effect("unfiles pages when deleting a folder and restores them via Undo Toast", () =>
+  it.effect("unfiles pages when deleting a folder and restores them via Undo Toast while preserving concurrent edits", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
       const folderId = FolderId.make("fld-notes")
       const pageInFolder = story.model.pages.find((p) => p.folderId === folderId)
 
-      if (!pageInFolder) throw new Error("Expected seeded page in fld-notes")
+      if (pageInFolder === undefined) {
+        expect.unreachable("Expected seeded page in fld-notes")
+      }
 
       story.childEmit(Sidebar, SidebarEvents.DeletedFolder({ folderId }))
+      story.resolve(SaveWorkspace, localSaved)
 
-      expect({
-        folderPresent: story.model.folders.some((f) => f.id === folderId),
-        pageFolderId: story.model.pages.find((p) => p.id === pageInFolder.id)?.folderId,
-        undoContainsFolder: story.model.undoEntry?.label.includes("Notes") ?? false,
-      }).toEqual({
-        folderPresent: false,
-        pageFolderId: null,
-        undoContainsFolder: true,
-      })
+      // Concurrent edit to the unfiled page during the 5.5s undo window must survive Undo.
+      story.childEmit(
+        Sidebar,
+        SidebarEvents.RenamedPage({ pageId: pageInFolder.id, title: "Edited During Undo Window" }),
+      )
       story.resolve(SaveWorkspace, localSaved)
 
       story.send(AppMessage.ClickedUndoDelete())
+      story.resolve(SaveWorkspace, localSaved)
 
       expect({
         folderPresent: story.model.folders.some((f) => f.id === folderId),
         pageFolderId: story.model.pages.find((p) => p.id === pageInFolder.id)?.folderId,
+        pageTitle: story.model.pages.find((p) => p.id === pageInFolder.id)?.title,
         undoEntry: story.model.undoEntry,
+        pendingTimers: story.pending.length,
       }).toEqual({
         folderPresent: true,
         pageFolderId: folderId,
+        pageTitle: "Edited During Undo Window",
         undoEntry: null,
+        pendingTimers: 0,
       })
+    }),
+  )
+
+  it.effect("interrupts ScheduleUndoDismiss when the user dismisses the undo toast manually", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const folderId = FolderId.make("fld-notes")
+
+      story.childEmit(Sidebar, SidebarEvents.DeletedFolder({ folderId }))
       story.resolve(SaveWorkspace, localSaved)
-      story.resolve(DispatchEditorAction, Component.noop)
-      story.resolve(ScheduleUndoDismiss, AppMessage.DismissedUndoToast())
+      story.send(AppMessage.DismissedUndoToast())
+
+      expect({
+        undoEntry: story.model.undoEntry,
+        pendingTimers: story.pending.length,
+        interruptedCount: story.interrupted.length,
+      }).toEqual({
+        undoEntry: null,
+        pendingTimers: 0,
+        interruptedCount: 1,
+      })
     }),
   )
 
@@ -408,9 +459,11 @@ describe("AppShell directory views and breadcrumbs", () => {
       )
 
       expect({
+        hydrated: dirStory.model.hydrated,
         activeView: dirStory.model.activeView,
         directoryLayout: dirStory.model.directoryLayout,
       }).toEqual({
+        hydrated: true,
         activeView: directoryView(savedFolder.id),
         directoryLayout: "grid",
       })
@@ -433,30 +486,40 @@ describe("AppShell directory views and breadcrumbs", () => {
 })
 
 describe("AppShell page management", () => {
-  it.effect("creates a page inside a folder and updates its metadata", () =>
+  it.effect("creates a blank page, bumps titleFocusSeq, and resets titleFocusSeq when switching pages", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
       const folderId = FolderId.make("fld-notes")
+      const existingPage = requirePage(story.model.pages, 1)
 
       story.childEmit(Sidebar, SidebarEvents.CreatedPage({ folderId }))
       const createdId = story.model.activePageId
-
+      const focusSeqAfterCreate = story.model.titleFocusSeq
       story.resolve(SaveWorkspace, localSaved)
 
-      story.send(AppMessage.ChangedPageTitle({ value: "Quiet Instruments" }))
-
-      const created = story.model.pages.find((p) => p.id === createdId)
+      story.childEmit(Sidebar, SidebarEvents.SelectedPage({ pageId: existingPage.id }))
+      story.resolve(SaveWorkspace, localSaved)
 
       expect({
-        folderId: created?.folderId,
-        title: created?.title,
-        saveStatusDuringDebounce: story.model.saveStatus,
+        createdFolderId: story.model.pages.find((p) => p.id === createdId)?.folderId,
+        focusSeqAfterCreate,
+        focusSeqAfterSwitch: story.model.titleFocusSeq,
       }).toEqual({
-        folderId,
-        title: "Quiet Instruments",
-        saveStatusDuringDebounce: "idle",
+        createdFolderId: folderId,
+        focusSeqAfterCreate: 1,
+        focusSeqAfterSwitch: 0,
       })
-      story.resolve(ScheduleDebouncedSave, AppMessage.FlushedDebouncedSave())
+    }),
+  )
+
+  it.effect("falls back to root when ClickedCreatePage receives an unknown folderId", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+
+      story.send(AppMessage.ClickedCreatePage({ folderId: FolderId.make("fld-missing") }))
+      const created = requirePageById(story.model.pages, story.model.activePageId)
+
+      expect(created.folderId).toBeNull()
       story.resolve(SaveWorkspace, localSaved)
     }),
   )
@@ -464,9 +527,7 @@ describe("AppShell page management", () => {
   it.effect("switches active page, clears overlays, and persists", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
-      const target = story.model.pages[1]
-
-      if (!target) throw new Error("Expected second seeded page")
+      const target = requirePage(story.model.pages, 1)
 
       story.send(selectionOverlayEvent())
       story.childEmit(Sidebar, SidebarEvents.SelectedPage({ pageId: target.id }))
@@ -484,18 +545,24 @@ describe("AppShell page management", () => {
     }),
   )
 
-  it.effect("moves a page to root or reorders pages and folders via Sidebar events", () =>
+  it.effect("moves a page to root, ignores no-op/unknown moves, and reorders pages and folders", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
       const pageId = story.model.activePageId
-      const targetPage = story.model.pages[2]!
-      const firstFolder = story.model.folders[0]!
-      const secondFolder = story.model.folders[1]!
+      const targetPage = requirePage(story.model.pages, 2)
+      const firstFolder = requireFolder(story.model.folders, 0)
+      const secondFolder = requireFolder(story.model.folders, 1)
+
+      // Unknown folderId is ignored without issuing a save.
+      story.send(AppMessage.MovedPageToFolder({ pageId, folderId: FolderId.make("fld-unknown") }))
+      expect(story.pending).toHaveLength(0)
 
       story.childEmit(Sidebar, SidebarEvents.MovedPageToFolder({ pageId, folderId: null }))
-
-      expect(story.model.pages.find((p) => p.id === pageId)?.folderId).toBeNull()
       story.resolve(SaveWorkspace, localSaved)
+
+      // No-op move to the same folder is ignored.
+      story.send(AppMessage.MovedPageToFolder({ pageId, folderId: null }))
+      expect(story.pending).toHaveLength(0)
 
       story.childEmit(
         Sidebar,
@@ -505,7 +572,6 @@ describe("AppShell page management", () => {
           position: "after",
         }),
       )
-      expect(story.model.pages.map((p) => p.id).at(-1)).toBe(pageId)
       story.resolve(SaveWorkspace, localSaved)
 
       story.childEmit(
@@ -516,44 +582,79 @@ describe("AppShell page management", () => {
           position: "before",
         }),
       )
-      expect(story.model.folders[0]?.id).toBe(secondFolder.id)
       story.resolve(SaveWorkspace, localSaved)
+
+      expect({
+        movedFolderId: story.model.pages.find((p) => p.id === pageId)?.folderId,
+        lastPageId: story.model.pages.at(-1)?.id,
+        firstFolderId: story.model.folders[0]?.id,
+      }).toEqual({
+        movedFolderId: null,
+        lastPageId: pageId,
+        firstFolderId: secondFolder.id,
+      })
     }),
   )
 
-  it.effect("duplicates, deletes, and restores a page via Undo Toast", () =>
+  it.effect("duplicates a page while resetting headerScrolled and closing mobile sidebar", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
-      const source = story.model.pages[0]
+      const source = requirePage(story.model.pages, 0)
 
-      if (!source) throw new Error("Expected seeded page")
+      story.send(AppMessage.ChangedViewportMode({ mobile: true }))
+      story.send(AppMessage.ClickedToggleSidebar())
+      story.send(AppMessage.ScrolledWorkspace({ top: 120 }))
 
       story.childEmit(Sidebar, SidebarEvents.DuplicatedPage({ pageId: source.id }))
       const duplicatedId = story.model.activePageId
 
-      expect(story.model.pages.find((p) => p.id === duplicatedId)?.title).toBe(
-        `${source.title} (Copy)`,
-      )
-      story.resolve(SaveWorkspace, localSaved)
-
-      story.childEmit(Sidebar, SidebarEvents.DeletedPage({ pageId: duplicatedId }))
-      expect(story.model.pages.some((p) => p.id === duplicatedId)).toBe(false)
-      story.resolve(SaveWorkspace, localSaved)
-
-      story.send(AppMessage.ClickedUndoDelete())
       expect({
-        restored: story.model.pages.some((p) => p.id === duplicatedId),
-        activePageId: story.model.activePageId,
+        title: story.model.pages.find((p) => p.id === duplicatedId)?.title,
+        headerScrolled: story.model.headerScrolled,
+        sidebarOpen: story.model.sidebarOpen,
       }).toEqual({
-        restored: true,
-        activePageId: duplicatedId,
+        title: `${source.title} (Copy)`,
+        headerScrolled: false,
+        sidebarOpen: false,
       })
       story.resolve(SaveWorkspace, localSaved)
-      story.resolve(ScheduleUndoDismiss, AppMessage.DismissedUndoToast())
     }),
   )
 
-  it.effect("spawns a fallback Untitled page when deleting the last remaining page", () =>
+  it.effect("deletes and restores a page via Undo Toast while preserving concurrent edits to other pages", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const firstPage = requirePage(story.model.pages, 0)
+      const secondPage = requirePage(story.model.pages, 1)
+
+      story.childEmit(Sidebar, SidebarEvents.DeletedPage({ pageId: firstPage.id }))
+      story.resolve(SaveWorkspace, localSaved)
+
+      // Concurrent edit on another page during the 5.5s undo window must survive Undo.
+      story.childEmit(
+        Sidebar,
+        SidebarEvents.RenamedPage({ pageId: secondPage.id, title: "Updated Sibling" }),
+      )
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.send(AppMessage.ClickedUndoDelete())
+      story.resolve(SaveWorkspace, localSaved)
+
+      expect({
+        restored: story.model.pages.some((p) => p.id === firstPage.id),
+        activePageId: story.model.activePageId,
+        siblingTitle: story.model.pages.find((p) => p.id === secondPage.id)?.title,
+        pendingTimers: story.pending.length,
+      }).toEqual({
+        restored: true,
+        activePageId: firstPage.id,
+        siblingTitle: "Updated Sibling",
+        pendingTimers: 0,
+      })
+    }),
+  )
+
+  it.effect("spawns a blank fallback page when deleting the last remaining page", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
       const idsToDelete = story.model.pages.map((p) => p.id)
@@ -569,7 +670,7 @@ describe("AppShell page management", () => {
         activeMatches: story.model.activePageId === story.model.pages[0]?.id,
       }).toEqual({
         count: 1,
-        title: "Untitled",
+        title: "",
         activeMatches: true,
       })
       story.resolve(ScheduleUndoDismiss, AppMessage.DismissedUndoToast())
@@ -577,22 +678,201 @@ describe("AppShell page management", () => {
   )
 })
 
-describe("AppShell editor bridge and overlays", () => {
-  it.effect("syncs DocChanged events into the active page", () =>
+describe("AppShell save serialization and dirtyPageId", () => {
+  it.effect("queues overlapping saves while saveInFlight is true and dispatches follow-up with fresh version", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
+      const pageId = story.model.activePageId
+
+      story.send(AppMessage.ChangedPageTitle({ value: "Draft v1" }))
+      story.resolve(ScheduleDebouncedSave, AppMessage.FlushedDebouncedSave())
+
+      // First save is now in flight.
+      expect({
+        saveInFlight: story.model.saveInFlight,
+        pendingCount: story.pending.length,
+      }).toEqual({
+        saveInFlight: true,
+        pendingCount: 1,
+      })
+
+      // Trigger a second save while first is still in flight: must queue, NOT start overlapping SaveWorkspace.
+      story.send(AppMessage.ClickedToggleTheme())
+
+      expect({
+        saveQueued: story.model.saveQueued,
+        pendingCount: story.pending.length,
+      }).toEqual({
+        saveQueued: true,
+        pendingCount: 1,
+      })
+
+      // First save completes with version 2 -> follow-up SaveWorkspace immediately dispatches with expectedVersion 2.
+      story.resolve(
+        SaveWorkspace,
+        WorkspaceSaveOutcome.cases.Synced.make({ pageId, draftVersion: 2 }),
+      )
+
+      story.expectExact(
+        SaveWorkspace.make({
+          snapshot: WorkspaceSnapshot.make({
+            theme: "dark",
+            folders: story.model.folders,
+            pages: story.model.pages,
+            activePageId: story.model.activePageId,
+            activeView: story.model.activeView,
+            directoryLayout: story.model.directoryLayout,
+          }),
+          pageId,
+          expectedVersion: 2,
+        }),
+      )
+
+      story.resolve(
+        SaveWorkspace,
+        WorkspaceSaveOutcome.cases.Synced.make({ pageId, draftVersion: 3 }),
+      )
+
+      expect({
+        saveInFlight: story.model.saveInFlight,
+        saveQueued: story.model.saveQueued,
+        version: story.model.pageVersions.find((entry) => entry.pageId === pageId)?.version,
+      }).toEqual({
+        saveInFlight: false,
+        saveQueued: false,
+        version: 3,
+      })
+    }),
+  )
+
+  it.effect("flushes dirtyPageId with its own expectedVersion when switching pages before debounce expires", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const pageA = requirePage(story.model.pages, 0)
+      const pageB = requirePage(story.model.pages, 1)
+
+      // Bump pageA to version 4 so pageA (v4) differs from pageB (v1).
+      story.send(AppMessage.ChangedPageTitle({ value: "Saved A" }))
+      story.resolve(ScheduleDebouncedSave, AppMessage.FlushedDebouncedSave())
+      story.resolve(
+        SaveWorkspace,
+        WorkspaceSaveOutcome.cases.Synced.make({ pageId: pageA.id, draftVersion: 4 }),
+      )
+
+      // Edit pageA again (debounced) then switch immediately to pageB.
+      story.send(AppMessage.ChangedPageTitle({ value: "Unsaved A Edit" }))
+      story.childEmit(Sidebar, SidebarEvents.SelectedPage({ pageId: pageB.id }))
+
+      story.expectExact(
+        SaveWorkspace.make({
+          snapshot: WorkspaceSnapshot.make({
+            theme: story.model.theme,
+            folders: story.model.folders,
+            pages: story.model.pages,
+            activePageId: pageB.id,
+            activeView: fileView(pageB.id),
+            directoryLayout: story.model.directoryLayout,
+          }),
+          pageId: pageA.id,
+          expectedVersion: 4,
+        }),
+      )
+
+      story.resolve(
+        SaveWorkspace,
+        WorkspaceSaveOutcome.cases.Synced.make({ pageId: pageA.id, draftVersion: 5 }),
+      )
+
+      expect({
+        activePageId: story.model.activePageId,
+        dirtyPageId: story.model.dirtyPageId,
+        pageAVersion: story.model.pageVersions.find((entry) => entry.pageId === pageA.id)?.version,
+      }).toEqual({
+        activePageId: pageB.id,
+        dirtyPageId: null,
+        pageAVersion: 5,
+      })
+    }),
+  )
+
+  it.effect("dispatches queued follow-up on SaveFailed and settles to error only when nothing is queued", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+
+      story.send(AppMessage.ClickedToggleTheme())
+      story.send(AppMessage.ChangedDirectoryLayout({ layout: "grid" }))
+
+      story.resolve(
+        SaveWorkspace,
+        WorkspaceSaveOutcome.cases.SaveFailed.make({ reason: "transient" }),
+      )
+
+      expect({
+        saveInFlight: story.model.saveInFlight,
+        saveQueued: story.model.saveQueued,
+        saveStatus: story.model.saveStatus,
+      }).toEqual({
+        saveInFlight: true,
+        saveQueued: false,
+        saveStatus: "saving",
+      })
+
+      story.resolve(
+        SaveWorkspace,
+        WorkspaceSaveOutcome.cases.SaveFailed.make({ reason: "still-offline" }),
+      )
+
+      expect({
+        saveInFlight: story.model.saveInFlight,
+        saveStatus: story.model.saveStatus,
+      }).toEqual({
+        saveInFlight: false,
+        saveStatus: "error",
+      })
+    }),
+  )
+})
+
+describe("AppShell editor bridge and overlays", () => {
+  it.effect("syncs DocChanged events into the active page and ignores stale docId or Directory view events", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const activePage = requirePageById(story.model.pages, story.model.activePageId)
+      const secondPage = requirePage(story.model.pages, 1)
+
+      const staleDoc = TypespaceDoc.make({
+        type: "doc",
+        content: [{ type: "paragraph", content: [{ type: "text", text: "Stale from page-2" }] }],
+      })
+
+      // Mismatched docId must be ignored.
+      story.send(
+        AppMessage.ReceivedEditorEvent({
+          event: EditorEvent.cases.DocChanged.make({ doc: staleDoc, docId: secondPage.id }),
+        }),
+      )
+      story.send(selectionOverlayEvent(secondPage.id))
+
+      expect({
+        docUnchanged:
+          story.model.pages.find((p) => p.id === activePage.id)?.doc === activePage.doc,
+        bubble: story.model.bubble,
+      }).toEqual({
+        docUnchanged: true,
+        bubble: null,
+      })
 
       const nextDoc = TypespaceDoc.make({
         type: "doc",
         content: [
           {
             type: "heading",
-            attrs: { id: "h-top", level: 1 },
+            attrs: { level: 1 },
             content: [{ type: "text", text: "Top" }],
           },
           {
             type: "heading",
-            attrs: { id: "h-sub", level: 2 },
+            attrs: { level: 2 },
             content: [{ type: "text", text: "Sub" }],
           },
         ],
@@ -600,16 +880,23 @@ describe("AppShell editor bridge and overlays", () => {
 
       story.send(
         AppMessage.ReceivedEditorEvent({
-          event: EditorEvent.cases.DocChanged.make({
-            doc: nextDoc,
-          }),
+          event: EditorEvent.cases.DocChanged.make({ doc: nextDoc, docId: activePage.id }),
         }),
       )
 
-      expect(story.model.pages.find((p) => p.id === story.model.activePageId)?.doc).toEqual(nextDoc)
-      expect(story.model.saveStatus).toBe("idle")
+      expect(story.model.pages.find((p) => p.id === activePage.id)?.doc).toEqual(nextDoc)
       story.resolve(ScheduleDebouncedSave, AppMessage.FlushedDebouncedSave())
       story.resolve(SaveWorkspace, localSaved)
+
+      // In Directory view, DocChanged must also be ignored.
+      story.send(AppMessage.SelectedDirectory({ folderId: null }))
+      story.resolve(SaveWorkspace, localSaved)
+      story.send(
+        AppMessage.ReceivedEditorEvent({
+          event: EditorEvent.cases.DocChanged.make({ doc: staleDoc, docId: activePage.id }),
+        }),
+      )
+      expect(story.model.pages.find((p) => p.id === activePage.id)?.doc).toEqual(nextDoc)
     }),
   )
 
@@ -682,9 +969,7 @@ describe("AppShell editor bridge and overlays", () => {
   it.effect("closes the sidebar automatically on mobile viewport and page selection", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
-      const target = story.model.pages[1]
-
-      if (!target) throw new Error("Expected second seeded page")
+      const target = requirePage(story.model.pages, 1)
 
       story.send(AppMessage.ChangedViewportMode({ mobile: true }))
       expect(story.model.sidebarOpen).toBe(false)
@@ -734,7 +1019,7 @@ describe("AppShell quick search palette", () => {
 })
 
 describe("AppShell optimistic-locking conflict resolution", () => {
-  it.effect("reloads serverDoc and updates draftVersion on ResolvedConflictReload", () =>
+  it.effect("resets save state, interrupts debounce on Conflict, and converges via LoadDoc + refresh on Reload", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
       const pageId = story.model.activePageId
@@ -744,6 +1029,7 @@ describe("AppShell optimistic-locking conflict resolution", () => {
         content: [{ type: "paragraph", content: [{ type: "text", text: "From another tab" }] }],
       })
 
+      story.send(AppMessage.ChangedPageTitle({ value: "Local Draft" }))
       story.send(
         AppMessage.CompletedSave({
           outcome: WorkspaceSaveOutcome.cases.Conflict.make({
@@ -757,15 +1043,29 @@ describe("AppShell optimistic-locking conflict resolution", () => {
         }),
       )
 
-      expect(story.model.conflict?.serverVersion).toBe(3)
+      expect({
+        saveStatus: story.model.saveStatus,
+        savePending: story.model.savePending,
+        saveInFlight: story.model.saveInFlight,
+        saveQueued: story.model.saveQueued,
+        serverVersion: story.model.conflict?.serverVersion,
+      }).toEqual({
+        saveStatus: "idle",
+        savePending: false,
+        saveInFlight: false,
+        saveQueued: false,
+        serverVersion: 3,
+      })
 
       story.send(AppMessage.ResolvedConflictReload())
       story.expectExact(
         DispatchEditorAction.make({
-          action: EditorAction.cases.LoadDoc.make({ doc: serverDoc }),
+          action: EditorAction.cases.LoadDoc.make({ doc: serverDoc, docId: pageId }),
         }),
+        LoadWorkspace.make(),
       )
       story.resolve(DispatchEditorAction, Component.noop)
+      story.resolve(LoadWorkspace, emptyLoadedWorkspace)
 
       expect({
         conflict: story.model.conflict,
@@ -818,7 +1118,47 @@ describe("AppShell optimistic-locking conflict resolution", () => {
     }),
   )
 
-  it.effect("marks saveStatus as error on SaveFailed and retries when Header emits RetriedSave", () =>
+  it.effect("keeps conflict on Page A when Page B syncs, and clears conflict when Page A is deleted", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const pageA = requirePage(story.model.pages, 0)
+      const pageB = requirePage(story.model.pages, 1)
+
+      const serverDoc = TypespaceDoc.make({
+        type: "doc",
+        content: [{ type: "paragraph", content: [{ type: "text", text: "Server A" }] }],
+      })
+
+      story.send(
+        AppMessage.CompletedSave({
+          outcome: WorkspaceSaveOutcome.cases.Conflict.make({
+            conflict: VersionConflictInfo.make({
+              pageId: pageA.id,
+              expectedVersion: 1,
+              serverVersion: 3,
+              serverDoc,
+            }),
+          }),
+        }),
+      )
+
+      // Syncing pageB must NOT clear pageA's conflict.
+      story.send(
+        AppMessage.CompletedSave({
+          outcome: WorkspaceSaveOutcome.cases.Synced.make({ pageId: pageB.id, draftVersion: 2 }),
+        }),
+      )
+      expect(story.model.conflict?.pageId).toBe(pageA.id)
+
+      // Deleting pageA clears its conflict so SSE isn't frozen forever.
+      story.childEmit(Sidebar, SidebarEvents.DeletedPage({ pageId: pageA.id }))
+      story.resolve(SaveWorkspace, localSaved)
+      story.resolve(ScheduleUndoDismiss, AppMessage.DismissedUndoToast())
+      expect(story.model.conflict).toBeNull()
+    }),
+  )
+
+  it.effect("marks saveStatus as error on SaveFailed and retries on RequestedSaveNow", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
       const pageId = story.model.activePageId
@@ -865,13 +1205,49 @@ describe("AppShell live remote events and connection status", () => {
     }),
   })
 
+  it.effect("queues early SSE RemoteChange before initial LoadWorkspace hydrates and drains it after hydration", () =>
+    Effect.gen(function* () {
+      const story = yield* Story.make(AppShell, {})
+
+      // RemoteChange arrives BEFORE initial LoadWorkspace resolves -> must NOT interrupt LoadWorkspace.
+      story.subscription(
+        "Typespace.WorkspaceEvents",
+        AppMessage.ReceivedWorkspaceEvent({ event: remoteChangePayload }),
+      )
+
+      expect({
+        hydrated: story.model.hydrated,
+        pendingRemoteRefresh: story.model.pendingRemoteRefresh,
+        interrupted: story.interrupted.length,
+      }).toEqual({
+        hydrated: false,
+        pendingRemoteRefresh: true,
+        interrupted: 0,
+      })
+
+      // Initial LoadWorkspace resolves -> hydrates and immediately dispatches follow-up refresh.
+      story.resolve(LoadWorkspace, emptyLoadedWorkspace)
+
+      expect({
+        hydrated: story.model.hydrated,
+        pendingRemoteRefresh: story.model.pendingRemoteRefresh,
+        pendingLoads: story.pending.length,
+      }).toEqual({
+        hydrated: true,
+        pendingRemoteRefresh: false,
+        pendingLoads: 1,
+      })
+
+      story.resolve(LoadWorkspace, emptyLoadedWorkspace)
+    }),
+  )
+
   it.effect("refreshes workspace on RemoteChange when idle and only loads editor doc if active page doc changed", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
-      const activePage = story.model.pages.find((p) => p.id === story.model.activePageId)!
-      const secondPage = story.model.pages[1]!
+      const activePage = requirePageById(story.model.pages, story.model.activePageId)
+      const secondPage = requirePage(story.model.pages, 1)
 
-      // 1. Remote edit on a non-active page -> updates list without dispatching LoadDoc
       const updatedSecondPage = Page.make({ ...secondPage, title: "Updated Remotely" })
 
       story.subscription(
@@ -899,7 +1275,6 @@ describe("AppShell live remote events and connection status", () => {
         theme: "light",
       })
 
-      // 2. Remote edit on the active page's doc -> updates doc and dispatches LoadDoc
       const remoteDoc = TypespaceDoc.make({
         type: "doc",
         content: [{ type: "paragraph", content: [{ type: "text", text: "Edited on desktop" }] }],
@@ -907,6 +1282,7 @@ describe("AppShell live remote events and connection status", () => {
 
       const updatedActivePage = Page.make({ ...activePage, doc: remoteDoc })
 
+      story.send(selectionOverlayEvent(activePage.id))
       story.subscription(
         "Typespace.WorkspaceEvents",
         AppMessage.ReceivedWorkspaceEvent({ event: remoteChangePayload }),
@@ -923,7 +1299,7 @@ describe("AppShell live remote events and connection status", () => {
 
       story.expectExact(
         DispatchEditorAction.make({
-          action: EditorAction.cases.LoadDoc.make({ doc: remoteDoc }),
+          action: EditorAction.cases.LoadDoc.make({ doc: remoteDoc, docId: activePage.id }),
         }),
       )
       story.resolve(DispatchEditorAction, Component.noop)
@@ -931,9 +1307,11 @@ describe("AppShell live remote events and connection status", () => {
       expect({
         doc: story.model.pages.find((p) => p.id === activePage.id)?.doc,
         version: story.model.pageVersions.find((v) => v.pageId === activePage.id)?.version,
+        bubble: story.model.bubble,
       }).toEqual({
         doc: remoteDoc,
         version: 3,
+        bubble: null,
       })
     }),
   )
@@ -942,7 +1320,7 @@ describe("AppShell live remote events and connection status", () => {
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
       const activeId = story.model.activePageId
-      const otherPage = story.model.pages[1]!
+      const otherPage = requirePage(story.model.pages, 1)
 
       story.send(AppMessage.ChangedPageTitle({ value: "Typing In Progress" }))
       story.subscription(
@@ -986,10 +1364,77 @@ describe("AppShell live remote events and connection status", () => {
     }),
   )
 
+  it.effect("defers an in-flight remote refresh without overwriting local edits until save completes", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const activePage = requirePageById(story.model.pages, story.model.activePageId)
+      const secondPage = requirePage(story.model.pages, 1)
+
+      story.subscription(
+        "Typespace.WorkspaceEvents",
+        AppMessage.ReceivedWorkspaceEvent({ event: remoteChangePayload }),
+      )
+
+      // User starts editing before LoadWorkspace returns.
+      story.send(AppMessage.ChangedPageTitle({ value: "Local Typing" }))
+
+      const remoteActive = Page.make({ ...activePage, title: "Remote Overwrite" })
+      const remoteSecond = Page.make({ ...secondPage, title: "Sibling Updated" })
+
+      story.resolve(
+        LoadWorkspace,
+        makeRemoteLoadResult({
+          folders: story.model.folders,
+          pages: story.model.pages.map((p) => {
+            if (p.id === activePage.id) return remoteActive
+
+            if (p.id === secondPage.id) return remoteSecond
+
+            return p
+          }),
+          activePageId: activePage.id,
+          versions: [
+            { pageId: activePage.id, version: 5 },
+            { pageId: secondPage.id, version: 2 },
+          ],
+        }),
+      )
+
+      expect({
+        activeTitle: story.model.pages.find((p) => p.id === activePage.id)?.title,
+        secondTitle: story.model.pages.find((p) => p.id === secondPage.id)?.title,
+        pendingRemoteRefresh: story.model.pendingRemoteRefresh,
+      }).toEqual({
+        activeTitle: "Local Typing",
+        secondTitle: secondPage.title,
+        pendingRemoteRefresh: true,
+      })
+
+      story.resolve(ScheduleDebouncedSave, AppMessage.FlushedDebouncedSave())
+      story.resolve(SaveWorkspace, localSaved)
+      story.resolve(
+        LoadWorkspace,
+        makeRemoteLoadResult({
+          folders: story.model.folders,
+          pages: story.model.pages.map((p) => (p.id === secondPage.id ? remoteSecond : p)),
+          activePageId: activePage.id,
+          versions: [{ pageId: secondPage.id, version: 2 }],
+        }),
+      )
+
+      expect({
+        secondTitle: story.model.pages.find((p) => p.id === secondPage.id)?.title,
+        pendingRemoteRefresh: story.model.pendingRemoteRefresh,
+      }).toEqual({
+        secondTitle: "Sibling Updated",
+        pendingRemoteRefresh: false,
+      })
+    }),
+  )
+
   it.effect("tracks connection status transitions and refreshes after recovering from disconnect", () =>
     Effect.gen(function* () {
       const story = yield* makeBootedStory()
-
       const initialStatus = story.model.connectionStatus
 
       story.subscription(
@@ -1029,60 +1474,6 @@ describe("AppShell live remote events and connection status", () => {
         afterOffline: "offline",
         afterRecover: "connected",
       })
-    }),
-  )
-
-  it.effect("preserves in-progress local edits if user starts typing while a remote refresh is in flight", () =>
-    Effect.gen(function* () {
-      const story = yield* makeBootedStory()
-      const activePage = story.model.pages.find((p) => p.id === story.model.activePageId)!
-      const secondPage = story.model.pages[1]!
-
-      story.subscription(
-        "Typespace.WorkspaceEvents",
-        AppMessage.ReceivedWorkspaceEvent({ event: remoteChangePayload }),
-      )
-
-      // User starts typing before LoadWorkspace returns
-      story.send(AppMessage.ChangedPageTitle({ value: "Local Typing" }))
-
-      const remoteActive = Page.make({ ...activePage, title: "Remote Overwrite" })
-      const remoteSecond = Page.make({ ...secondPage, title: "Sibling Updated" })
-
-      story.resolve(
-        LoadWorkspace,
-        makeRemoteLoadResult({
-          folders: story.model.folders,
-          pages: story.model.pages.map((p) => {
-            if (p.id === activePage.id) return remoteActive
-
-            if (p.id === secondPage.id) return remoteSecond
-
-            return p
-          }),
-          activePageId: activePage.id,
-          versions: [
-            { pageId: activePage.id, version: 5 },
-            { pageId: secondPage.id, version: 2 },
-          ],
-        }),
-      )
-
-      expect({
-        activeTitle: story.model.pages.find((p) => p.id === activePage.id)?.title,
-        activeVersion: story.model.pageVersions.find((v) => v.pageId === activePage.id)?.version,
-        secondTitle: story.model.pages.find((p) => p.id === secondPage.id)?.title,
-        pendingRemoteRefresh: story.model.pendingRemoteRefresh,
-      }).toEqual({
-        activeTitle: "Local Typing",
-        activeVersion: 1,
-        secondTitle: "Sibling Updated",
-        pendingRemoteRefresh: true,
-      })
-
-      story.resolve(ScheduleDebouncedSave, AppMessage.FlushedDebouncedSave())
-      story.resolve(SaveWorkspace, localSaved)
-      story.resolve(LoadWorkspace, emptyLoadedWorkspace)
     }),
   )
 })
@@ -1131,7 +1522,7 @@ describe("AppShell HtmlPlay integration", () => {
               content: [
                 {
                   type: "heading",
-                  attrs: { id: "h-saved", level: 1 },
+                  attrs: { level: 1 },
                   content: [{ type: "text", text: "Section One" }],
                 },
               ],

@@ -1,22 +1,63 @@
-import { Effect, Layer, Schedule } from "effect"
-import { HttpRouter } from "effect/http"
-import { sqliteDbLayer } from "./db/client.ts"
+import { Config, Effect, Layer, Option, Redacted, Schedule } from "effect"
+import { FindMyWay, HttpRouter } from "effect/http"
+import { isMemoryFilename, sqliteDbLayer } from "./db/client.ts"
 import { sqliteMediaServiceLayer } from "./features/media/media-service.ts"
 import { WorkspaceEventsLayer } from "./features/workspaces/events-service.ts"
 import { createTypespaceHttpRoutes } from "./http/router.ts"
 import { DrizzleServerRepoLayer } from "./repos/drizzle-server-repo.ts"
 import { MediaService } from "./services.ts"
 
-const parsedPort = Number(Bun.env.PORT ?? "3001")
-const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3001
-const hostname = Bun.env.HOST?.trim() || "127.0.0.1"
 const MAX_REQUEST_BODY_BYTES = 12 * 1024 * 1024
-const databasePath = Bun.env.DATABASE_PATH ?? Bun.env.DATABASE_URL
-const mediaDir = Bun.env.MEDIA_DIR ?? "data/media"
-const apiToken = Bun.env.API_TOKEN?.trim()
-const staticDir = Bun.env.STATIC_DIR?.trim()
 
-const allowedOrigins = parseAllowedOrigins(Bun.env.CORS_ORIGINS, port)
+interface ServerRuntimeConfig {
+  readonly port: number
+  readonly hostname: string
+  readonly databasePath: string
+  readonly mediaDir: string | undefined
+  readonly apiToken: string | undefined
+  readonly staticDir: string | undefined
+  readonly allowedOrigins: ReadonlyArray<string>
+}
+
+const serverRuntimeConfig: Config.Config<ServerRuntimeConfig> = Config.all({
+  port: Config.Port("PORT").pipe(Config.withDefault(3001)),
+  hostname: optionalTrimmedString("HOST"),
+  databasePath: optionalTrimmedString("DATABASE_PATH"),
+  databaseUrl: optionalTrimmedString("DATABASE_URL"),
+  mediaDir: optionalTrimmedString("MEDIA_DIR"),
+  apiToken: Config.option(Config.Redacted("API_TOKEN")),
+  staticDir: optionalTrimmedString("STATIC_DIR"),
+  corsOrigins: optionalTrimmedString("CORS_ORIGINS"),
+}).pipe(
+  Config.map((raw) => {
+    const resolvedDatabasePath = Option.getOrElse(
+      Option.orElse(raw.databasePath, () => raw.databaseUrl),
+      () => ":memory:",
+    )
+
+    const resolvedMediaDir = isMemoryFilename(resolvedDatabasePath)
+      ? undefined
+      : Option.getOrElse(raw.mediaDir, () => "data/media")
+
+    const resolvedApiToken = Option.getOrUndefined(
+      Option.flatMap(raw.apiToken, (secret) => {
+        const trimmed = Redacted.value(secret).trim()
+
+        return trimmed.length > 0 ? Option.some(trimmed) : Option.none()
+      }),
+    )
+
+    return {
+      port: raw.port,
+      hostname: Option.getOrElse(raw.hostname, () => "127.0.0.1"),
+      databasePath: resolvedDatabasePath,
+      mediaDir: resolvedMediaDir,
+      apiToken: resolvedApiToken,
+      staticDir: Option.getOrUndefined(raw.staticDir),
+      allowedOrigins: parseAllowedOrigins(Option.getOrUndefined(raw.corsOrigins), raw.port),
+    }
+  }),
+)
 
 // Background job scoped to the server lifecycle: starts on boot and stops automatically on `webApp.dispose()`.
 const orphanCleanupLayer = Layer.effectDiscard(
@@ -36,32 +77,45 @@ const orphanCleanupLayer = Layer.effectDiscard(
   }),
 )
 
-function buildServerLayer() {
-  const hasDatabasePath = databasePath !== undefined && databasePath.length > 0
-  const dbLayer = sqliteDbLayer(hasDatabasePath ? databasePath : ":memory:")
+function buildServerLayer(config: ServerRuntimeConfig) {
+  const dbLayer = sqliteDbLayer(config.databasePath)
 
   const persistenceLayer = Layer.mergeAll(
     DrizzleServerRepoLayer,
-    sqliteMediaServiceLayer(hasDatabasePath ? mediaDir : undefined),
+    sqliteMediaServiceLayer(config.mediaDir),
     WorkspaceEventsLayer,
   ).pipe(Layer.provide(dbLayer))
 
   return Layer.mergeAll(
     createTypespaceHttpRoutes({
-      allowedOrigins,
-      apiToken,
-      staticDir,
+      allowedOrigins: config.allowedOrigins,
+      apiToken: config.apiToken,
+      staticDir: config.staticDir,
     }),
     orphanCleanupLayer,
   ).pipe(Layer.provide(persistenceLayer))
 }
 
+function optionalTrimmedString(name: string): Config.Config<Option.Option<string>> {
+  return Config.option(Config.String(name)).pipe(
+    Config.map((value) =>
+      Option.flatMap(value, (raw) => {
+        const trimmed = raw.trim()
+
+        return trimmed.length > 0 ? Option.some(trimmed) : Option.none()
+      }),
+    ),
+  )
+}
+
 function parseAllowedOrigins(raw: string | undefined, activePort: number): ReadonlyArray<string> {
-  if (raw && raw.trim().length > 0) {
-    return raw
+  if (raw !== undefined) {
+    const parsed = raw
       .split(",")
       .map((entry) => entry.trim())
       .filter((entry) => entry.length > 0)
+
+    if (parsed.length > 0) return parsed
   }
 
   return [
@@ -72,23 +126,47 @@ function parseAllowedOrigins(raw: string | undefined, activePort: number): Reado
   ]
 }
 
-// Compiles the full Effect Layer graph into a standard Web Fetch handler for `Bun.serve`.
-const webApp = HttpRouter.toWebHandler(buildServerLayer())
+async function startServer() {
+  const config = await Effect.runPromise(serverRuntimeConfig)
 
-const server = Bun.serve({
-  hostname,
-  port,
-  maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
-  // Disable Bun's 10s idle timeout so long-lived SSE connections stay open between keepalives.
-  idleTimeout: 0,
-  fetch: (request) => webApp.handler(request),
-})
+  // Compiles the full Effect Layer graph into a standard Web Fetch handler for `Bun.serve`.
+  const webApp = HttpRouter.toWebHandler(buildServerLayer(config), {
+    routerConfig: FindMyWay.strictConfig,
+  })
 
-const shutdown = () => {
-  void server.stop()
-  void webApp.dispose()
+  await webApp.ready()
+
+  const server = await Effect.runPromise(
+    Effect.try(() =>
+      Bun.serve({
+        hostname: config.hostname,
+        port: config.port,
+        maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
+        // Disable Bun's 10s idle timeout so long-lived SSE connections stay open between keepalives.
+        idleTimeout: 0,
+        fetch: (request) => webApp.handler(request),
+      }),
+    ).pipe(Effect.tapError(() => Effect.promise(() => webApp.dispose()))),
+  )
+
+  const shutdownOnce = Effect.runSync(
+    Effect.cached(
+      Effect.promise(async () => {
+        await server.stop(true)
+        await webApp.dispose()
+      }),
+    ),
+  )
+
+  const shutdown = () => {
+    void Effect.runPromise(shutdownOnce)
+  }
+
+  process.once("SIGINT", shutdown)
+  process.once("SIGTERM", shutdown)
 }
 
-process.on("SIGINT", shutdown)
-
-process.on("SIGTERM", shutdown)
+void startServer().catch((err) => {
+  console.error("Typespace server failed to start:", err)
+  process.exitCode = 1
+})

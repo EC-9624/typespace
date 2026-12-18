@@ -3,18 +3,10 @@ import { Effect, Layer, Option, Schema } from "effect"
 import { BrowserHost } from "effect/ui/html"
 import { defaultWorkspaceId } from "../shared/domain/document.ts"
 import { editorEngineBrowserLayer } from "./editor/engine-browser.ts"
-import {
-  TypespaceApiClientLayer,
-  clientId,
-  typespaceHttpClientLayer,
-} from "./services/api-client.ts"
 import { LocalStorageWorkspaceLayer } from "./services/local-storage-workspace.ts"
-import { httpMediaClientLayer, localMediaClientLayer } from "./services/media-client.ts"
-import {
-  httpWorkspaceEventsLayer,
-  noopWorkspaceEventsLayer,
-} from "./services/workspace-events.ts"
-import { httpWorkspaceSyncLayer, localWorkspaceSyncLayer } from "./services/workspace-sync.ts"
+import { localMediaClientLayer } from "./services/media-client.ts"
+import { noopWorkspaceEventsLayer } from "./services/workspace-events.ts"
+import { localWorkspaceSyncLayer } from "./services/workspace-sync.ts"
 import { DispatchEditorAction } from "./ui/mount/editor-mount.ts"
 import { LoadWorkspace, SaveWorkspace } from "./ui/shell/app-model.ts"
 import { AppShell } from "./ui/shell/app-shell.ts"
@@ -31,25 +23,47 @@ function buildBackendLayers() {
     )
   }
 
-  const decodedToken = Schema.decodeUnknownOption(Schema.NonEmptyString)(
-    import.meta.env.VITE_API_TOKEN,
+  return Layer.unwrap(
+    Effect.promise(async () => {
+      const apiClientPromise = import("./services/api-client.ts")
+      const mediaClientPromise = import("./services/media-client.ts")
+      const workspaceEventsPromise = import("./services/workspace-events.ts")
+      const workspaceSyncPromise = import("./services/workspace-sync.ts")
+
+      const apiClient = await apiClientPromise
+      const mediaClient = await mediaClientPromise
+      const workspaceEvents = await workspaceEventsPromise
+      const workspaceSync = await workspaceSyncPromise
+
+      // VITE_API_TOKEN is for local development only — never embed shared bearer secrets
+      // in unauthenticated production static bundles.
+      const decodedToken = Schema.decodeUnknownOption(Schema.NonEmptyString)(
+        import.meta.env.VITE_API_TOKEN,
+      )
+
+      const apiToken = Option.isSome(decodedToken) ? decodedToken.value.trim() : undefined
+
+      const httpClientLayer = apiClient.typespaceHttpClientLayer(window.location.origin, {
+        clientId: apiClient.clientId,
+        apiToken,
+      })
+
+      // `provideMerge` keeps HttpClient exposed alongside TypespaceApiClient for media upload & SSE.
+      const apiClientLayer = apiClient.TypespaceApiClientLayer.pipe(
+        Layer.provideMerge(httpClientLayer),
+      )
+
+      return Layer.mergeAll(
+        mediaClient.httpMediaClientLayer(defaultWorkspaceId),
+        workspaceSync
+          .httpWorkspaceSyncLayer(defaultWorkspaceId)
+          .pipe(Layer.provide(LocalStorageWorkspaceLayer)),
+        workspaceEvents.httpWorkspaceEventsLayer(defaultWorkspaceId, {
+          clientId: apiClient.clientId,
+        }),
+      ).pipe(Layer.provide(apiClientLayer))
+    }),
   )
-
-  const apiToken = Option.isSome(decodedToken) ? decodedToken.value.trim() : undefined
-
-  const httpClientLayer = typespaceHttpClientLayer(window.location.origin, {
-    clientId,
-    apiToken,
-  })
-
-  // `provideMerge` keeps HttpClient exposed alongside TypespaceApiClient for media upload & SSE.
-  const apiClientLayer = TypespaceApiClientLayer.pipe(Layer.provideMerge(httpClientLayer))
-
-  return Layer.mergeAll(
-    httpMediaClientLayer(defaultWorkspaceId),
-    httpWorkspaceSyncLayer(defaultWorkspaceId).pipe(Layer.provide(LocalStorageWorkspaceLayer)),
-    httpWorkspaceEventsLayer(defaultWorkspaceId, { clientId }),
-  ).pipe(Layer.provide(apiClientLayer))
 }
 
 // `provideMerge` keeps EditorEngineService & WorkspaceEventsClient exposed for AppShell mounts/subscriptions.

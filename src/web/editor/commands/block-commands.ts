@@ -12,7 +12,7 @@ import {
 
 import { type BlockKind, getBlockDescriptor } from "../../../shared/domain/blocks.ts"
 
-import { findActiveTopLevelBlock } from "../plugins.ts"
+import { isSafeImageUrl } from "../../../shared/domain/url.ts"
 
 import { proseMirrorSchema } from "../schema.ts"
 
@@ -27,6 +27,13 @@ export interface SlashQueryRange {
   readonly from: number
   readonly to: number
   readonly blockIndex: number
+}
+
+export interface ActiveTopLevelBlockInfo {
+  readonly index: number
+  readonly pos: number
+  readonly kind: BlockKind
+  readonly blockCount: number
 }
 
 interface BlockSpecTarget {
@@ -56,7 +63,7 @@ export function detectSlashQueryRange(state: EditorState): SlashQueryRange | nul
 
   if ($cursor === null || $cursor.parent.type.spec.code) return null
 
-  const textBefore = $cursor.parent.textBetween(0, $cursor.parentOffset, undefined, "\ufffc")
+  const textBefore = $cursor.parent.textBetween(0, $cursor.parentOffset, undefined, "\n")
   const match = SLASH_TRIGGER_PATTERN.exec(textBefore)
   const token = match?.[1]
 
@@ -157,15 +164,33 @@ export function applySlashItem(
   const tr = state.tr
 
   if (slashRange !== null) {
-    if (slashRange.from < 0 || slashRange.to > state.doc.content.size || slashRange.from > slashRange.to) {
+    if (
+      !Number.isInteger(slashRange.from) ||
+      !Number.isInteger(slashRange.to) ||
+      slashRange.from < 0 ||
+      slashRange.to > state.doc.content.size ||
+      slashRange.from > slashRange.to
+    ) {
+      return null
+    }
+
+    const $from = state.doc.resolve(slashRange.from)
+    const $to = state.doc.resolve(slashRange.to)
+
+    if ($from.depth < 1 || !$from.sameParent($to)) {
       return null
     }
 
     tr.delete(slashRange.from, slashRange.to)
   }
 
-  const $pos = tr.selection.$from
-  const blockIndex = $pos.depth > 0 ? $pos.index(0) : 0
+  const blockIndex =
+    slashRange !== null
+      ? tr.doc.resolve(slashRange.from).index(0)
+      : (findActiveTopLevelBlock(tr)?.index ?? null)
+
+  if (blockIndex === null) return null
+
   const entry = topLevelBlockAt(tr.doc, blockIndex)
 
   if (!entry) return null
@@ -184,8 +209,9 @@ export function applySlashItem(
 
   if (!created) return null
 
-  const isLastBlock = blockIndex === tr.doc.childCount - 1
-  const trailing = isLastBlock ? proseMirrorSchema.nodes.paragraph.createAndFill() : null
+  const nextNode = tr.doc.maybeChild(blockIndex + 1)
+  const needsTrailing = nextNode === null || !nextNode.isTextblock
+  const trailing = needsTrailing ? proseMirrorSchema.nodes.paragraph.createAndFill() : null
   const replacementNodes = trailing !== null ? [created, trailing] : [created]
   const replaceEmpty = entry.node.isTextblock && entry.node.content.size === 0
   const targetPos = replaceEmpty ? entry.pos : entry.pos + entry.node.nodeSize
@@ -351,9 +377,58 @@ export function topLevelBlockAt(
 
   if (!target) return null
 
-  const pos = children.slice(0, blockIndex).reduce((acc, child) => acc + child.nodeSize, 0)
+  const pos = children.reduce(
+    (acc, child, idx) => (idx < blockIndex ? acc + child.nodeSize : acc),
+    0,
+  )
 
   return { node: target, pos }
+}
+
+export function findActiveTopLevelBlock(
+  state: Pick<EditorState, "doc" | "selection">,
+  overrideIndex?: number | null,
+): ActiveTopLevelBlockInfo | null {
+  if (state.doc.childCount === 0) return null
+
+  if (overrideIndex !== undefined && overrideIndex !== null) {
+    const hovered = topLevelBlockAt(state.doc, overrideIndex)
+
+    if (hovered !== null) {
+      return {
+        index: overrideIndex,
+        pos: hovered.pos,
+        kind: blockKindFromNode(hovered.node),
+        blockCount: state.doc.childCount,
+      }
+    }
+  }
+
+  const $from = state.selection.$from
+
+  if ($from.depth >= 1) {
+    const index = $from.index(0)
+    const node = state.doc.child(index)
+
+    return {
+      index,
+      pos: $from.before(1),
+      kind: blockKindFromNode(node),
+      blockCount: state.doc.childCount,
+    }
+  }
+
+  const clampedPos = Math.min(state.selection.from, Math.max(0, state.doc.content.size - 1))
+  const found = state.doc.childAfter(clampedPos)
+
+  if (!found.node) return null
+
+  return {
+    index: found.index,
+    pos: found.offset,
+    kind: blockKindFromNode(found.node),
+    blockCount: state.doc.childCount,
+  }
 }
 
 function selectBlockNode(doc: Node, pos: number, node: Node): Selection {
@@ -367,6 +442,20 @@ function convertBlockInTr(
 ): boolean {
   if (spec.type.isTextblock && entry.node.isTextblock) {
     if (entry.node.hasMarkup(spec.type, spec.attrs)) return false
+
+    if (spec.type.name === "code_block" && entry.node.type.name !== "code_block") {
+      const text = entry.node.textBetween(0, entry.node.content.size, "\n", "\n")
+
+      const codeNode = spec.type.create(
+        spec.attrs,
+        text.length > 0 ? proseMirrorSchema.text(text) : undefined,
+      )
+
+      tr.replaceWith(entry.pos, entry.pos + entry.node.nodeSize, codeNode)
+      tr.setSelection(TextSelection.create(tr.doc, entry.pos + 1 + text.length))
+
+      return true
+    }
 
     tr.setBlockType(entry.pos + 1, entry.pos + entry.node.nodeSize - 1, spec.type, spec.attrs)
 
@@ -409,7 +498,9 @@ function resolveBlockSpec(
   }
 
   if (kind === "image_block" && src !== undefined) {
-    return { type, attrs: { ...baseAttrs, src } }
+    const safeSrc = isSafeImageUrl(src) ? src.trim() : ""
+
+    return { type, attrs: { ...baseAttrs, src: safeSrc } }
   }
 
   return { type, attrs: baseAttrs }
@@ -420,8 +511,9 @@ function topLevelIndicesInRange(doc: Node, from: number, to: number): ReadonlyAr
 
   doc.forEach((node, offset, index) => {
     const end = offset + node.nodeSize
+    const overlaps = from === to ? end > from && offset <= to : end > from && offset < to
 
-    if (end > from && offset <= to) {
+    if (overlaps) {
       indices.push(index)
     }
   })

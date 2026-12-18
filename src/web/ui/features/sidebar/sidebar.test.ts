@@ -66,12 +66,14 @@ function makeSidebarScene(options?: {
   readonly folders?: ReadonlyArray<Folder>
   readonly pages?: ReadonlyArray<Page>
   readonly activeView?: WorkspaceView
+  readonly dismissMenus?: boolean
 }) {
   return HtmlScene.make(Sidebar, {
     theme: options?.theme ?? "dark",
     folders: [...(options?.folders ?? [testFolder, emptyFolder])],
     pages: [...(options?.pages ?? [testPage])],
     activeView: options?.activeView ?? fileView(testPage.id),
+    ...(options?.dismissMenus !== undefined && { dismissMenus: options.dismissMenus }),
   })
 }
 
@@ -107,9 +109,16 @@ describe("Sidebar", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("creates a root folder with a unique UUID in inline rename mode and emits CreatedFolder + RenamedFolder", () =>
+  it.effect("creates a root folder with a deduplicated name in inline rename mode and commits RenamedFolder", () =>
     Effect.gen(function* () {
-      const scene = yield* makeSidebarScene()
+      const folderOne = Folder.make({
+        id: FolderId.make("fld-existing-1"),
+        parentId: null,
+        name: "Folder 1",
+        isOpen: true,
+      })
+
+      const scene = yield* makeSidebarScene({ folders: [folderOne, emptyFolder] })
 
       scene.click(HtmlLocator.role("button", { name: "New folder" }))
 
@@ -125,14 +134,14 @@ describe("Sidebar", () => {
         parentId: createdEvent.parentId,
       }).toEqual({
         startsWithFld: true,
-        name: "Folder 3",
+        name: "Folder 2",
         parentId: null,
       })
 
       const createdFolder = Folder.make({
         id: createdEvent.id,
         parentId: null,
-        name: "Folder 3",
+        name: "Folder 2",
         isOpen: true,
       })
 
@@ -140,13 +149,13 @@ describe("Sidebar", () => {
         .emitted(createdEvent)
         .props({
           theme: "dark",
-          folders: [testFolder, emptyFolder, createdFolder],
+          folders: [folderOne, emptyFolder, createdFolder],
           pages: [testPage],
           activeView: fileView(testPage.id),
         })
         .expectMount(MountAutoFocus({ selectText: true }))
-        .type(HtmlLocator.label("Rename Folder 3"), "Research Notes")
-        .keydown(HtmlLocator.label("Rename Folder 3"), "Enter")
+        .type(HtmlLocator.label("Rename Folder 2"), "Research Notes")
+        .keydown(HtmlLocator.label("Rename Folder 2"), "Enter")
         .emitted(
           SidebarEvents.RenamedFolder({
             folderId: createdEvent.id,
@@ -156,7 +165,7 @@ describe("Sidebar", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("supports New subfolder, filtered Move to, and Delete inside folder actions menu", () =>
+  it.effect("filters descendant targets in folder Move to and ignores same-parent Move to", () =>
     Effect.gen(function* () {
       const scene = yield* makeSidebarScene({
         folders: [testFolder, nestedFolder, emptyFolder],
@@ -167,13 +176,40 @@ describe("Sidebar", () => {
         .expectMount(MountMenuFocus({}))
         .expect(HtmlLocator.role("menuitemradio", { name: nestedFolder.name }))
         .toBeAbsent()
-        .expect(HtmlLocator.role("menuitemradio", { name: "Workspace (Root)" }))
-        .toExist()
+        .click(HtmlLocator.role("menuitemradio", { name: "Workspace (Root)" }))
+        .expect(HtmlLocator.role("menu", { name: `Actions for ${testFolder.name}` }))
+        .toBeAbsent()
+
+      expect(scene.current.emitted).toEqual([])
+
+      scene
+        .click(HtmlLocator.role("button", { name: `Folder actions for ${testFolder.name}` }))
+        .expectMount(MountMenuFocus({}))
         .click(HtmlLocator.role("menuitemradio", { name: emptyFolder.name }))
         .emitted(
           SidebarEvents.MovedFolderToParent({
             folderId: testFolder.id,
             parentId: emptyFolder.id,
+          }),
+        )
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("creates subfolders, reorders sibling folders via Move up/down, and deletes folders from menu", () =>
+    Effect.gen(function* () {
+      const scene = yield* makeSidebarScene({
+        folders: [testFolder, nestedFolder, emptyFolder],
+      })
+
+      scene
+        .click(HtmlLocator.role("button", { name: `Folder actions for ${emptyFolder.name}` }))
+        .expectMount(MountMenuFocus({}))
+        .click(HtmlLocator.role("menuitem", { name: "Move up" }))
+        .emitted(
+          SidebarEvents.ReorderedFolder({
+            folderId: emptyFolder.id,
+            targetFolderId: testFolder.id,
+            position: "before",
           }),
         )
         .click(HtmlLocator.role("button", { name: `Folder actions for ${testFolder.name}` }))
@@ -197,7 +233,7 @@ describe("Sidebar", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("dispatches page creation and search palette from the sidebar header", () =>
+  it.effect("dispatches page creation, search palette, and theme toggle", () =>
     Effect.gen(function* () {
       const scene = yield* makeSidebarScene()
 
@@ -206,10 +242,12 @@ describe("Sidebar", () => {
         .emitted(SidebarEvents.CreatedPage({ folderId: null }))
         .click(HtmlLocator.role("button", { name: "Search pages" }))
         .emitted(SidebarEvents.OpenedSearch())
+        .click(HtmlLocator.role("button", { name: "Switch to light mode" }))
+        .emitted(SidebarEvents.ToggledTheme())
     }).pipe(Effect.scoped),
   )
 
-  it.effect("opens page menu locally and emits DuplicatedPage and MovedPageToFolder", () =>
+  it.effect("duplicates and moves pages from context menu while ignoring same-folder Move to", () =>
     Effect.gen(function* () {
       const scene = yield* makeSidebarScene()
 
@@ -218,8 +256,15 @@ describe("Sidebar", () => {
         .expectMount(MountMenuFocus({}))
         .click(HtmlLocator.role("menuitem", { name: "Duplicate" }))
         .emitted(SidebarEvents.DuplicatedPage({ pageId: testPage.id }))
+        .click(HtmlLocator.role("button", { name: `Page actions for ${testPage.title}` }))
+        .expectMount(MountMenuFocus({}))
+        .click(HtmlLocator.role("menuitemradio", { name: testFolder.name }))
         .expect(HtmlLocator.role("menu", { name: `Actions for ${testPage.title}` }))
         .toBeAbsent()
+
+      expect(scene.current.emitted).toEqual([])
+
+      scene
         .click(HtmlLocator.role("button", { name: `Page actions for ${testPage.title}` }))
         .expectMount(MountMenuFocus({}))
         .click(HtmlLocator.role("menuitemradio", { name: emptyFolder.name }))
@@ -227,23 +272,26 @@ describe("Sidebar", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("commits or cancels inline page renaming via Enter and Escape", () =>
+  it.effect("commits inline page renaming via Enter and reverts on Escape or empty input", () =>
     Effect.gen(function* () {
       const scene = yield* makeSidebarScene()
+      const input = HtmlLocator.label(`Rename ${testPage.title}`)
 
       scene
         .click(HtmlLocator.role("button", { name: `Page actions for ${testPage.title}` }))
         .expectMount(MountMenuFocus({}))
         .click(HtmlLocator.role("menuitem", { name: "Rename" }))
         .expectMount(MountAutoFocus({ selectText: true }))
+        .expect(input)
+        .toHaveAttribute("placeholder", "Untitled")
+        .type(input, "   ")
+        .keydown(input, "Enter")
+        .expect(input)
+        .toBeAbsent()
 
-      const input = HtmlLocator.label(`Rename ${testPage.title}`)
+      expect(scene.current.emitted).toEqual([])
 
       scene
-        .type(input, "Discarded")
-        .keydown(input, "Escape")
-        .expect(HtmlLocator.label(`Rename ${testPage.title}`))
-        .toBeAbsent()
         .click(HtmlLocator.role("button", { name: `Page actions for ${testPage.title}` }))
         .expectMount(MountMenuFocus({}))
         .click(HtmlLocator.role("menuitem", { name: "Rename" }))
@@ -254,25 +302,51 @@ describe("Sidebar", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("moves dropped pages and nested folders to Workspace root and toggles theme", () =>
+  it.effect("hides open context menu and backdrop when dismissMenus is true or target disappears", () =>
+    Effect.gen(function* () {
+      const scene = yield* makeSidebarScene()
+
+      scene
+        .click(HtmlLocator.role("button", { name: `Page actions for ${testPage.title}` }))
+        .expectMount(MountMenuFocus({}))
+        .expect(Locator.testId("sidebar-menu-backdrop"))
+        .toExist()
+        .props({
+          theme: "dark",
+          folders: [testFolder, emptyFolder],
+          pages: [testPage],
+          activeView: fileView(testPage.id),
+          dismissMenus: true,
+        })
+        .expect(Locator.testId("sidebar-menu-backdrop"))
+        .toBeAbsent()
+        .props({
+          theme: "dark",
+          folders: [Folder.make({ ...testFolder, isOpen: false }), emptyFolder],
+          pages: [testPage],
+          activeView: fileView(testPage.id),
+          dismissMenus: false,
+        })
+        .expect(Locator.testId("sidebar-menu-backdrop"))
+        .toBeAbsent()
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("moves dropped pages and nested folders to Workspace root or bottom root drop zone", () =>
     Effect.gen(function* () {
       const scene = yield* makeSidebarScene({
         folders: [testFolder, nestedFolder, emptyFolder],
       })
 
       scene
-        .expect(Locator.text("Unfiled"))
-        .toBeAbsent()
         .drop(HtmlLocator.role("button", { name: "Workspace" }), {
           data: { [PAGE_DRAG_MIME]: testPage.id },
         })
         .emitted(SidebarEvents.MovedPageToFolder({ pageId: testPage.id, folderId: null }))
-        .drop(HtmlLocator.role("button", { name: "Workspace" }), {
+        .drop(Locator.testId("sidebar-root-drop-zone"), {
           data: { [FOLDER_DRAG_MIME]: nestedFolder.id },
         })
         .emitted(SidebarEvents.MovedFolderToParent({ folderId: nestedFolder.id, parentId: null }))
-        .click(HtmlLocator.role("button", { name: "Switch to light mode" }))
-        .emitted(SidebarEvents.ToggledTheme())
     }).pipe(Effect.scoped),
   )
 
@@ -306,7 +380,7 @@ describe("Sidebar", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("supports moving pages into nested folders, reparenting folders, cycle blocking, and edge reordering", () =>
+  it.effect("moves pages into nested folders and reparents or reorders dropped folders while blocking cycles", () =>
     Effect.gen(function* () {
       const scene = yield* makeSidebarScene({
         folders: [testFolder, nestedFolder, emptyFolder],
@@ -352,7 +426,7 @@ describe("Sidebar", () => {
 })
 
 describe("CopyPageMarkdown", () => {
-  it.effect("copies page markdown from the sidebar page menu and shows Copied feedback", () =>
+  it.effect("shows Copied feedback and announces success when clipboard write succeeds", () =>
     Effect.gen(function* () {
       const scene = yield* makeSidebarScene()
 
@@ -363,6 +437,27 @@ describe("CopyPageMarkdown", () => {
         .resolve(CopyPageMarkdown, SidebarMessage.CompletedCopy({ pageId: testPage.id }))
         .expect(HtmlLocator.role("menuitem", { name: "Copied" }))
         .toExist()
+        .expect(HtmlLocator.role("status"))
+        .toHaveText("Copied Markdown to clipboard")
+        .resolve(ScheduleResetCopied, SidebarMessage.ResetCopied())
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("shows Copy failed and announces failure when clipboard write fails", () =>
+    Effect.gen(function* () {
+      const scene = yield* makeSidebarScene()
+
+      scene
+        .click(HtmlLocator.role("button", { name: `Page actions for ${testPage.title}` }))
+        .expectMount(MountMenuFocus({}))
+        .click(HtmlLocator.role("menuitem", { name: "Copy Markdown" }))
+        .resolve(CopyPageMarkdown, SidebarMessage.FailedCopy({ pageId: testPage.id }))
+        .expect(HtmlLocator.role("menuitem", { name: "Copy failed" }))
+        .toExist()
+        .expect(HtmlLocator.role("menuitem", { name: "Copied" }))
+        .toBeAbsent()
+        .expect(HtmlLocator.role("status"))
+        .toHaveText("Could not copy Markdown to clipboard")
         .resolve(ScheduleResetCopied, SidebarMessage.ResetCopied())
     }).pipe(Effect.scoped),
   )

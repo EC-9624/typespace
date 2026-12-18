@@ -57,6 +57,7 @@ const nestedFileBreadcrumbs = getBreadcrumbSegments(
 
 function makeHeaderScene(options?: {
   readonly breadcrumbs?: ReadonlyArray<BreadcrumbSegment>
+  readonly scrolled?: boolean
   readonly sidebarOpen?: boolean
   readonly saveStatus?: SaveStatus
   readonly connectionStatus?: ConnectionStatus
@@ -72,7 +73,7 @@ function makeHeaderScene(options?: {
     view: (h) =>
       renderHeader(h, {
         breadcrumbs: options?.breadcrumbs ?? nestedFileBreadcrumbs,
-        scrolled: true,
+        scrolled: options?.scrolled ?? true,
         sidebarOpen: options?.sidebarOpen ?? true,
         saveStatus: options?.saveStatus ?? "idle",
         connectionStatus: options?.connectionStatus ?? "silent",
@@ -96,7 +97,9 @@ describe("renderHeader", () => {
         .toBeAbsent()
         .expect(Locator.text("Saved"))
         .toBeAbsent()
-        .click(HtmlLocator.role("button", { name: "Hide sidebar" }))
+        .expect(HtmlLocator.role("button", { name: "Toggle sidebar" }))
+        .toHaveAttribute("aria-pressed", "true")
+        .click(HtmlLocator.role("button", { name: "Toggle sidebar" }))
         .emitted(HeaderAction.ToggledSidebar())
     }).pipe(Effect.scoped),
   )
@@ -137,13 +140,31 @@ describe("renderHeader", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("shows a compact search button on the left when the sidebar is collapsed", () =>
+  it.effect("shows a compact search button and unpressed toggle when the sidebar is collapsed", () =>
     Effect.gen(function* () {
       const scene = yield* makeHeaderScene({ sidebarOpen: false })
 
       scene
+        .expect(HtmlLocator.role("button", { name: "Toggle sidebar" }))
+        .toHaveAttribute("aria-pressed", "false")
         .click(HtmlLocator.role("button", { name: "Search pages" }))
         .emitted(HeaderAction.OpenedSearch())
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("keeps header border transparent when scrolled is false and bordered when true", () =>
+    Effect.gen(function* () {
+      const topScene = yield* makeHeaderScene({ scrolled: false })
+
+      topScene
+        .expect(HtmlLocator.role("banner"))
+        .toHaveAttribute("class", /border-transparent/)
+
+      const scrolledScene = yield* makeHeaderScene({ scrolled: true })
+
+      scrolledScene
+        .expect(HtmlLocator.role("banner"))
+        .toHaveAttribute("class", /border-\[var\(--ed-border\)\]/)
     }).pipe(Effect.scoped),
   )
 
@@ -159,12 +180,19 @@ describe("renderHeader", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("renders a clickable Retry save button when saveStatus is error", () =>
+  it.effect("renders Retry save outside role=status using warning tokens when saveStatus is error", () =>
     Effect.gen(function* () {
       const scene = yield* makeHeaderScene({ saveStatus: "error" })
+      const retryButton = HtmlLocator.role("button", { name: "Retry save" })
 
       scene
-        .click(HtmlLocator.role("button", { name: "Retry save" }))
+        .expect(HtmlLocator.role("status"))
+        .toHaveText("Save failed")
+        .expect(Locator.inside(HtmlLocator.role("status"), retryButton))
+        .toBeAbsent()
+        .expect(retryButton)
+        .toHaveAttribute("class", /text-\[var\(--ed-warning\)\]/)
+        .click(retryButton)
         .emitted(HeaderAction.RetriedSave())
     }).pipe(Effect.scoped),
   )

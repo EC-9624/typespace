@@ -13,6 +13,8 @@ import {
   formatPlainTextSnippet,
 } from "../../../../shared/domain/document.ts"
 
+import { getFolderAncestors } from "../../../../shared/domain/filesystem.ts"
+
 import { MountModalTrap, MountScrollActiveOption } from "../../mount/a11y-mount.ts"
 import { uiButton } from "../../primitives/button.ts"
 import { iconButton } from "../../primitives/icon-button.ts"
@@ -71,13 +73,14 @@ export const SearchPalette = Html.component({
 
       if (hits.length === 0) return $.model
 
-      const nextIndex = ($.model.activeIndex + payload.delta + hits.length) % hits.length
+      const currentIndex = clampActiveIndex($.model.activeIndex, hits.length)
+      const nextIndex = (currentIndex + payload.delta + hits.length) % hits.length
 
       return { ...$.model, activeIndex: nextIndex }
     },
     ConfirmedSelection: ($) => {
       const hits = searchPages($.props.pages, $.props.folders, $.model.query)
-      const chosen = hits[$.model.activeIndex] ?? hits[0]
+      const chosen = hits[clampActiveIndex($.model.activeIndex, hits.length)]
 
       if (chosen) {
         return $.emit(SearchPaletteEvents.SelectedPage({ pageId: chosen.page.id }))
@@ -97,7 +100,7 @@ export const SearchPalette = Html.component({
   },
   view: (h, model) => {
     const hits = searchPages(h.props.pages, h.props.folders, model.query)
-    const clampedIndex = hits.length > 0 ? Math.min(Math.max(model.activeIndex, 0), hits.length - 1) : 0
+    const clampedIndex = clampActiveIndex(model.activeIndex, hits.length)
     const activeHit = hits[clampedIndex]
     const trimmedQuery = model.query.trim()
     const hasQuery = trimmedQuery.length > 0
@@ -125,6 +128,17 @@ export const SearchPalette = Html.component({
           )
           .onMount(MountModalTrap({}))
           .on("click", () => undefined)
+          .on(
+            "keydown",
+            (payload) => {
+              if (payload.composing) return undefined
+
+              if (payload.key === "Escape") return SearchPaletteMessage.ClickedClose()
+
+              return undefined
+            },
+            { preventDefault: true },
+          )
           .children(
             h.div
               .class("flex items-center gap-2.5 h-12 px-3.5 border-b border-[var(--ed-border)]")
@@ -172,6 +186,7 @@ export const SearchPalette = Html.component({
                     className: "shrink-0",
                     onClick: () => SearchPaletteMessage.ClearedQuery(),
                   })
+                    .attr("tabindex", "-1")
                     .on("mousedown", () => undefined, { preventDefault: "always" })
                     .children("Clear"),
                 iconButton(h, {
@@ -270,6 +285,7 @@ export const SearchPalette = Html.component({
                                 .children(renderMatchSegments(h, displayTitle, trimmedQuery, false)),
                               isCurrent &&
                                 h.span
+                                  .attr("role", "img")
                                   .attr("aria-label", "Current note")
                                   .attr("title", "Current note")
                                   .class("w-1.5 h-1.5 rounded-full bg-[var(--ed-accent)]/75 shrink-0"),
@@ -284,8 +300,8 @@ export const SearchPalette = Html.component({
                         .children(
                           hit.folderName !== null &&
                             h.span
-                              .class("text-[11px] text-[var(--ed-ink-muted)] truncate max-w-[110px]")
-                              .children(hit.folderName),
+                              .class("text-[11px] text-[var(--ed-ink-muted)] truncate max-w-[140px]")
+                              .children(renderMatchSegments(h, hit.folderName, trimmedQuery, true)),
                           h.span
                             .attr("aria-hidden", "true")
                             .class(
@@ -308,11 +324,19 @@ export function searchPages(
   query: string,
 ): ReadonlyArray<SearchHit> {
   const normalized = query.trim().toLowerCase()
-  const folderNameById = new Map(folders.map((folder) => [folder.id, folder.name]))
+
+  const folderPathById = new Map(
+    folders.map((folder) => [
+      folder.id,
+      getFolderAncestors(folders, folder.id)
+        .map((ancestor) => ancestor.name)
+        .join(" / "),
+    ]),
+  )
 
   const hits = pages.flatMap((page): ReadonlyArray<SearchHit> => {
     const title = displayPageTitle(page.title)
-    const folderName = page.folderId !== null ? (folderNameById.get(page.folderId) ?? null) : null
+    const folderName = page.folderId !== null ? (folderPathById.get(page.folderId) ?? null) : null
     const bodyText = extractPlainText(page.doc)
 
     if (normalized.length === 0) {
@@ -344,7 +368,13 @@ export function searchPages(
     return [{ page, folderName, snippet, score }]
   })
 
-  return [...hits].sort((a, b) => b.score - a.score)
+  return hits.sort((a, b) => b.score - a.score)
+}
+
+function clampActiveIndex(index: number, count: number): number {
+  if (count <= 0) return 0
+
+  return Math.min(Math.max(index, 0), count - 1)
 }
 
 function renderMatchSegments(

@@ -1,15 +1,17 @@
-import { Effect, Match, PubSub, Ref, Schema, Scope, Stream } from "effect"
+import { Effect, Match, PubSub, Ref, Schema, Scope, Semaphore, Stream } from "effect"
 
 import { EditorState } from "prosemirror-state"
 
 import { TypespaceDoc, defaultEmptyDoc } from "../../shared/domain/document.ts"
 
 import {
+  type ActiveTopLevelBlockInfo,
   type SlashQueryRange,
   applySlashItem,
   deleteTopLevelBlock,
   detectSlashQueryRange,
   duplicateTopLevelBlock,
+  findActiveTopLevelBlock,
   focusDocumentEnd,
   focusDocumentStart,
   insertBlock,
@@ -32,10 +34,8 @@ import {
 
 import {
   type ActiveLinkRange,
-  type ActiveTopLevelBlockInfo,
   type SelectionMarksInfo,
   createEditorPlugins,
-  findActiveTopLevelBlock,
   inspectActiveLink,
   inspectSelectionMarks,
 } from "./plugins.ts"
@@ -65,6 +65,7 @@ export interface SelectionGeometry {
 
 export interface EditorEngineCore {
   readonly stateRef: Ref.Ref<EditorState>
+  readonly docIdRef: Ref.Ref<string | undefined>
   readonly pubsub: PubSub.PubSub<EditorEvent>
   readonly publishState: (next: EditorState, docChanged: boolean) => Effect.Effect<void, EditorError>
 }
@@ -76,10 +77,11 @@ export interface EditorEngineHooks {
   ) => (
     container: HTMLElement,
     initialDoc: TypespaceDoc,
+    docId?: string,
   ) => Effect.Effect<void, EditorError, Scope.Scope>
   readonly getState?: (fallback: EditorState) => EditorState
   readonly onActionApplied?: (next: EditorState, action: EditorAction) => void
-  readonly buildSelection?: (state: EditorState) => EditorEvent | null
+  readonly buildSelection?: (state: EditorState, docId?: string) => EditorEvent | null
 }
 
 const decodeDoc = Schema.decodeUnknownEffect(TypespaceDoc)
@@ -95,12 +97,17 @@ const HEADLESS_GEOMETRY: SelectionGeometry = {
 
 export function createStateFromDoc(doc: TypespaceDoc) {
   return Effect.try({
-    try: () =>
-      EditorState.create({
+    try: () => {
+      const normalized = doc.content.length === 0 ? defaultEmptyDoc() : doc
+      const pmDoc = proseMirrorSchema.nodeFromJSON(normalized)
+      pmDoc.check()
+
+      return EditorState.create({
         schema: proseMirrorSchema,
-        doc: proseMirrorSchema.nodeFromJSON(doc),
+        doc: pmDoc,
         plugins: [...createEditorPlugins()],
-      }),
+      })
+    },
     catch: (cause) => new EditorError({ operation: "EditorEngine.createStateFromDoc", cause }),
   })
 }
@@ -140,6 +147,7 @@ export function applyPureStateAction(state: EditorState, action: EditorAction): 
 export function buildSelectionEvent(
   state: EditorState,
   geometry: SelectionGeometry = HEADLESS_GEOMETRY,
+  docId?: string,
 ): EditorEvent {
   const canShowSelection = geometry.canShowSelectionOverlays ?? true
   const canShowSlash = geometry.canShowSlash ?? true
@@ -190,6 +198,7 @@ export function buildSelectionEvent(
             ...geometry.measureBlock(activeBlockInfo),
           })
         : null,
+    ...(docId !== undefined && { docId }),
   })
 }
 
@@ -198,40 +207,79 @@ export function createEditorEngine(hooks?: EditorEngineHooks) {
     const spanPrefix = hooks?.spanPrefix ?? "EditorEngine"
     const initialState = yield* createStateFromDoc(defaultEmptyDoc())
     const stateRef = yield* Ref.make(initialState)
-    const pubsub = yield* PubSub.unbounded<EditorEvent>()
+    const docIdRef = yield* Ref.make<string | undefined>(undefined)
+    const semaphore = yield* Semaphore.make(1)
+    const pubsub = yield* Effect.acquireRelease(PubSub.unbounded<EditorEvent>(), PubSub.shutdown)
 
-    const publishState = Effect.fn(`${spanPrefix}.publishState`)(function* (
+    const publishValidatedUnlocked = Effect.fn(`${spanPrefix}.publishState`)(function* (
       next: EditorState,
-      docChanged: boolean,
+      serializedDoc: TypespaceDoc | null,
     ) {
+      const docId = yield* Ref.get(docIdRef)
+
       yield* Ref.set(stateRef, next)
 
-      if (docChanged) {
-        const doc = yield* serializeState(next)
-
-        yield* PubSub.publish(pubsub, EditorEvent.cases.DocChanged.make({ doc }))
+      if (serializedDoc !== null) {
+        yield* PubSub.publish(
+          pubsub,
+          EditorEvent.cases.DocChanged.make({
+            doc: serializedDoc,
+            ...(docId !== undefined && { docId }),
+          }),
+        )
       }
 
       const selectionEvent = hooks?.buildSelection
-        ? hooks.buildSelection(next)
-        : buildSelectionEvent(next)
+        ? hooks.buildSelection(next, docId)
+        : buildSelectionEvent(next, HEADLESS_GEOMETRY, docId)
 
       if (selectionEvent !== null) {
         yield* PubSub.publish(pubsub, selectionEvent)
       }
     })
 
+    const publishState = Effect.fn(`${spanPrefix}.publishState`)(function* (
+      next: EditorState,
+      docChanged: boolean,
+    ) {
+      return yield* semaphore.withPermit(
+        Effect.gen(function* () {
+          const serializedDoc = docChanged ? yield* serializeState(next) : null
+
+          yield* publishValidatedUnlocked(next, serializedDoc)
+        }),
+      )
+    })
+
     const core: EditorEngineCore = {
       stateRef,
+      docIdRef,
       pubsub,
       publishState,
     }
 
-    const attach = hooks?.attach
-      ? hooks.attach(core)
-      : Effect.fn(`${spanPrefix}.attach`)(function* () {
-          return yield* Effect.void
-        })
+    const hookedAttach = hooks?.attach ? hooks.attach(core) : null
+
+    const attach = Effect.fn(`${spanPrefix}.attach`)(function* (
+      container: HTMLElement,
+      initialDoc: TypespaceDoc,
+      docId?: string,
+    ) {
+      return yield* semaphore.withPermit(
+        Effect.gen(function* () {
+          if (hookedAttach !== null) {
+            yield* hookedAttach(container, initialDoc, docId)
+
+            return
+          }
+
+          const startState = yield* createStateFromDoc(initialDoc)
+
+          yield* Ref.set(stateRef, startState)
+          yield* Ref.set(docIdRef, docId)
+        }),
+      )
+    })
 
     const readCurrentState = Effect.gen(function* () {
       const fallback = yield* Ref.get(stateRef)
@@ -240,30 +288,42 @@ export function createEditorEngine(hooks?: EditorEngineHooks) {
     })
 
     const dispatch = Effect.fn(`${spanPrefix}.dispatch`)(function* (action: EditorAction) {
-      const current = yield* readCurrentState
+      return yield* semaphore.withPermit(
+        Effect.gen(function* () {
+          const current = yield* readCurrentState
 
-      if (EditorAction.guards.LoadDoc(action)) {
-        const next = yield* createStateFromDoc(action.doc)
+          if (EditorAction.guards.LoadDoc(action)) {
+            const next = yield* createStateFromDoc(action.doc)
 
-        hooks?.onActionApplied?.(next, action)
-        yield* publishState(next, false)
+            yield* Ref.set(docIdRef, action.docId)
+            hooks?.onActionApplied?.(next, action)
+            yield* publishValidatedUnlocked(next, null)
 
-        return
-      }
+            return
+          }
 
-      const next = applyPureStateAction(current, action)
+          const next = applyPureStateAction(current, action)
 
-      if (next === null) return
+          if (next === null) return
 
-      hooks?.onActionApplied?.(next, action)
-      yield* publishState(next, !next.doc.eq(current.doc))
+          const docChanged = !next.doc.eq(current.doc)
+          const serializedDoc = docChanged ? yield* serializeState(next) : null
+
+          hooks?.onActionApplied?.(next, action)
+          yield* publishValidatedUnlocked(next, serializedDoc)
+        }),
+      )
     })
 
-    const currentDoc = Effect.gen(function* () {
-      const current = yield* readCurrentState
+    const currentDoc = semaphore
+      .withPermit(
+        Effect.gen(function* () {
+          const current = yield* readCurrentState
 
-      return yield* serializeState(current)
-    }).pipe(Effect.withSpan(`${spanPrefix}.currentDoc`))
+          return yield* serializeState(current)
+        }),
+      )
+      .pipe(Effect.withSpan(`${spanPrefix}.currentDoc`))
 
     return EditorEngineService.of({
       attach,

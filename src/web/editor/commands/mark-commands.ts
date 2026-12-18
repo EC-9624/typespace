@@ -68,5 +68,7 @@ export function applyLinkMark(state: EditorState, href: string): EditorState | n
     }
   })
 
+  if (!tr.docChanged) return null
+
   return state.apply(tr)
 }

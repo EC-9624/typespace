@@ -2,8 +2,8 @@ import { describe, expect, it } from "@effect/vitest"
 import { Effect, Record, Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Html, HtmlServer } from "effect/ui/html"
-import { ICONS, type IconOptions } from "../../../shared/icons.ts"
-import { type IconName, renderIcon } from "./icons.ts"
+import { ICONS, type IconName, type IconOptions } from "../../../shared/icons.ts"
+import { renderIcon } from "./icons.ts"
 
 const NoopMsg = UiSchema.TaggedEnum({
   Noop: {},

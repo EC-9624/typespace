@@ -8,7 +8,6 @@ import {
   createEditorPlugins,
   exitBlockBelow,
   exitCodeBlockOnTrailingEnter,
-  findActiveTopLevelBlock,
   findLinkRunAtCursor,
   handleContainerEnter,
   indentCodeBlock,
@@ -52,6 +51,29 @@ function dispatchKeyDown(
   return results[0] ?? null
 }
 
+function dispatchTextInput(state: EditorState, text: string): EditorState | null {
+  const results: Array<EditorState> = []
+  const from = state.selection.from
+  const to = state.selection.to
+
+  const stubView: EditorView = Object.assign(Object.create(null), {
+    state,
+    dispatch: (tr: Transaction) => {
+      results.push(state.apply(tr))
+    },
+  })
+
+  state.plugins.some((plugin) =>
+    Boolean(
+      plugin.props.handleTextInput?.call(plugin, stubView, from, to, text, () =>
+        state.tr.insertText(text, from, to),
+      ),
+    ),
+  )
+
+  return results[0] ?? null
+}
+
 describe("applyHorizontalRuleTrigger", () => {
   it("replaces a standalone --- paragraph with a horizontal_rule and trailing paragraph", () => {
     const state = makeState([{ type: "paragraph", content: [{ type: "text", text: "---" }] }])
@@ -80,7 +102,7 @@ describe("resetBlockOnBackspace", () => {
   const resettableBlocks: ReadonlyArray<{ readonly label: string; readonly block: BlockNode }> = [
     {
       label: "heading",
-      block: { type: "heading", attrs: { id: "h-1", level: 1 }, content: [{ type: "text", text: "Title" }] },
+      block: { type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "Title" }] },
     },
     {
       label: "blockquote",
@@ -161,6 +183,56 @@ describe("splitChecklistOnEnter", () => {
       "paragraph",
     ])
   })
+
+  it("inserts an unchecked checklist above at offset 0 while preserving checked on the existing item", () => {
+    const state = selectText(
+      makeState([{ type: "checklist_item", attrs: { checked: true }, content: [{ type: "text", text: "Done" }] }]),
+      1,
+    )
+
+    const next = requireValue(runCommand(state, splitChecklistOnEnter), "Expected checklist insert above")
+
+    expect(
+      Array.from({ length: next.doc.childCount }, (_, idx) => ({
+        type: next.doc.child(idx).type.name,
+        checked: next.doc.child(idx).attrs.checked,
+        text: next.doc.child(idx).textContent,
+      })),
+    ).toEqual([
+      { type: "checklist_item", checked: false, text: "" },
+      { type: "checklist_item", checked: true, text: "Done" },
+    ])
+  })
+
+  it("splits a range selection inside a single checklist item and ignores cross-block selections", () => {
+    const ranged = selectText(
+      makeState([{ type: "checklist_item", attrs: { checked: true }, content: [{ type: "text", text: "Done task" }] }]),
+      5,
+      9,
+    )
+
+    const split = requireValue(runCommand(ranged, splitChecklistOnEnter), "Expected range checklist split")
+
+    const crossBlock = selectText(
+      makeState([
+        { type: "checklist_item", attrs: { checked: true }, content: [{ type: "text", text: "Item" }] },
+        { type: "paragraph", content: [{ type: "text", text: "Next" }] },
+      ]),
+      3,
+      9,
+    )
+
+    expect(
+      Array.from({ length: split.doc.childCount }, (_, idx) => ({
+        checked: split.doc.child(idx).attrs.checked,
+        text: split.doc.child(idx).textContent,
+      })),
+    ).toEqual([
+      { checked: true, text: "Done" },
+      { checked: false, text: "k" },
+    ])
+    expect(runCommand(crossBlock, splitChecklistOnEnter)).toBeNull()
+  })
 })
 
 describe("createEditorPlugins", () => {
@@ -188,6 +260,48 @@ describe("createEditorPlugins", () => {
       undone: "",
       redoneShiftZ: "Draft",
       redoneY: "Draft",
+    })
+  })
+
+  it("triggers Markdown inputRules via handleTextInput for headings, quote, checklist, divider, and code", () => {
+    const h1 = requireState(
+      dispatchTextInput(selectText(makeState([{ type: "paragraph", content: [{ type: "text", text: "#" }] }]), 2), " "),
+    )
+
+    const h2 = requireState(
+      dispatchTextInput(selectText(makeState([{ type: "paragraph", content: [{ type: "text", text: "##" }] }]), 3), " "),
+    )
+
+    const quote = requireState(
+      dispatchTextInput(selectText(makeState([{ type: "paragraph", content: [{ type: "text", text: ">" }] }]), 2), " "),
+    )
+
+    const checklist = requireState(
+      dispatchTextInput(selectText(makeState([{ type: "paragraph", content: [{ type: "text", text: "[]" }] }]), 3), " "),
+    )
+
+    const hr = requireState(
+      dispatchTextInput(selectText(makeState([{ type: "paragraph", content: [{ type: "text", text: "--" }] }]), 3), "-"),
+    )
+
+    const code = requireState(
+      dispatchTextInput(selectText(makeState([{ type: "paragraph", content: [{ type: "text", text: "``" }] }]), 3), "`"),
+    )
+
+    expect({
+      h1: [h1.doc.child(0).type.name, h1.doc.child(0).attrs.level],
+      h2: [h2.doc.child(0).type.name, h2.doc.child(0).attrs.level],
+      quote: quote.doc.child(0).type.name,
+      checklist: [checklist.doc.child(0).type.name, checklist.doc.child(0).attrs.checked],
+      hr: [hr.doc.child(0).type.name, hr.doc.child(1).type.name],
+      code: [code.doc.child(0).type.name, code.doc.child(0).attrs.language],
+    }).toEqual({
+      h1: ["heading", 1],
+      h2: ["heading", 2],
+      quote: "blockquote",
+      checklist: ["checklist_item", false],
+      hr: ["horizontal_rule", "paragraph"],
+      code: ["code_block", "TypeScript"],
     })
   })
 })
@@ -301,39 +415,6 @@ describe("inspectActiveLink", () => {
   })
 })
 
-describe("findActiveTopLevelBlock", () => {
-  it("reports the active top-level block metadata for selection and hovered override", () => {
-    const state = selectText(
-      makeState([
-        { type: "heading", attrs: { id: "h-1", level: 1 }, content: [{ type: "text", text: "Top" }] },
-        { type: "paragraph" },
-      ]),
-      6,
-    )
-
-    expect(findActiveTopLevelBlock(state)).toEqual({
-      index: 1,
-      pos: 5,
-      kind: "paragraph",
-      blockCount: 2,
-    })
-
-    expect(findActiveTopLevelBlock(state, 0)).toEqual({
-      index: 0,
-      pos: 0,
-      kind: "heading1",
-      blockCount: 2,
-    })
-
-    expect(findActiveTopLevelBlock(state, 99)).toEqual({
-      index: 1,
-      pos: 5,
-      kind: "paragraph",
-      blockCount: 2,
-    })
-  })
-})
-
 describe("insertHardBreak", () => {
   it("inserts a hard_break on Shift-Enter inside textblocks and ignores code blocks", () => {
     const prose = selectText(
@@ -372,6 +453,28 @@ describe("indentCodeBlock", () => {
 
     expect(runCommand(prose, indentCodeBlock)).toBeNull()
   })
+
+  it("indents every selected line in a code_block without deleting text and ignores cross-block ranges", () => {
+    const multiLine = selectText(
+      makeState([{ type: "code_block", attrs: { language: "ts" }, content: [{ type: "text", text: "a\nb\nc" }] }]),
+      1,
+      4,
+    )
+
+    const indented = requireValue(runCommand(multiLine, indentCodeBlock), "Expected multi-line indent")
+
+    const crossBlock = selectText(
+      makeState([
+        { type: "code_block", attrs: { language: "ts" }, content: [{ type: "text", text: "a" }] },
+        { type: "paragraph", content: [{ type: "text", text: "b" }] },
+      ]),
+      1,
+      5,
+    )
+
+    expect(indented.doc.child(0).textContent).toBe("  a\n  b\nc")
+    expect(runCommand(crossBlock, indentCodeBlock)).toBeNull()
+  })
 })
 
 describe("outdentCodeBlock", () => {
@@ -384,6 +487,26 @@ describe("outdentCodeBlock", () => {
     const outdented = requireValue(runCommand(code, outdentCodeBlock), "Expected outdented code block")
 
     expect(outdented.doc.child(0).textContent).toBe("const a = 1")
+  })
+
+  it("outdents when the caret is at column 0 or column 1 of an indented line", () => {
+    const base = makeState([
+      { type: "code_block", attrs: { language: "ts" }, content: [{ type: "text", text: "  first\n  second" }] },
+    ])
+
+    const atCol0 = requireValue(runCommand(selectText(base, 1), outdentCodeBlock), "Expected col 0 outdent")
+    const atCol1 = requireValue(runCommand(selectText(base, 2), outdentCodeBlock), "Expected col 1 outdent")
+    const line2Col0 = requireValue(runCommand(selectText(base, 9), outdentCodeBlock), "Expected line 2 col 0 outdent")
+
+    expect({
+      atCol0: atCol0.doc.child(0).textContent,
+      atCol1: atCol1.doc.child(0).textContent,
+      line2Col0: line2Col0.doc.child(0).textContent,
+    }).toEqual({
+      atCol0: "first\n  second",
+      atCol1: "first\n  second",
+      line2Col0: "  first\nsecond",
+    })
   })
 })
 
@@ -423,6 +546,19 @@ describe("handleContainerEnter", () => {
 
     expect(exited.doc.childCount).toBe(1)
     expect(exited.doc.child(0).type.name).toBe("paragraph")
+  })
+
+  it("ignores cross-block selections spanning out of a callout or blockquote", () => {
+    const crossBlock = selectText(
+      makeState([
+        { type: "callout", content: [{ type: "text", text: "Note" }] },
+        { type: "paragraph", content: [{ type: "text", text: "Body" }] },
+      ]),
+      3,
+      9,
+    )
+
+    expect(runCommand(crossBlock, handleContainerEnter)).toBeNull()
   })
 })
 

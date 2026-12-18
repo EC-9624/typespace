@@ -13,7 +13,11 @@
   --ed-ink-2: light-dark(#625F58, #989CA8);
   --ed-ink-muted: light-dark(#9D9990, #5C606E);
   --ed-accent: light-dark(#C85A32, #E07A5F);
+  --ed-accent-bg: light-dark(#B54B25, #E07A5F);
+  --ed-accent-ink: light-dark(#FFFFFF, #111215);
   --ed-accent-soft: light-dark(rgba(200, 90, 50, 0.11), rgba(224, 122, 95, 0.16));
+  --ed-warning: light-dark(#B45309, #FBBF24);
+  --ed-warning-dot: light-dark(#D97706, #F59E0B);
   --ed-highlight: light-dark(#F3E6C8, rgba(217, 155, 76, 0.24));
   --ed-code-bg: light-dark(#EFECE6, #20232D);
   --ed-code-block-bg: light-dark(#F4F2EC, #15171E);

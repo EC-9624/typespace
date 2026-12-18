@@ -1,7 +1,7 @@
 import type { View } from "effect/ui"
 import type { Html } from "effect/ui/html"
-import type { IconOptions } from "../../../shared/icons.ts"
-import { type IconName, renderIcon } from "./icons.ts"
+import type { IconName, IconOptions } from "../../../shared/icons.ts"
+import { renderIcon } from "./icons.ts"
 
 type IconButtonSize = "xs" | "sm" | "md"
 
@@ -23,7 +23,7 @@ interface IconButtonOptions<Msg> {
 }
 
 const SIZE_CLASSES: Record<IconButtonSize, string> = {
-  xs: "w-5 h-5",
+  xs: "w-6 h-6",
   sm: "w-6 h-6",
   md: "w-7 h-7",
 }

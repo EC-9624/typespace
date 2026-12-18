@@ -179,4 +179,91 @@ describe("DirectoryView", () => {
         .emitted(DirectoryViewEvents.CreatedPage({ folderId: rootFolderB.id }))
     }).pipe(Effect.scoped),
   )
+
+  it.effect("renders root empty state when Workspace has no folders or pages", () =>
+    Effect.gen(function* () {
+      const scene = yield* makeDirectoryScene({ folderId: null, folders: [], pages: [] })
+
+      scene
+        .expect(Locator.text("Workspace is empty"))
+        .toExist()
+        .click(HtmlLocator.role("button", { name: "Create note" }))
+        .emitted(DirectoryViewEvents.CreatedPage({ folderId: null }))
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("rejects multi-level descendant cycle drops", () =>
+    Effect.gen(function* () {
+      const deepFolder = Folder.make({
+        id: FolderId.make("fld-rfcs"),
+        parentId: nestedFolder.id,
+        name: "RFCs",
+        isOpen: false,
+      })
+
+      const scene = yield* makeDirectoryScene({
+        folderId: nestedFolder.id,
+        folders: [rootFolderA, nestedFolder, deepFolder],
+      })
+
+      scene.drop(HtmlLocator.role("button", { name: /RFCs/ }), {
+        data: { [FOLDER_DRAG_MIME]: rootFolderA.id },
+      })
+
+      expect(scene.current.emitted).toEqual([])
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("clears drag-over highlight when a malformed drop payload arrives", () =>
+    Effect.gen(function* () {
+      const scene = yield* makeDirectoryScene({ folderId: null })
+      const archiveButton = HtmlLocator.role("button", { name: /Archive/ })
+
+      scene
+        .fire(archiveButton, "dragenter", {})
+        .expect(archiveButton)
+        .toHaveAttribute("class", /ring-\[var\(--ed-accent\)\]/)
+        .drop(archiveButton, { data: { [FOLDER_DRAG_MIME]: "   " } })
+        .expect(archiveButton)
+        .toHaveAttribute("class", /^(?!.*ring-\[var\(--ed-accent\)\]).*$/)
+
+      expect(scene.current.emitted).toEqual([])
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("deduplicates default new folder names and falls back to root for dangling folderId", () =>
+    Effect.gen(function* () {
+      const existingFolderOne = Folder.make({
+        id: FolderId.make("fld-one"),
+        parentId: null,
+        name: "Folder 1",
+        isOpen: true,
+      })
+
+      const scene = yield* makeDirectoryScene({
+        folderId: FolderId.make("fld-missing"),
+        folders: [existingFolderOne],
+        pages: [rootPage],
+      })
+
+      scene
+        .expect(Locator.text("Workspace"))
+        .toExist()
+        .expect(Locator.text("Scratchpad"))
+        .toExist()
+        .click(HtmlLocator.role("button", { name: "New Folder" }))
+
+      const created = scene.current.emitted[0]
+
+      if (!Predicate.isTagged(created, "CreatedFolder")) {
+        expect.unreachable("Expected CreatedFolder event")
+      }
+
+      expect({ name: created.name, parentId: created.parentId }).toEqual({
+        name: "Folder 2",
+        parentId: null,
+      })
+      scene.emitted(created)
+    }).pipe(Effect.scoped),
+  )
 })

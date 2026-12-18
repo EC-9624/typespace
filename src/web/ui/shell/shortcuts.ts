@@ -5,23 +5,37 @@ export function appShellShortcuts(model: AppModel) {
   return HtmlSubscription.onDocument(
     "keydown",
     (payload) => {
-      if (payload.composing) return undefined
+      if (payload.composing || payload.repeat) return undefined
 
-      if (payload.key === "Escape" && model.searchOpen) {
-        return AppMessage.ClosedSearchPalette()
+      if (payload.key === "Escape") {
+        if (model.searchOpen) return AppMessage.ClosedSearchPalette()
+
+        if (model.mobileViewport && model.sidebarOpen) {
+          return AppMessage.ClickedToggleSidebar()
+        }
+
+        return undefined
       }
 
-      if ((payload.meta || payload.ctrl) && !payload.shift && payload.key.toLowerCase() === "k") {
+      const hasPrimaryModifier = (payload.meta || payload.ctrl) && !payload.alt && !payload.shift
+
+      if (!hasPrimaryModifier) return undefined
+
+      const key = payload.key.toLowerCase()
+
+      if (key === "k") {
         return model.searchOpen
           ? AppMessage.ClosedSearchPalette()
           : AppMessage.OpenedSearchPalette()
       }
 
-      if ((payload.meta || payload.ctrl) && payload.key === "\\") {
+      if (model.searchOpen) return undefined
+
+      if (payload.key === "\\") {
         return AppMessage.ClickedToggleSidebar()
       }
 
-      if ((payload.meta || payload.ctrl) && !payload.shift && payload.key.toLowerCase() === "s") {
+      if (key === "s") {
         return AppMessage.RequestedSaveNow()
       }
 

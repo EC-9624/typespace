@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm"
+import { desc, sql } from "drizzle-orm"
 import {
   type AnySQLiteColumn,
   check,
@@ -38,20 +38,31 @@ const workspaces = sqliteTable(
   ],
 )
 
-export const folders = sqliteTable("folders", {
-  id: text().primaryKey(),
-  workspace_id: text()
-    .notNull()
-    .references(() => workspaces.id, { onDelete: "cascade" }),
-  parent_id: text().references((): AnySQLiteColumn => folders.id, { onDelete: "set null" }),
-  name: text().notNull(),
-  sort_order: integer().notNull().default(0),
-  is_open: integer({ mode: "boolean" }).notNull().default(true),
-  deleted_at: integer({ mode: "timestamp_ms" }),
-  updated_at: integer({ mode: "timestamp_ms" })
-    .notNull()
-    .default(sql`(unixepoch() * 1000)`),
-})
+export const folders = sqliteTable(
+  "folders",
+  {
+    id: text().primaryKey(),
+    workspace_id: text()
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    parent_id: text().references((): AnySQLiteColumn => folders.id, { onDelete: "set null" }),
+    name: text().notNull(),
+    sort_order: integer().notNull().default(0),
+    is_open: integer({ mode: "boolean" }).notNull().default(true),
+    deleted_at: integer({ mode: "timestamp_ms" }),
+    updated_at: integer({ mode: "timestamp_ms" })
+      .notNull()
+      .default(sql`(unixepoch() * 1000)`),
+  },
+  (table) => [
+    index("folders_ws_sort_idx")
+      .on(table.workspace_id, table.sort_order, table.updated_at)
+      .where(sql`${table.deleted_at} is null`),
+    index("folders_ws_parent_idx")
+      .on(table.workspace_id, table.parent_id)
+      .where(sql`${table.deleted_at} is null`),
+  ],
+)
 
 export const media_assets = sqliteTable(
   "media_assets",
@@ -103,10 +114,10 @@ export const pages = sqliteTable(
   },
   (table) => [
     index("pages_ws_folder_idx")
-      .on(table.workspace_id, table.folder_id, table.updated_at)
+      .on(table.workspace_id, table.folder_id, desc(table.updated_at))
       .where(sql`${table.deleted_at} is null`),
     index("pages_ws_sort_idx")
-      .on(table.workspace_id, table.sort_order, table.updated_at)
+      .on(table.workspace_id, table.sort_order, desc(table.updated_at))
       .where(sql`${table.deleted_at} is null`),
   ],
 )

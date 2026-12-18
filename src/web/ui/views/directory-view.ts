@@ -21,6 +21,8 @@ import { FOLDER_DRAG_MIME, PAGE_DRAG_MIME, decodeDraggedItem } from "../drag-dro
 import { uiButton } from "../primitives/button.ts"
 import { renderIcon } from "../primitives/icons.ts"
 
+const DIRECTORY_LAYOUTS: ReadonlyArray<DirectoryLayout> = ["list", "grid"]
+
 const DirectoryViewProps = Schema.Struct({
   folderId: Schema.NullOr(FolderId),
   folders: Schema.Array(Folder),
@@ -90,13 +92,19 @@ export const DirectoryView = Html.component({
     },
     ClickedNewFolder: ($) => {
       const id = FolderId.make(`fld-${crypto.randomUUID()}`)
-      const name = Schema.NonEmptyString.make(`Folder ${$.props.folders.length + 1}`)
+      const name = nextDefaultFolderName($.props.folders)
+
+      const validParentId =
+        $.props.folderId !== null &&
+        $.props.folders.some((folder) => folder.id === $.props.folderId)
+          ? $.props.folderId
+          : null
 
       return $.emit(
         DirectoryViewEvents.CreatedFolder({
           id,
           name,
-          parentId: $.props.folderId,
+          parentId: validParentId,
         }),
       )
     },
@@ -127,8 +135,9 @@ export const DirectoryView = Html.component({
         ? props.folders.find((folder) => folder.id === props.folderId)
         : undefined
 
+    const effectiveFolderId = currentFolder ? currentFolder.id : null
     const heading = currentFolder ? currentFolder.name : "Workspace"
-    const children = getDirectoryChildren(props.folders, props.pages, props.folderId)
+    const children = getDirectoryChildren(props.folders, props.pages, effectiveFolderId)
     const isEmpty = children.folders.length === 0 && children.pages.length === 0
 
     return h.div
@@ -139,16 +148,16 @@ export const DirectoryView = Html.component({
           .attr("tabindex", "-1")
           .class("min-w-0")
           .children(
-            renderDirectoryHeader(h, heading, props.folderId, props.layout),
+            renderDirectoryHeader(h, heading, effectiveFolderId, props.layout),
             isEmpty
-              ? renderEmptyState(h, props.folderId)
+              ? renderEmptyState(h, effectiveFolderId)
               : renderDirectoryContents(
                   h,
                   props.layout === "grid",
                   children.folders,
                   children.pages,
+                  countDirectChildrenByFolder(props.folders, props.pages),
                   props.folders,
-                  props.pages,
                   model,
                 ),
           ),
@@ -205,7 +214,7 @@ function renderLayoutToggle(
       "inline-flex items-center p-0.5 rounded-lg border border-[var(--ed-border)] bg-[var(--ed-subtle)]",
     )
     .children(
-      ...(["list", "grid"] as const).map((mode) => {
+      ...DIRECTORY_LAYOUTS.map((mode) => {
         const active = layout === mode
         const label = mode === "list" ? "List view" : "Grid view"
 
@@ -273,8 +282,8 @@ function renderDirectoryContents(
   isGrid: boolean,
   folders: ReadonlyArray<Folder>,
   pages: ReadonlyArray<Page>,
+  childCounts: ReadonlyMap<FolderId, number>,
   allFolders: ReadonlyArray<Folder>,
-  allPages: ReadonlyArray<Page>,
   model: typeof DirectoryViewModel.Type,
 ) {
   return h.ul
@@ -288,7 +297,7 @@ function renderDirectoryContents(
     )
     .children(
       ...folders.map((folder) =>
-        renderFolderItem(h, folder, isGrid, allFolders, allPages, model),
+        renderFolderItem(h, folder, isGrid, childCounts.get(folder.id) ?? 0, allFolders, model),
       ),
       ...pages.map((page) => renderPageItem(h, page, isGrid)),
     )
@@ -298,33 +307,38 @@ function renderFolderItem(
   h: Html.H<typeof DirectoryViewMessage.Type>,
   folder: Folder,
   isGrid: boolean,
+  count: number,
   allFolders: ReadonlyArray<Folder>,
-  allPages: ReadonlyArray<Page>,
   model: typeof DirectoryViewModel.Type,
 ) {
-  const count = countDirectChildren(allFolders, allPages, folder.id)
   const isDragOver = model.dragOverFolderId === folder.id
   const isDragging = model.draggingFolderId === folder.id
 
-  const button = attachFolderDropTarget(
-    h.button
-      .attr("type", "button")
-      .class(
-        isGrid
-          ? "group w-full h-full min-h-[104px] p-4 rounded-xl border flex flex-col justify-between gap-3 text-left transition-colors cursor-pointer"
-          : "group w-full px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors cursor-pointer",
-        isGrid
-          ? isDragOver
-            ? "border-[var(--ed-accent)] bg-[var(--ed-accent-soft)] ring-1 ring-inset ring-[var(--ed-accent)]"
-            : "border-[var(--ed-border)] bg-[var(--ed-elevated)] hover:bg-[var(--ed-subtle)]/75 hover:border-[var(--ed-border-strong)]"
-          : isDragOver
-            ? "bg-[var(--ed-accent-soft)] ring-1 ring-inset ring-[var(--ed-accent)]"
-            : "hover:bg-[var(--ed-subtle-hover)]/65",
-        isDragging && "opacity-50",
-      )
-      .on("click", () => dispatchEvent(DirectoryViewEvents.SelectedDirectory({ folderId: folder.id }))),
-    folder,
-  )
+  const acceptsDrop =
+    model.draggingFolderId === null ||
+    canMoveFolderInto(allFolders, model.draggingFolderId, folder.id)
+
+  const baseButton = h.button
+    .attr("type", "button")
+    .class(
+      isGrid
+        ? "group w-full h-full min-h-[104px] p-4 rounded-xl border flex flex-col justify-between gap-3 text-left transition-colors cursor-pointer"
+        : "group w-full px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors cursor-pointer",
+      isGrid
+        ? isDragOver
+          ? "border-[var(--ed-accent)] bg-[var(--ed-accent-soft)] ring-1 ring-inset ring-[var(--ed-accent)]"
+          : "border-[var(--ed-border)] bg-[var(--ed-elevated)] hover:bg-[var(--ed-subtle)]/75 hover:border-[var(--ed-border-strong)]"
+        : isDragOver
+          ? "bg-[var(--ed-accent-soft)] ring-1 ring-inset ring-[var(--ed-accent)]"
+          : "hover:bg-[var(--ed-subtle-hover)]/65",
+      isDragging && "opacity-50",
+    )
+    .draggable({ [FOLDER_DRAG_MIME]: folder.id }, { effectAllowed: "move" })
+    .on("dragstart", () => DirectoryViewMessage.StartedFolderDrag({ folderId: folder.id }))
+    .on("dragend", () => DirectoryViewMessage.EndedDrag())
+    .on("click", () => dispatchEvent(DirectoryViewEvents.SelectedDirectory({ folderId: folder.id })))
+
+  const button = acceptsDrop ? attachFolderDropTarget(baseButton, folder) : baseButton
 
   const folderIcon = h.span
     .class("text-[var(--ed-ink-2)] shrink-0")
@@ -335,8 +349,8 @@ function renderFolderItem(
     .children(
       isGrid
         ? button.children(
-            h.div
-              .class("flex items-center gap-2.5 min-w-0")
+            h.span
+              .class("flex items-center gap-2.5 min-w-0 w-full")
               .children(
                 folderIcon,
                 h.span
@@ -390,21 +404,23 @@ function renderPageItem(
     .children(
       isGrid
         ? button.children(
-            h.div
-              .class("flex items-center gap-2 min-w-0")
+            h.span
+              .class("flex items-center gap-2 min-w-0 w-full")
               .children(
                 fileIcon,
                 h.span
                   .class("text-[13.5px] font-medium text-[var(--ed-ink)] truncate")
                   .children(title),
               ),
-            h.p
-              .class("text-xs leading-relaxed text-[var(--ed-ink-muted)] line-clamp-2 min-h-[2.4em]")
+            h.span
+              .class(
+                "block text-xs leading-relaxed text-[var(--ed-ink-muted)] line-clamp-2 min-h-[2.4em]",
+              )
               .children(snippet.length > 0 ? snippet : "Empty note"),
           )
         : button.children(
             fileIcon,
-            h.div
+            h.span
               .class("flex-1 min-w-0 flex flex-col sm:flex-row sm:items-baseline sm:gap-3")
               .children(
                 h.span
@@ -432,16 +448,13 @@ function attachFolderDropTarget(
   folder: Folder,
 ) {
   return button
-    .draggable({ [FOLDER_DRAG_MIME]: folder.id }, { effectAllowed: "move" })
-    .on("dragstart", () => DirectoryViewMessage.StartedFolderDrag({ folderId: folder.id }))
-    .on("dragend", () => DirectoryViewMessage.EndedDrag())
     .dropTarget({ accepts: [PAGE_DRAG_MIME, FOLDER_DRAG_MIME], dropEffect: "move" })
     .on("dragenter", () => DirectoryViewMessage.EnteredFolderDrop({ folderId: folder.id }))
     .on("dragleave", () => DirectoryViewMessage.LeftFolderDrop({ folderId: folder.id }))
     .on("drop", (payload) => {
       const dragged = decodeDraggedItem(payload.data)
 
-      if (dragged === null) return undefined
+      if (dragged === null) return DirectoryViewMessage.EndedDrag()
 
       if (dragged.kind === "folder") {
         return dispatchEvent(
@@ -461,14 +474,35 @@ function attachFolderDropTarget(
     })
 }
 
-function countDirectChildren(
+function nextDefaultFolderName(folders: ReadonlyArray<Folder>) {
+  const existing = new Set(folders.map((folder) => folder.name.trim().toLowerCase()))
+
+  const candidate = Array.from({ length: folders.length + 1 }, (_, index) => index + 1).find(
+    (num) => !existing.has(`folder ${num}`),
+  )
+
+  return Schema.NonEmptyString.make(`Folder ${candidate ?? folders.length + 1}`)
+}
+
+function countDirectChildrenByFolder(
   folders: ReadonlyArray<Folder>,
   pages: ReadonlyArray<Page>,
-  folderId: FolderId,
-): number {
-  const children = getDirectoryChildren(folders, pages, folderId)
+): ReadonlyMap<FolderId, number> {
+  const counts = new Map<FolderId, number>()
 
-  return children.folders.length + children.pages.length
+  folders.forEach((folder) => {
+    if (folder.parentId !== null) {
+      counts.set(folder.parentId, (counts.get(folder.parentId) ?? 0) + 1)
+    }
+  })
+
+  pages.forEach((page) => {
+    if (page.folderId !== null) {
+      counts.set(page.folderId, (counts.get(page.folderId) ?? 0) + 1)
+    }
+  })
+
+  return counts
 }
 
 function formatItemCount(count: number): string {

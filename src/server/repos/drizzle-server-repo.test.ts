@@ -1,22 +1,32 @@
 import { describe, expect, it } from "@effect/vitest"
+import { eq, sql } from "drizzle-orm"
 import { Effect, Layer } from "effect"
 import {
   FolderId,
   PageId,
   TypespaceDoc,
+  WorkspaceId,
   defaultFileKind,
   defaultWorkspaceId,
 } from "../../shared/domain/document.ts"
 import {
+  EntityConflictError,
   FolderNotFoundError,
   PageNotFoundError,
   VersionConflictError,
+  WorkspaceStorageError,
 } from "../../shared/domain/workspace.ts"
-import { sqliteDbLayer } from "../db/client.ts"
+import { DbService, sqliteDbLayer } from "../db/client.ts"
+import { folders, pages, schema } from "../db/schema.ts"
 import { ServerRepoService } from "../services.ts"
 import { DrizzleServerRepoLayer } from "./drizzle-server-repo.ts"
 
+const secondaryWorkspaceId = WorkspaceId.make("00000000-0000-4000-8000-000000000099")
+const defaultOwnerId = "00000000-0000-4000-8000-000000000000"
+
 type Repo = ReturnType<typeof ServerRepoService.of>
+
+type Db = ReturnType<typeof DbService.of>
 
 function withRepo<A, E, R>(use: (repo: Repo) => Effect.Effect<A, E, R>) {
   return Effect.gen(function* () {
@@ -24,6 +34,31 @@ function withRepo<A, E, R>(use: (repo: Repo) => Effect.Effect<A, E, R>) {
 
     return yield* use(repo)
   }).pipe(Effect.provide(DrizzleServerRepoLayer.pipe(Layer.provide(sqliteDbLayer(":memory:")))))
+}
+
+function withRepoAndDb<A, E, R>(use: (repo: Repo, db: Db) => Effect.Effect<A, E, R>) {
+  const dbLayer = sqliteDbLayer(":memory:")
+
+  return Effect.gen(function* () {
+    const repo = yield* ServerRepoService
+    const db = yield* DbService
+
+    return yield* use(repo, db)
+  }).pipe(
+    Effect.provide(DrizzleServerRepoLayer.pipe(Layer.provideMerge(dbLayer))),
+  )
+}
+
+function insertSecondaryWorkspace(db: Db) {
+  db.insert(schema.workspaces)
+    .values({
+      id: secondaryWorkspaceId,
+      owner_id: defaultOwnerId,
+      name: "Secondary Workspace",
+      default_theme: "light",
+    })
+    .onConflictDoNothing()
+    .run()
 }
 
 describe("DrizzleServerRepoLayer", () => {
@@ -597,6 +632,306 @@ describe("DrizzleServerRepoLayer", () => {
 
         expect(pageErr).toBeInstanceOf(PageNotFoundError)
         expect(folderErr).toBeInstanceOf(FolderNotFoundError)
+      }),
+    ),
+  )
+
+  it.effect("rejects cross-workspace page ID collisions on active and soft-deleted rows with EntityConflictError", () =>
+    withRepoAndDb((repo, db) =>
+      Effect.gen(function* () {
+        insertSecondaryWorkspace(db)
+        const sharedPageId = PageId.make("cross-ws-page-1")
+
+        yield* repo.createPage({
+          id: sharedPageId,
+          workspaceId: defaultWorkspaceId,
+          folderId: null,
+          title: "Primary Secret",
+        })
+
+        const activeCollision = yield* Effect.flip(
+          repo.createPage({
+            id: sharedPageId,
+            workspaceId: secondaryWorkspaceId,
+            folderId: null,
+            title: "Hijack Attempt",
+          }),
+        )
+
+        yield* repo.softDeletePage(sharedPageId)
+
+        const deletedCollision = yield* Effect.flip(
+          repo.createPage({
+            id: sharedPageId,
+            workspaceId: secondaryWorkspaceId,
+            folderId: null,
+            title: "Hijack Soft-Deleted Attempt",
+          }),
+        )
+
+        expect(activeCollision).toBeInstanceOf(EntityConflictError)
+        expect(deletedCollision).toBeInstanceOf(EntityConflictError)
+      }),
+    ),
+  )
+
+  it.effect("rejects cross-workspace folder ID collisions on active and soft-deleted rows with EntityConflictError", () =>
+    withRepoAndDb((repo, db) =>
+      Effect.gen(function* () {
+        insertSecondaryWorkspace(db)
+        const sharedFolderId = FolderId.make("cross-ws-folder-1")
+
+        yield* repo.createFolder({
+          id: sharedFolderId,
+          workspaceId: defaultWorkspaceId,
+          name: "Primary Folder",
+        })
+
+        const activeCollision = yield* Effect.flip(
+          repo.createFolder({
+            id: sharedFolderId,
+            workspaceId: secondaryWorkspaceId,
+            name: "Hijack Folder",
+          }),
+        )
+
+        yield* repo.deleteFolder(sharedFolderId)
+
+        const deletedCollision = yield* Effect.flip(
+          repo.createFolder({
+            id: sharedFolderId,
+            workspaceId: secondaryWorkspaceId,
+            name: "Hijack Deleted Folder",
+          }),
+        )
+
+        expect(activeCollision).toBeInstanceOf(EntityConflictError)
+        expect(deletedCollision).toBeInstanceOf(EntityConflictError)
+      }),
+    ),
+  )
+
+  it.effect("isolates folderId and parentId across workspaces on createPage, createFolder, and savePage", () =>
+    withRepoAndDb((repo, db) =>
+      Effect.gen(function* () {
+        insertSecondaryWorkspace(db)
+
+        const secondaryFolder = yield* repo.createFolder({
+          workspaceId: secondaryWorkspaceId,
+          name: "Foreign Folder",
+        })
+
+        const createdPage = yield* repo.createPage({
+          workspaceId: defaultWorkspaceId,
+          folderId: secondaryFolder.id,
+          title: "Page With Foreign Folder",
+        })
+
+        const createdFolder = yield* repo.createFolder({
+          workspaceId: defaultWorkspaceId,
+          name: "Folder With Foreign Parent",
+          parentId: secondaryFolder.id,
+        })
+
+        const saveErr = yield* Effect.flip(
+          repo.savePage(createdPage.id, {
+            expectedVersion: createdPage.draftVersion,
+            folderId: secondaryFolder.id,
+          }),
+        )
+
+        expect({
+          pageFolderId: createdPage.folderId,
+          folderParentId: createdFolder.parentId,
+        }).toEqual({
+          pageFolderId: null,
+          folderParentId: null,
+        })
+        expect(saveErr).toBeInstanceOf(FolderNotFoundError)
+      }),
+    ),
+  )
+
+  it.effect("handles soft-deleted folders safely on createPage, savePage, and restorePage", () =>
+    withRepoAndDb((repo, db) =>
+      Effect.gen(function* () {
+        const folder = yield* repo.createFolder({
+          workspaceId: defaultWorkspaceId,
+          name: "Ephemeral Folder",
+        })
+
+        const page = yield* repo.createPage({
+          workspaceId: defaultWorkspaceId,
+          folderId: folder.id,
+          title: "Filed Note",
+        })
+
+        yield* repo.softDeletePage(page.id)
+        yield* repo.deleteFolder(folder.id)
+
+        const restoredAfterDelete = yield* repo.restorePage(page.id)
+
+        const createdInDeleted = yield* repo.createPage({
+          workspaceId: defaultWorkspaceId,
+          folderId: folder.id,
+          title: "Created In Deleted Folder",
+        })
+
+        const saveErr = yield* Effect.flip(
+          repo.savePage(createdInDeleted.id, {
+            expectedVersion: createdInDeleted.draftVersion,
+            folderId: folder.id,
+          }),
+        )
+
+        // Independently mark another folder deleted directly to test restorePage folder validation.
+        const secondFolder = yield* repo.createFolder({
+          workspaceId: defaultWorkspaceId,
+          name: "Direct Soft Delete",
+        })
+
+        const secondPage = yield* repo.createPage({
+          workspaceId: defaultWorkspaceId,
+          folderId: secondFolder.id,
+          title: "Direct Folder Test",
+        })
+
+        yield* repo.softDeletePage(secondPage.id)
+        db.update(folders).set({ deleted_at: new Date() }).where(eq(folders.id, secondFolder.id)).run()
+        const restoredWithStaleFolder = yield* repo.restorePage(secondPage.id)
+
+        expect({
+          restoredAfterDeleteFolderId: restoredAfterDelete.folderId,
+          createdInDeletedFolderId: createdInDeleted.folderId,
+          restoredWithStaleFolderId: restoredWithStaleFolder.folderId,
+        }).toEqual({
+          restoredAfterDeleteFolderId: null,
+          createdInDeletedFolderId: null,
+          restoredWithStaleFolderId: null,
+        })
+        expect(saveErr).toBeInstanceOf(FolderNotFoundError)
+      }),
+    ),
+  )
+
+  it.effect("surfaces corrupted draft_doc rows as typed WorkspaceStorageError instead of defects", () =>
+    withRepoAndDb((repo, db) =>
+      Effect.gen(function* () {
+        const page = yield* repo.createPage({
+          workspaceId: defaultWorkspaceId,
+          folderId: null,
+          title: "Corruptible",
+        })
+
+        db.run(sql`UPDATE pages SET draft_doc = '{"invalid":true}' WHERE id = ${page.id}`)
+
+        const getErr = yield* Effect.flip(repo.getPage(page.id))
+
+        const conflictErr = yield* Effect.flip(
+          repo.savePage(page.id, { expectedVersion: 99, title: "Stale" }),
+        )
+
+        expect(getErr).toBeInstanceOf(WorkspaceStorageError)
+        expect(conflictErr).toBeInstanceOf(WorkspaceStorageError)
+      }),
+    ),
+  )
+
+  it.effect("supports partial savePage updates without clobbering omitted fields", () =>
+    withRepo((repo) =>
+      Effect.gen(function* () {
+        const folder = yield* repo.createFolder({
+          workspaceId: defaultWorkspaceId,
+          name: "Keep Folder",
+        })
+
+        const initialDoc = TypespaceDoc.make({
+          type: "doc",
+          content: [{ type: "paragraph", content: [{ type: "text", text: "Original prose" }] }],
+        })
+
+        const page = yield* repo.createPage({
+          workspaceId: defaultWorkspaceId,
+          folderId: folder.id,
+          title: "Original Title",
+          sortOrder: 4,
+          draftDoc: initialDoc,
+        })
+
+        yield* repo.savePage(page.id, {
+          expectedVersion: 1,
+          title: "Renamed Title",
+        })
+
+        const afterTitleSave = yield* repo.getPage(page.id)
+
+        yield* repo.savePage(page.id, {
+          expectedVersion: 2,
+          folderId: null,
+        })
+
+        const afterUnfile = yield* repo.getPage(page.id)
+
+        expect({
+          title: afterTitleSave.title,
+          folderIdPreserved: afterTitleSave.folderId,
+          sortOrderPreserved: afterTitleSave.sortOrder,
+          plainTextPreserved: afterTitleSave.plainText,
+          unfiledFolderId: afterUnfile.folderId,
+        }).toEqual({
+          title: "Renamed Title",
+          folderIdPreserved: folder.id,
+          sortOrderPreserved: 4,
+          plainTextPreserved: "Original prose",
+          unfiledFolderId: null,
+        })
+      }),
+    ),
+  )
+
+  it.effect("updates folder sortOrder and skips redundant writes on no-op updateFolder", () =>
+    withRepoAndDb((repo, db) =>
+      Effect.gen(function* () {
+        const folder = yield* repo.createFolder({
+          workspaceId: defaultWorkspaceId,
+          name: "Ordered Folder",
+          sortOrder: 2,
+        })
+
+        const olderTimestamp = new Date("2025-01-01T00:00:00.000Z")
+        db.update(folders).set({ updated_at: olderTimestamp }).where(eq(folders.id, folder.id)).run()
+
+        const noop = yield* repo.updateFolder(folder.id, { name: "Ordered Folder", sortOrder: 2 })
+        const reordered = yield* repo.updateFolder(folder.id, { sortOrder: 9 })
+
+        expect({
+          noopUpdatedAt: noop.updatedAt,
+          reorderedSortOrder: reordered.sortOrder,
+          reorderedChangedTimestamp: reordered.updatedAt !== olderTimestamp.toISOString(),
+        }).toEqual({
+          noopUpdatedAt: olderTimestamp.toISOString(),
+          reorderedSortOrder: 9,
+          reorderedChangedTimestamp: true,
+        })
+      }),
+    ),
+  )
+
+  it.effect("does not mutate updated_at when restorePage is called on an already active page", () =>
+    withRepoAndDb((repo, db) =>
+      Effect.gen(function* () {
+        const page = yield* repo.createPage({
+          workspaceId: defaultWorkspaceId,
+          folderId: null,
+          title: "Active Page",
+        })
+
+        const olderTimestamp = new Date("2025-01-01T00:00:00.000Z")
+        db.update(pages).set({ updated_at: olderTimestamp }).where(eq(pages.id, page.id)).run()
+
+        const restored = yield* repo.restorePage(page.id)
+
+        expect(restored.updatedAt).toBe(olderTimestamp.toISOString())
       }),
     ),
   )

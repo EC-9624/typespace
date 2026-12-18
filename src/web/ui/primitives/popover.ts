@@ -1,8 +1,8 @@
 import type { View } from "effect/ui"
 import type { Html } from "effect/ui/html"
-import type { IconOptions } from "../../../shared/icons.ts"
+import type { IconName, IconOptions } from "../../../shared/icons.ts"
 import { MountMenuFocus } from "../mount/a11y-mount.ts"
-import { type IconName, renderIcon } from "./icons.ts"
+import { renderIcon } from "./icons.ts"
 
 interface PopoverSurfaceOptions {
   readonly role?: "menu" | undefined
@@ -32,8 +32,13 @@ export function menuPopover<Msg>(h: Html.H<Msg>, options: MenuPopoverOptions<Msg
     label: options.label,
     className: options.className,
   })
+    .attr("tabindex", "-1")
     .onMount(MountMenuFocus({}))
-    .on("keydown", (event) => (event.key === "Tab" ? options.onClose() : undefined))
+    .on(
+      "keydown",
+      (event) => (event.key === "Escape" || event.key === "Tab" ? options.onClose() : undefined),
+      { preventDefault: true },
+    )
 }
 
 export function menuSectionLabel<Msg>(
@@ -42,6 +47,8 @@ export function menuSectionLabel<Msg>(
   className?: Html.ClassToken,
 ) {
   return h.div
+    .attr("role", "presentation")
+    .attr("aria-hidden", "true")
     .class(
       "text-[10px] font-semibold uppercase tracking-wider text-[var(--ed-ink-muted)]",
       className ?? "px-2 py-1",
@@ -77,17 +84,17 @@ export function menuRow<Msg>(h: Html.H<Msg>, options: MenuRowOptions<Msg>) {
   const button = h.button
     .attr("type", "button")
     .attr("role", role)
-    .attr("tabindex", role === "option" ? "-1" : undefined)
+    .attr("tabindex", "-1")
     .attr("aria-checked", role === "menuitemradio" ? (checked ? "true" : "false") : undefined)
     .attr("aria-selected", role === "option" ? (active ? "true" : "false") : undefined)
     .disabled(disabled)
     .class(
-      "w-full flex items-center text-left transition-colors",
+      "w-full flex items-center text-left text-xs transition-colors",
       options.iconBox
         ? "gap-2.5 px-2 py-1.5 rounded-lg"
         : options.compact
-          ? "gap-2 px-2 py-1 rounded-md text-xs"
-          : "gap-2 px-2 py-1.5 rounded-md text-xs",
+          ? "gap-2 px-2 py-1 rounded-md"
+          : "gap-2 px-2 py-1.5 rounded-md",
       menuRowToneClass(disabled, options.destructive ?? false, active, checked),
     )
     .on("click", disabled ? () => undefined : options.onClick)

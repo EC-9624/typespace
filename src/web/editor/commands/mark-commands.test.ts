@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest"
+import { NodeSelection } from "prosemirror-state"
 import { inspectSelectionMarks } from "../plugins.ts"
+import { proseMirrorSchema } from "../schema.ts"
 import { makeState, requireState, selectText } from "../test-helpers.ts"
 import { applyLinkMark, toggleInlineMark } from "./mark-commands.ts"
 
@@ -137,5 +139,64 @@ describe("applyLinkMark", () => {
     const linked = requireState(applyLinkMark(selected, "effect.website"))
 
     expect(inspectSelectionMarks(linked)?.linkHref).toBe("https://effect.website")
+  })
+
+  it("returns null when unlinking a non-empty range that has no link mark", () => {
+    const selected = selectText(
+      makeState([{ type: "paragraph", content: [{ type: "text", text: "Plain" }] }]),
+      1,
+      6,
+    )
+
+    expect(applyLinkMark(selected, "")).toBeNull()
+  })
+
+  it("returns null inside code blocks and on NodeSelection", () => {
+    const codeState = makeState([
+      { type: "code_block", attrs: { language: "TypeScript" }, content: [{ type: "text", text: "const x = 1" }] },
+    ])
+
+    const atomState = makeState([{ type: "horizontal_rule" }])
+    const nodeSelected = atomState.apply(atomState.tr.setSelection(NodeSelection.create(atomState.doc, 0)))
+
+    expect({
+      codeCollapsed: applyLinkMark(selectText(codeState, 3), "https://effect.website"),
+      codeRange: applyLinkMark(selectText(codeState, 1, 6), "https://effect.website"),
+      nodeSelection: applyLinkMark(nodeSelected, "https://effect.website"),
+    }).toEqual({
+      codeCollapsed: null,
+      codeRange: null,
+      nodeSelection: null,
+    })
+  })
+
+  it("adds and clears collapsed storedMarks when caret is outside an existing link", () => {
+    const collapsed = selectText(
+      makeState([{ type: "paragraph", content: [{ type: "text", text: "Plain" }] }]),
+      3,
+    )
+
+    const withStored = requireState(applyLinkMark(collapsed, "https://typespace.dev"))
+    const cleared = requireState(applyLinkMark(withStored, ""))
+
+    expect(proseMirrorSchema.marks.link.isInSet(withStored.storedMarks ?? [])?.attrs.href).toBe(
+      "https://typespace.dev",
+    )
+    expect(proseMirrorSchema.marks.link.isInSet(cleared.storedMarks ?? [])).toBeUndefined()
+    expect(applyLinkMark(cleared, "")).toBeNull()
+  })
+
+  it("accepts mailto:, tel:, hash, and relative path link targets", () => {
+    const selected = selectText(
+      makeState([{ type: "paragraph", content: [{ type: "text", text: "Target" }] }]),
+      1,
+      7,
+    )
+
+    const targets = ["mailto:hi@typespace.dev", "tel:+15551234", "#section", "/docs/intro"]
+
+    expect(
+      targets.map((href) => inspectSelectionMarks(requireState(applyLinkMark(selected, href)))?.linkHref),
+    ).toEqual(targets)
   })
 })

@@ -12,10 +12,6 @@ import { type Mark, type MarkType, Node, type ResolvedPos } from "prosemirror-mo
 
 import { type Command, EditorState, NodeSelection, Plugin, TextSelection, type Transaction } from "prosemirror-state"
 
-import { type BlockKind } from "../../shared/domain/blocks.ts"
-
-import { blockKindFromNode, topLevelBlockAt } from "./commands/block-commands.ts"
-
 import { MarkName } from "./contract.ts"
 
 import { proseMirrorSchema } from "./schema.ts"
@@ -31,13 +27,6 @@ export interface ActiveLinkRange {
   readonly from: number
   readonly to: number
   readonly href: string
-}
-
-export interface ActiveTopLevelBlockInfo {
-  readonly index: number
-  readonly pos: number
-  readonly kind: BlockKind
-  readonly blockCount: number
 }
 
 const RESETTABLE_BLOCK_NAMES = new Set(["heading", "blockquote", "callout", "checklist_item"])
@@ -146,11 +135,43 @@ export const indentCodeBlock: Command = (state, dispatch) => {
   if (!(state.selection instanceof TextSelection)) return false
 
   const $from = state.selection.$from
+  const $to = state.selection.$to
 
-  if ($from.parent.type.name !== "code_block") return false
+  if ($from.parent.type.name !== "code_block" || !$from.sameParent($to)) return false
+
+  if (state.selection.empty) {
+    if (dispatch) {
+      dispatch(state.tr.insertText("  ").scrollIntoView())
+    }
+
+    return true
+  }
 
   if (dispatch) {
-    dispatch(state.tr.insertText("  ").scrollIntoView())
+    const blockStart = $from.start()
+    const fullText = $from.parent.textContent
+    const fromOffset = $from.parentOffset
+    const toOffset = $to.parentOffset
+    const firstLineStart = fullText.slice(0, fromOffset).lastIndexOf("\n") + 1
+
+    const effectiveEndOffset =
+      toOffset > fromOffset && fullText[toOffset - 1] === "\n" ? toOffset - 1 : toOffset
+
+    const selectedSlice = fullText.slice(firstLineStart, effectiveEndOffset)
+    const indented = `  ${selectedSlice.replaceAll("\n", "\n  ")}`
+    const addedLinesCount = selectedSlice.split("\n").length
+
+    const tr = state.tr.insertText(indented, blockStart + firstLineStart, blockStart + effectiveEndOffset)
+
+    tr.setSelection(
+      TextSelection.create(
+        tr.doc,
+        blockStart + fromOffset + 2,
+        blockStart + toOffset + addedLinesCount * 2,
+      ),
+    )
+
+    dispatch(tr.scrollIntoView())
   }
 
   return true
@@ -163,10 +184,10 @@ export const outdentCodeBlock: Command = (state, dispatch) => {
 
   if ($cursor === null || $cursor.parent.type.name !== "code_block") return false
 
-  const beforeCursor = $cursor.parent.textBetween(0, $cursor.parentOffset, "\n", "\n")
-  const lineStart = beforeCursor.lastIndexOf("\n") + 1
-  const linePrefix = beforeCursor.slice(lineStart)
-  const leadingSpaces = linePrefix.startsWith("  ") ? 2 : linePrefix.startsWith(" ") ? 1 : 0
+  const fullText = $cursor.parent.textContent
+  const lineStart = fullText.slice(0, $cursor.parentOffset).lastIndexOf("\n") + 1
+  const lineFromStart = fullText.slice(lineStart)
+  const leadingSpaces = lineFromStart.startsWith("  ") ? 2 : lineFromStart.startsWith(" ") ? 1 : 0
 
   if (leadingSpaces === 0) return true
 
@@ -185,7 +206,13 @@ export const handleContainerEnter: Command = (state, dispatch) => {
   const $from = state.selection.$from
   const blockName = $from.parent.type.name
 
-  if ($from.depth !== 1 || (blockName !== "callout" && blockName !== "blockquote")) return false
+  if (
+    $from.depth !== 1 ||
+    !$from.sameParent(state.selection.$to) ||
+    (blockName !== "callout" && blockName !== "blockquote")
+  ) {
+    return false
+  }
 
   const $cursor = state.selection.$cursor
 
@@ -298,13 +325,31 @@ export const appendParagraphOnArrowDown: Command = (state, dispatch, view) => {
 export const splitChecklistOnEnter: Command = (state, dispatch, view) => {
   if (!(state.selection instanceof TextSelection)) return false
 
-  const $cursor = state.selection.$cursor
+  const $from = state.selection.$from
+  const $to = state.selection.$to
 
-  if ($cursor === null || $cursor.parent.type.name !== "checklist_item") return false
+  if ($from.depth !== 1 || !$from.sameParent($to) || $from.parent.type.name !== "checklist_item") {
+    return false
+  }
 
-  if ($cursor.parent.content.size === 0) {
+  if ($from.parent.content.size === 0) {
     if (dispatch) {
-      dispatch(state.tr.setBlockType($cursor.pos, $cursor.pos, proseMirrorSchema.nodes.paragraph).scrollIntoView())
+      dispatch(state.tr.setBlockType($from.pos, $from.pos, proseMirrorSchema.nodes.paragraph).scrollIntoView())
+    }
+
+    return true
+  }
+
+  if (state.selection.empty && $from.parentOffset === 0) {
+    const emptyChecklist = proseMirrorSchema.nodes.checklist_item.createAndFill({ checked: false })
+
+    if (!emptyChecklist) return false
+
+    if (dispatch) {
+      const blockStart = $from.before(1)
+      const tr = state.tr.insert(blockStart, emptyChecklist)
+      tr.setSelection(TextSelection.create(tr.doc, blockStart + emptyChecklist.nodeSize + 1))
+      dispatch(tr.scrollIntoView())
     }
 
     return true
@@ -408,52 +453,6 @@ export function inspectActiveLink(state: EditorState): ActiveLinkRange | null {
   if ($cursor === null) return null
 
   return findLinkRunAtCursor($cursor)
-}
-
-export function findActiveTopLevelBlock(
-  state: EditorState,
-  overrideIndex?: number | null,
-): ActiveTopLevelBlockInfo | null {
-  if (state.doc.childCount === 0) return null
-
-  if (overrideIndex !== undefined && overrideIndex !== null) {
-    const hovered = topLevelBlockAt(state.doc, overrideIndex)
-
-    if (hovered !== null) {
-      return {
-        index: overrideIndex,
-        pos: hovered.pos,
-        kind: blockKindFromNode(hovered.node),
-        blockCount: state.doc.childCount,
-      }
-    }
-  }
-
-  const $from = state.selection.$from
-
-  if ($from.depth >= 1) {
-    const index = $from.index(0)
-    const node = state.doc.child(index)
-
-    return {
-      index,
-      pos: $from.before(1),
-      kind: blockKindFromNode(node),
-      blockCount: state.doc.childCount,
-    }
-  }
-
-  const clampedPos = Math.min(state.selection.from, Math.max(0, state.doc.content.size - 1))
-  const found = state.doc.childAfter(clampedPos)
-
-  if (!found.node) return null
-
-  return {
-    index: found.index,
-    pos: found.offset,
-    kind: blockKindFromNode(found.node),
-    blockCount: state.doc.childCount,
-  }
 }
 
 function nodeAllowsMark(node: Node, markType: MarkType): boolean {

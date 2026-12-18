@@ -1,16 +1,30 @@
-import { timingSafeEqual } from "node:crypto"
-import { existsSync, realpathSync, statSync } from "node:fs"
+import { createHash, timingSafeEqual } from "node:crypto"
+import { realpathSync, statSync } from "node:fs"
 import path from "node:path"
-import { Duration, Effect, Layer } from "effect"
-import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { Duration, Effect, Layer, Option, Result, Schema } from "effect"
+import {
+  HttpEffect,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { TypespaceApi } from "../../shared/api/typespace-api.ts"
 import { sqliteMediaServiceLayer } from "../features/media/media-service.ts"
-import { MediaBinaryRoutes } from "../features/media/routes.ts"
+import { MediaUploadRoutes, createMediaServeRoutes } from "../features/media/routes.ts"
 import { createWorkspaceEventsRoutes } from "../features/workspaces/events-routes.ts"
 import { WorkspaceEventsLayer } from "../features/workspaces/events-service.ts"
 import { DrizzleServerRepoLayer } from "../repos/drizzle-server-repo.ts"
 import { TypespaceApiHandlersLayer } from "./api-handlers.ts"
+
+const isEnoent = Schema.is(Schema.Struct({ code: Schema.Literal("ENOENT") }))
+
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "strict-origin-when-cross-origin",
+}
 
 interface TypespaceHttpOptions {
   readonly allowedOrigins?: ReadonlyArray<string> | undefined
@@ -25,19 +39,16 @@ const ApiRoutes = HttpApiBuilder.layer(TypespaceApi, {
 }).pipe(Layer.provide(TypespaceApiHandlersLayer))
 
 export function createTypespaceHttpRoutes(options: TypespaceHttpOptions = {}) {
-  const corsLayer = HttpRouter.cors(
-    options.allowedOrigins && options.allowedOrigins.length > 0
-      ? { allowedOrigins: options.allowedOrigins }
-      : undefined,
-  )
+  const apiToken = options.apiToken?.trim()
+  const hasApiToken = apiToken !== undefined && apiToken.length > 0
 
-  const authLayer =
-    options.apiToken && options.apiToken.length > 0
-      ? bearerAuthLayer(options.apiToken)
+  const corsLayer =
+    options.allowedOrigins && options.allowedOrigins.length > 0
+      ? HttpRouter.cors({ allowedOrigins: options.allowedOrigins })
       : Layer.empty
 
   const staticLayer =
-    options.staticDir && options.staticDir.length > 0
+    options.staticDir && options.staticDir.trim().length > 0
       ? staticSpaRoutes(options.staticDir)
       : Layer.empty
 
@@ -45,14 +56,22 @@ export function createTypespaceHttpRoutes(options: TypespaceHttpOptions = {}) {
     keepaliveInterval: options.sseKeepaliveInterval,
   })
 
+  const protectedApiRoutes = Layer.mergeAll(ApiRoutes, MediaUploadRoutes, eventsRoutesLayer)
+
+  // Apply Bearer auth structurally to protected route layers so URL normalization can never bypass it.
+  const guardedApiRoutes = hasApiToken
+    ? protectedApiRoutes.pipe(Layer.provide(bearerAuthMiddleware(apiToken)))
+    : protectedApiRoutes
+
+  const mediaServeRoutes = createMediaServeRoutes({ privateCache: hasApiToken })
+
+  // Register `securityHeadersLayer()` before `corsLayer` so its pre-response hook wraps OPTIONS, 401, and 404 responses too.
   return Layer.mergeAll(
-    ApiRoutes,
-    MediaBinaryRoutes,
-    eventsRoutesLayer,
+    guardedApiRoutes,
+    mediaServeRoutes,
     staticLayer,
-    corsLayer,
-    authLayer,
     securityHeadersLayer(),
+    corsLayer,
   ).pipe(Layer.provide(HttpServer.layerServices))
 }
 
@@ -73,111 +92,162 @@ export function createTypespaceAppLayer(
 function securityHeadersLayer() {
   return HttpRouter.middleware(
     (httpEffect) =>
-      httpEffect.pipe(
-        Effect.map(
-          HttpServerResponse.setHeaders({
-            "x-content-type-options": "nosniff",
-            "x-frame-options": "DENY",
-            "referrer-policy": "strict-origin-when-cross-origin",
-          }),
-        ),
+      HttpEffect.withPreResponseHandler(httpEffect, (_request, response) =>
+        Effect.succeed(HttpServerResponse.setHeaders(response, SECURITY_HEADERS)),
       ),
     { global: true },
   )
 }
 
-function bearerAuthLayer(expectedToken: string) {
-  const expectedBytes = Buffer.from(`Bearer ${expectedToken}`, "utf8")
+function sha256Digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest()
+}
 
-  // Global router middleware wraps every matched route handler in the Effect HTTP pipeline.
-  return HttpRouter.middleware(
-    (httpEffect) =>
-      Effect.gen(function* () {
-        const request = yield* HttpServerRequest.HttpServerRequest
+function extractBearerToken(authorization: string | undefined): string | null {
+  if (authorization === undefined) return null
 
-        if (request.method === "OPTIONS" || !request.url.startsWith("/api/")) {
-          return yield* httpEffect
-        }
+  // RFC 9110 Section 11.1: auth scheme is case-insensitive followed by 1*SP and credentials.
+  const match = /^bearer +(\S.*)$/i.exec(authorization)
 
-        const header = request.headers.authorization ?? ""
-        const actualBytes = Buffer.from(header, "utf8")
+  return match?.[1] ?? null
+}
 
-        if (
-          actualBytes.byteLength !== expectedBytes.byteLength ||
-          !timingSafeEqual(actualBytes, expectedBytes)
-        ) {
-          return HttpServerResponse.text("Unauthorized", {
-            status: 401,
-            headers: { "www-authenticate": "Bearer" },
-          })
-        }
+function bearerAuthMiddleware(expectedToken: string) {
+  const expectedDigest = sha256Digest(expectedToken)
 
-        return yield* httpEffect
-      }),
-    { global: true },
-  )
+  return HttpRouter.middleware((httpEffect) =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest
+      const token = extractBearerToken(request.headers.authorization)
+
+      if (token === null || !timingSafeEqual(sha256Digest(token), expectedDigest)) {
+        return HttpServerResponse.text("Unauthorized", {
+          status: 401,
+          headers: { "www-authenticate": "Bearer" },
+        })
+      }
+
+      return yield* httpEffect
+    }),
+  ).layer
 }
 
 function staticSpaRoutes(staticDir: string) {
   const resolvedRoot = path.resolve(staticDir)
-  const indexFile = path.join(resolvedRoot, "index.html")
-
-  const serveStatic = Effect.gen(function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest
-    const pathname = new URL(request.url, "http://localhost").pathname
-
-    if (pathname.startsWith("/api/") || pathname.startsWith("/media/")) {
-      return HttpServerResponse.text("Not Found", { status: 404 })
-    }
-
-    const relativePath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "")
-    const candidate = path.resolve(resolvedRoot, relativePath)
-
-    if (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) {
-      return HttpServerResponse.text("Not Found", { status: 404 })
-    }
-
-    const safeFilePath = resolveContainedStaticFile(resolvedRoot, candidate)
-    const fallbackFilePath = safeFilePath ?? resolveContainedStaticFile(resolvedRoot, indexFile)
-
-    if (fallbackFilePath === null) {
-      return HttpServerResponse.text("Not Found", { status: 404 })
-    }
-
-    const targetFile = Bun.file(fallbackFilePath)
-    const bytes = yield* Effect.promise(() => targetFile.bytes())
-
-    const cacheControl =
-      safeFilePath !== null && pathname.startsWith("/assets/")
-        ? "public, max-age=31536000, immutable"
-        : "no-cache"
-
-    return HttpServerResponse.uint8Array(bytes, {
-      status: 200,
-      contentType: targetFile.type || "application/octet-stream",
-      headers: { "cache-control": cacheControl },
-    })
-  })
 
   return HttpRouter.use((router) =>
     Effect.gen(function* () {
+      const realRoot = yield* Effect.try(() => realpathSync(resolvedRoot)).pipe(
+        Effect.orElseSucceed(() => null),
+      )
+
+      const indexFile = realRoot !== null ? path.join(realRoot, "index.html") : null
+
+      const serveStatic = Effect.gen(function* () {
+        if (realRoot === null || indexFile === null) {
+          return HttpServerResponse.text("Not Found", { status: 404 })
+        }
+
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const parsedUrl = HttpServerRequest.toURL(request)
+
+        if (Option.isNone(parsedUrl)) {
+          return HttpServerResponse.text("Not Found", { status: 404 })
+        }
+
+        const pathname = parsedUrl.value.pathname
+
+        const decodedPathname = yield* Effect.try(() => decodeURIComponent(pathname)).pipe(
+          Effect.orElseSucceed(() => null),
+        )
+
+        if (
+          decodedPathname === null ||
+          isReservedBackendPath(pathname) ||
+          isReservedBackendPath(decodedPathname)
+        ) {
+          return HttpServerResponse.text("Not Found", { status: 404 })
+        }
+
+        const normalizedPathname = decodedPathname.replace(/^\/+/, "/")
+
+        const relativePath =
+          normalizedPathname === "/" ? "index.html" : normalizedPathname.replace(/^\/+/, "")
+
+        const candidate = path.resolve(realRoot, relativePath)
+
+        if (candidate !== realRoot && !candidate.startsWith(`${realRoot}${path.sep}`)) {
+          return HttpServerResponse.text("Not Found", { status: 404 })
+        }
+
+        const safeFilePath = yield* resolveContainedStaticFile(realRoot, candidate)
+
+        const fallbackFilePath =
+          safeFilePath ?? (yield* resolveContainedStaticFile(realRoot, indexFile))
+
+        if (fallbackFilePath === null) {
+          return HttpServerResponse.text("Not Found", { status: 404 })
+        }
+
+        const targetFile = Bun.file(fallbackFilePath)
+
+        const bytesResult = yield* Effect.tryPromise({
+          try: () => targetFile.bytes(),
+          catch: (cause) => ({ notFound: isEnoent(cause), cause }),
+        }).pipe(Effect.result)
+
+        if (Result.isFailure(bytesResult)) {
+          if (bytesResult.failure.notFound) {
+            return HttpServerResponse.text("Not Found", { status: 404 })
+          }
+
+          yield* Effect.logError("Failed to read static asset", bytesResult.failure.cause)
+
+          return HttpServerResponse.text("Internal Server Error", { status: 500 })
+        }
+
+        const cacheControl =
+          safeFilePath !== null && normalizedPathname.startsWith("/assets/")
+            ? "public, max-age=31536000, immutable"
+            : "no-cache"
+
+        return HttpServerResponse.uint8Array(bytesResult.success, {
+          status: 200,
+          contentType: targetFile.type || "application/octet-stream",
+          headers: { "cache-control": cacheControl },
+        })
+      })
+
       yield* router.add("GET", "/", serveStatic)
       yield* router.add("GET", "/*", serveStatic)
     }),
   )
 }
 
-function resolveContainedStaticFile(resolvedRoot: string, candidate: string): string | null {
-  if (!existsSync(resolvedRoot)) return null
+function isReservedBackendPath(pathname: string): boolean {
+  const normalized = pathname.replace(/^\/+/, "/").toLowerCase()
 
-  const stat = statSync(candidate, { throwIfNoEntry: false })
+  return (
+    normalized === "/api" ||
+    normalized.startsWith("/api/") ||
+    normalized === "/media" ||
+    normalized.startsWith("/media/")
+  )
+}
 
-  if (!stat || !stat.isFile()) return null
+function resolveContainedStaticFile(
+  realRoot: string,
+  candidate: string,
+): Effect.Effect<string | null> {
+  return Effect.try(() => {
+    const stat = statSync(candidate, { throwIfNoEntry: false })
 
-  const realRoot = realpathSync(resolvedRoot)
-  const realCandidate = realpathSync(candidate)
+    if (!stat || !stat.isFile()) return null
 
-  if (!realCandidate.startsWith(`${realRoot}${path.sep}`)) return null
+    const realCandidate = realpathSync(candidate)
 
-  return realCandidate
+    if (!realCandidate.startsWith(`${realRoot}${path.sep}`)) return null
+
+    return realCandidate
+  }).pipe(Effect.orElseSucceed(() => null))
 }

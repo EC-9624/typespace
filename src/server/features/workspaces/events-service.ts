@@ -16,6 +16,7 @@ export class WorkspaceEventsService extends Context.Service<
 >()("@typespace/WorkspaceEventsService") {}
 
 const MAX_EVENT_BUFFER_SIZE = 256
+const MAX_CLIENT_ID_LENGTH = 128
 
 export const WorkspaceEventsLayer: Layer.Layer<WorkspaceEventsService> = Layer.effect(
   WorkspaceEventsService,
@@ -53,7 +54,11 @@ export function publishRequestChange(
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
     const rawClientId = request.headers[CLIENT_ID_HEADER]?.trim()
-    const clientId = rawClientId && rawClientId.length > 0 ? rawClientId : null
+
+    const clientId =
+      rawClientId && rawClientId.length > 0 && rawClientId.length <= MAX_CLIENT_ID_LENGTH
+        ? rawClientId
+        : null
 
     yield* events.publish(
       WorkspaceChangeEvent.make({

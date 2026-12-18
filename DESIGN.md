@@ -14,7 +14,7 @@ A **clean, calm, modern minimalist personal memo and productivity workspace**—
 | What We Reject | What We Do Instead |
 | :--- | :--- |
 | **Office formatting ribbons** (Word / Google Docs static top rows) | **Zero top formatting toolbar.** Inline styling lives strictly in a contextual floating selection bubble; blocks live behind `/` and hover-revealed `+` / `⋮⋮` gutter controls. |
-| **Blog CMS / publishing bloat** (`Publish`, `/p/:slug`, draft badges, subtitles, per-page fonts, outline rails) | **Always-editable 2-zone memo workspace**: Left directory sidebar + centered writing canvas (`680px` measure in default Sans typography). |
+| **Blog CMS / publishing bloat** (`Publish`, `/p/:slug`, draft badges, subtitles, per-page fonts, outline rails) | **Always-editable 2-zone memo workspace**: Left nested-directory sidebar + centered writing canvas (`max-w-[720px]` measure in default Sans typography) or calm List/Grid Directory View. |
 | **Visual gimmicks** (heavy ambient gradients, crosshairs, decorative art-book clutter) | **Restrained architectural minimalism**: calm neutral surfaces, `1px` hairlines, crisp typography, generous whitespace. |
 | **Decorative telemetry** (random `196 words`, `12 blocks`, `2 min read`) | **Earn every word on screen.** Show only directly useful workspace feedback (breadcrumb path, live `Saving…` / `Saved` state). |
 | **Demo-toy settings** (accent color dots, redundant export modals, unrequested layout switches) | **Strict Workspace vs. Note separation**: Workspace search (`⌘K`), folders, page actions, and theme (`Light / Dark`) live in the sidebar; the header stays whisper-quiet with breadcrumb and transient save feedback. |
@@ -34,64 +34,58 @@ A **clean, calm, modern minimalist personal memo and productivity workspace**—
 
 ## 3. Semantic Design Tokens
 
-Copy-paste ready CSS custom properties for Light (*Warm Alabaster*) and Dark (*Soft Obsidian*) modes:
+Copy-paste ready CSS custom properties for Light (*Warm Alabaster*) and Dark (*Soft Obsidian*) modes using modern CSS `light-dark(...)` and explicit `[data-theme]` `color-scheme` switching (matching `src/web/styles/tokens.css`):
 
 ```css
-/* Light Theme — Warm Alabaster */
-[data-theme="light"] {
-  --ed-canvas: #FAF9F6;          /* Primary writing surface */
-  --ed-sidebar: #F5F3EE;         /* Left directory rail */
-  --ed-elevated: #FFFFFF;        /* Popovers, cards, selected sidebar item */
-  --ed-subtle: #F1EFEA;          /* Callouts, segmented track, secondary surface */
-  --ed-subtle-hover: #E9E6DF;    /* Ghost button & row hover */
-  --ed-border: #E8E5DE;          /* 1px hairline dividers & card borders */
-  --ed-border-strong: #D5D1C7;   /* Drag borders, checkboxes, inactive dots */
+:root {
+  color-scheme: light dark;
+  --ed-canvas: light-dark(#FAF9F6, #111215);          /* Primary writing surface */
+  --ed-sidebar: light-dark(#F5F3EE, #141519);         /* Left directory rail */
+  --ed-elevated: light-dark(#FFFFFF, #1A1C22);        /* Popovers, cards, selected sidebar item */
+  --ed-subtle: light-dark(#F1EFEA, #171920);          /* Callouts, segmented track, secondary surface */
+  --ed-subtle-hover: light-dark(#E9E6DF, #21242E);    /* Ghost button & row hover */
+  --ed-border: light-dark(#E8E5DE, #22252E);          /* 1px hairline dividers & card borders */
+  --ed-border-strong: light-dark(#D5D1C7, #323745);   /* Drag borders, checkboxes, inactive dots */
 
-  --ed-ink: #1A1917;             /* Primary headings & body prose */
-  --ed-ink-2: #625F58;           /* Subtitles, secondary icons, descriptions */
-  --ed-ink-muted: #9D9990;       /* Placeholders, metadata, inactive TOC items */
+  --ed-ink: light-dark(#1A1917, #EDEDEF);             /* Primary headings & body prose */
+  --ed-ink-2: light-dark(#625F58, #989CA8);           /* Subtitles, secondary icons, descriptions */
+  --ed-ink-muted: light-dark(#9D9990, #5C606E);       /* Placeholders, metadata, inactive items */
 
-  --ed-accent: #C85A32;          /* Caret, drop guide line, active slider, CTA */
-  --ed-accent-soft: rgba(200, 90, 50, 0.11);
-  --ed-highlight: #F3E6C8;       /* Warm sand text highlight */
-  --ed-code-bg: #EFECE6;         /* Inline code pill */
-  --ed-code-block-bg: #F4F2EC;   /* Code snippet surface */
+  --ed-accent: light-dark(#C85A32, #E07A5F);          /* Caret, drop guide line, active rings */
+  --ed-accent-bg: light-dark(#B54B25, #E07A5F);       /* WCAG AA >= 4.5:1 filled accent CTA background */
+  --ed-accent-ink: light-dark(#FFFFFF, #111215);      /* Text on filled accent CTA */
+  --ed-accent-soft: light-dark(rgba(200, 90, 50, 0.11), rgba(224, 122, 95, 0.16));
+  --ed-warning: light-dark(#B45309, #FBBF24);         /* Save retry / warning text */
+  --ed-warning-dot: light-dark(#D97706, #F59E0B);     /* Offline / warning status dot */
+  --ed-highlight: light-dark(#F3E6C8, rgba(217, 155, 76, 0.24));
+  --ed-code-bg: light-dark(#EFECE6, #20232D);         /* Inline code pill */
+  --ed-code-block-bg: light-dark(#F4F2EC, #15171E);   /* Code snippet surface */
 
   /* Transient dark overlay system (Selection Bubble, Media Pills, Undo Toast) */
-  --ed-bubble-bg: #1A1917;
-  --ed-bubble-ink: #FAF9F6;
-  --ed-bubble-hover: rgba(255, 255, 255, 0.12);
-  --ed-bubble-border: rgba(255, 255, 255, 0.09);
+  --ed-bubble-bg: light-dark(#1A1917, #20232C);
+  --ed-bubble-ink: light-dark(#FAF9F6, #F3F4F6);
+  --ed-bubble-hover: light-dark(rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.11));
+  --ed-bubble-border: light-dark(rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.1));
+  --ed-scrim: light-dark(rgba(26, 25, 23, 0.14), rgba(0, 0, 0, 0.5));
 
   --ed-shadow-pop: 0 12px 32px -8px rgba(24, 22, 18, 0.13), 0 2px 8px -2px rgba(24, 22, 18, 0.06);
   --ed-shadow-drag: 0 14px 34px -8px rgba(24, 22, 18, 0.14), 0 0 0 1px var(--ed-border-strong);
+  accent-color: var(--ed-accent);
 }
 
-/* Dark Theme — Soft Obsidian */
+[data-theme="light"] {
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ed-shadow-pop: 0 18px 42px -8px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.07);
+    --ed-shadow-drag: 0 18px 42px -8px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--ed-border-strong);
+  }
+}
+
 [data-theme="dark"] {
-  --ed-canvas: #111215;
-  --ed-sidebar: #141519;
-  --ed-elevated: #1A1C22;
-  --ed-subtle: #171920;
-  --ed-subtle-hover: #21242E;
-  --ed-border: #22252E;
-  --ed-border-strong: #323745;
-
-  --ed-ink: #EDEDEF;
-  --ed-ink-2: #989CA8;
-  --ed-ink-muted: #5C606E;
-
-  --ed-accent: #E07A5F;
-  --ed-accent-soft: rgba(224, 122, 95, 0.16);
-  --ed-highlight: rgba(217, 155, 76, 0.24);
-  --ed-code-bg: #20232D;
-  --ed-code-block-bg: #15171E;
-
-  --ed-bubble-bg: #20232C;
-  --ed-bubble-ink: #F3F4F6;
-  --ed-bubble-hover: rgba(255, 255, 255, 0.11);
-  --ed-bubble-border: rgba(255, 255, 255, 0.1);
-
+  color-scheme: dark;
   --ed-shadow-pop: 0 18px 42px -8px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.07);
   --ed-shadow-drag: 0 18px 42px -8px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--ed-border-strong);
 }
@@ -111,7 +105,7 @@ Copy-paste ready CSS custom properties for Light (*Warm Alabaster*) and Dark (*S
 
 | Role | Size | Line Height | Weight / Tracking | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Page Title** | `38px` (`32px` mobile) | `1.15` | `700` / `-0.03em` | Single crisp default UI/prose Sans scale |
+| **Page Title** | `38px` (`30px` / `32px` mobile) | `1.16` | `700` / `-0.03em` | Single crisp default UI/prose Sans scale |
 | **Heading 1** | `26px` (`24px` mobile) | `1.28` | `600` / `-0.022em` | `# ` input rule |
 | **Heading 2** | `20px` (`19px` mobile) | `1.35` | `600` / `-0.015em` | `## ` input rule |
 | **Body Prose** | `16px` | `1.74` | `400` | Optimal `~66–72ch` line measure (`max-w-[720px]` reading shell) |
@@ -127,11 +121,11 @@ Copy-paste ready CSS custom properties for Light (*Warm Alabaster*) and Dark (*S
 flowchart LR
     subgraph Shell["Viewport-Locked App Shell (100vh, overflow: hidden)"]
       direction LR
-      SB["Zone 1: Sticky Left Sidebar (240px)<br/>Brand · +Folder / +Page · Search (Cmd+K)<br/>Collapsible Folders · Flat Drag-to-Reorder<br/>Footer: Light / Dark Toggle"]
+      SB["Zone 1: Sticky Left Sidebar (240px)<br/>Brand · +Folder / +Page · Search (Cmd+K)<br/>Nested Directories · Cycle-Safe Drag-to-Reorder & Move<br/>Footer: Light / Dark Toggle"]
       subgraph WS["Scrollable Workspace (#workspace-scroll, overflow-y: auto)"]
         direction TB
-        HDR["Sticky Header (48px, borderless until scroll > 10px)<br/>Left: Sidebar Toggle · (Search when collapsed) · Folder / Title<br/>Right: Transient Save Status (hidden when idle)"]
-        CANVAS["Zone 2: Centered Memo Canvas (max 720px)<br/>Page Title Input<br/>Draggable Blocks (+ / ⋮⋮ gutter) · Images · Checklists<br/>42vh Bottom Scroll Breathing Room"]
+        HDR["Sticky Header (48px, borderless until scroll > 10px)<br/>Left: Sidebar Toggle · (Search when collapsed) · Full-Path Breadcrumbs<br/>Right: Transient Save Status (hidden when idle)"]
+        CANVAS["Zone 2: Active Workspace View (max 720px)<br/>Note Canvas (Title + Draggable Blocks) OR List/Grid Directory View<br/>42vh Bottom Scroll Breathing Room"]
       end
     end
 ```
@@ -147,11 +141,11 @@ flowchart LR
 | Component / Menu | Trigger | Contents & Behavior |
 | :--- | :--- | :--- |
 | **Floating Selection Bubble** | Highlight any prose | Dark floating pill: `B · I · U · S \| </> · Highlight · Link`. Inline URL input (`Enter` apply, `Esc` cancel). Preserves selection on `mousedown`. |
-| **Slash Block Picker & Gutter `+`** | Type `/` on a line or click gutter `+` | `/` opens grouped (`Text`, `Modular`) block menu with `/query` badge, uniform `14px` stroke SVG icons, and `↑`/`↓`/`Enter`/`Esc` navigation. Clicking gutter `+` inserts an empty paragraph below. |
+| **Slash Block Picker & Gutter `+`** | Type `/` on a line or click gutter `+` | `/` opens grouped (`Text`, `Structure`, `Media`) block menu with `/query` badge, uniform `14px` stroke SVG icons, and `↑`/`↓`/`Enter`/`Esc` navigation. Clicking gutter `+` inserts an empty paragraph below. |
 | **Block Handle Menu** | Click left-gutter `⋮⋮` (drag to reorder) | Vertical `Turn into` list (`Paragraph`, `Heading 1`, `Heading 2`, `Checklist`, `Callout`, `Quote`, `Code Block` with icons & active checkmark) + `Move up`, `Move down`, `Duplicate`, `Delete`. |
 | **Image NodeView & Upload** | Insert `/image` or click image action pill | Local data-URL or server presigned upload, inline caption edit, symmetric width resize, remove action. |
-| **Quick Search Palette (`⌘K`)** | Sidebar search bar, collapsed header icon, or `⌘K` | Live filter over titles, folders, and extracted body snippets with keyboard navigation (`↑`/`↓`/`Enter`/`Esc`). |
-| **Sidebar Directory & Context Menus** | Hover folder/page `···` or drag rows | Collapsible folders + root notes rendered cleanly in one hierarchy, inline rename (`Enter`/`Esc`), `Copy Markdown` (with inline `Copied` feedback), `Duplicate`, drag-to-reorder pages and folders, safe folder/page delete backed by bottom **Undo Toast**. |
+| **Quick Search Palette (`⌘K`)** | Sidebar search bar, collapsed header icon, or `⌘K` | Live filter over titles, ancestor/parent folders, and extracted body snippets with keyboard navigation (`↑`/`↓`/`Enter`/`Esc`). |
+| **Sidebar Directory & Context Menus** | Hover folder/page `···` or drag rows | Arbitrarily nested collapsible folders (`parentId`) + root `Workspace` entry rendered with tree guides, split folder clicks (chevron toggles expand/collapse; folder row opens List/Grid **Directory View**), inline rename (`Enter`/`Esc`), `Copy Markdown` (with inline `Copied` / error feedback), `Duplicate`, `Move to`, `Move up` / `Move down`, cycle-safe nested drag-and-drop, and safe folder/page delete backed by bottom **Undo Toast**. |
 
 ---
 

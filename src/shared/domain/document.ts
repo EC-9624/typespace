@@ -1,12 +1,14 @@
 import { Match, Schema } from "effect"
 
-export const FileKind = Schema.Literals(["note"])
+export const FileKind = Schema.Literals(["note"]).annotate({ identifier: "FileKind" })
 
 export type FileKind = typeof FileKind.Type
 
 export const defaultFileKind: FileKind = "note"
 
-export const DirectoryLayout = Schema.Literals(["list", "grid"])
+export const DirectoryLayout = Schema.Literals(["list", "grid"]).annotate({
+  identifier: "DirectoryLayout",
+})
 
 export type DirectoryLayout = typeof DirectoryLayout.Type
 
@@ -22,11 +24,11 @@ export const WorkspaceId = Schema.NonEmptyString.pipe(Schema.brand("WorkspaceId"
 
 export type WorkspaceId = typeof WorkspaceId.Type
 
-export const Theme = Schema.Literals(["light", "dark"])
+export const Theme = Schema.Literals(["light", "dark"]).annotate({ identifier: "Theme" })
 
 export type Theme = typeof Theme.Type
 
-export const InlineMark = Schema.Struct({
+const InlineMark = Schema.Struct({
   type: Schema.Literals(["bold", "italic", "underline", "strike", "code", "highlight", "link"]),
   attrs: Schema.optionalKey(
     Schema.Struct({
@@ -39,7 +41,7 @@ export interface InlineMark extends Schema.Schema.Type<typeof InlineMark> {}
 
 const TextLeaf = Schema.Struct({
   type: Schema.Literal("text"),
-  text: Schema.String,
+  text: Schema.NonEmptyString,
   marks: Schema.optionalKey(Schema.Array(InlineMark)),
 })
 
@@ -51,7 +53,7 @@ const HardBreakLeaf = Schema.Struct({
 
 interface HardBreakLeaf extends Schema.Schema.Type<typeof HardBreakLeaf> {}
 
-export const InlineNode = Schema.Union([TextLeaf, HardBreakLeaf])
+const InlineNode = Schema.Union([TextLeaf, HardBreakLeaf])
 
 export type InlineNode = typeof InlineNode.Type
 
@@ -68,7 +70,6 @@ export const BlockNode = Schema.Struct({
   ]),
   attrs: Schema.optionalKey(
     Schema.Struct({
-      id: Schema.optionalKey(Schema.String),
       level: Schema.optionalKey(Schema.Literals([1, 2])),
       checked: Schema.optionalKey(Schema.Boolean),
       src: Schema.optionalKey(Schema.String),
@@ -78,23 +79,25 @@ export const BlockNode = Schema.Struct({
     }),
   ),
   content: Schema.optionalKey(Schema.Array(InlineNode)),
-})
+}).annotate({ identifier: "BlockNode" })
 
 export interface BlockNode extends Schema.Schema.Type<typeof BlockNode> {}
 
 export const TypespaceDoc = Schema.Struct({
   type: Schema.Literal("doc"),
-  content: Schema.Array(BlockNode),
-})
+  content: Schema.Array(BlockNode).check(Schema.isMinLength(1)),
+}).annotate({ identifier: "TypespaceDoc" })
 
 export interface TypespaceDoc extends Schema.Schema.Type<typeof TypespaceDoc> {}
+
+const FolderName = Schema.NonEmptyString.check(Schema.isPattern(/\S/))
 
 export const Folder = Schema.Struct({
   id: FolderId,
   parentId: Schema.NullOr(FolderId),
-  name: Schema.NonEmptyString,
+  name: FolderName,
   isOpen: Schema.Boolean,
-})
+}).annotate({ identifier: "Folder" })
 
 export interface Folder extends Schema.Schema.Type<typeof Folder> {}
 
@@ -104,14 +107,14 @@ export const Page = Schema.Struct({
   kind: FileKind,
   title: Schema.String,
   doc: TypespaceDoc,
-})
+}).annotate({ identifier: "Page" })
 
 export interface Page extends Schema.Schema.Type<typeof Page> {}
 
 export const WorkspaceView = Schema.TaggedUnion({
   Directory: { folderId: Schema.NullOr(FolderId) },
   File: { pageId: PageId },
-})
+}).annotate({ identifier: "WorkspaceView" })
 
 export type WorkspaceView = typeof WorkspaceView.Type
 
@@ -137,6 +140,8 @@ export function displayPageTitle(title: string): string {
 }
 
 export function formatPlainTextSnippet(plainText: string, maxLength = 104): string {
+  if (maxLength <= 0) return ""
+
   const collapsed = plainText.replace(/\s+/g, " ").trim()
 
   if (collapsed.length <= maxLength) return collapsed
@@ -204,7 +209,7 @@ export const seedPages: ReadonlyArray<Page> = [
         },
         {
           type: "heading",
-          attrs: { id: "h-1", level: 2 },
+          attrs: { level: 2 },
           content: [{ type: "text", text: "Try a few things" }],
         },
         {
@@ -306,7 +311,7 @@ export const seedPages: ReadonlyArray<Page> = [
       content: [
         {
           type: "heading",
-          attrs: { id: "h-2", level: 1 },
+          attrs: { level: 1 },
           content: [{ type: "text", text: "Goals & Milestones" }],
         },
         {
@@ -344,7 +349,7 @@ export const seedPages: ReadonlyArray<Page> = [
         },
         {
           type: "heading",
-          attrs: { id: "h-3", level: 2 },
+          attrs: { level: 2 },
           content: [{ type: "text", text: "Quick Snippet" }],
         },
         {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Fiber, Stream } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import { HttpServerRequest } from "effect/http"
 import { WorkspaceId, defaultWorkspaceId } from "../../../shared/domain/document.ts"
 import { CLIENT_ID_HEADER, WorkspaceChangeEvent } from "../../../shared/api/contracts.ts"
@@ -25,6 +25,21 @@ function makeEvent(
     timestamp: "2026-12-12T16:00:00.000Z",
   })
 }
+
+function makeChangeRequest(clientIdHeader?: string) {
+  return HttpServerRequest.fromWeb(
+    new Request("http://localhost/api/pages", {
+      method: "POST",
+      ...(clientIdHeader !== undefined && { headers: { [CLIENT_ID_HEADER]: clientIdHeader } }),
+    }),
+  )
+}
+
+describe("WorkspaceEventsService", () => {
+  it("exposes the @typespace/WorkspaceEventsService key", () => {
+    expect(WorkspaceEventsService.key).toBe("@typespace/WorkspaceEventsService")
+  })
+})
 
 describe("WorkspaceEventsLayer", () => {
   it.effect("delivers published events to a subscriber on the matching workspace", () =>
@@ -108,6 +123,64 @@ describe("WorkspaceEventsLayer", () => {
     ).pipe(Effect.provide(WorkspaceEventsLayer)),
   )
 
+  it.effect("unsubscribes and ends a subscriber stream when its scope closes", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* WorkspaceEventsService
+        const subScope = yield* Scope.make()
+        const sawFirst = yield* Deferred.make<void>()
+
+        const stream = yield* events
+          .subscribeScoped(defaultWorkspaceId)
+          .pipe(Scope.provide(subScope))
+
+        const collector = yield* stream.pipe(
+          Stream.tap(() => Deferred.succeed(sawFirst, undefined)),
+          Stream.runCollect,
+          Effect.forkScoped,
+        )
+
+        const first = makeEvent(defaultWorkspaceId, "page-before-close")
+
+        yield* events.publish(first)
+        yield* Deferred.await(sawFirst)
+        yield* Scope.close(subScope, Exit.void)
+        yield* events.publish(makeEvent(defaultWorkspaceId, "page-after-close"))
+
+        const received = yield* Fiber.join(collector)
+
+        expect(received).toEqual([first])
+      }),
+    ).pipe(Effect.provide(WorkspaceEventsLayer)),
+  )
+
+  it.effect("ends active subscriber streams cleanly when the PubSub layer scope shuts down", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const layerScope = yield* Scope.make()
+        const sawFirst = yield* Deferred.make<void>()
+        const context = yield* Layer.buildWithScope(WorkspaceEventsLayer, layerScope)
+        const events = Context.get(context, WorkspaceEventsService)
+        const stream = yield* events.subscribeScoped(defaultWorkspaceId)
+
+        const collector = yield* stream.pipe(
+          Stream.tap(() => Deferred.succeed(sawFirst, undefined)),
+          Stream.runCollect,
+          Effect.forkScoped,
+        )
+
+        const first = makeEvent(defaultWorkspaceId, "page-before-shutdown")
+
+        yield* events.publish(first)
+        yield* Deferred.await(sawFirst)
+        yield* Scope.close(layerScope, Exit.void)
+
+        const received = yield* Fiber.join(collector)
+
+        expect(received).toEqual([first])
+      }),
+    ),
+  )
 })
 
 describe("publishRequestChange", () => {
@@ -123,20 +196,15 @@ describe("publishRequestChange", () => {
           Effect.forkScoped,
         )
 
-        const request = HttpServerRequest.fromWeb(
-          new Request("http://localhost/api/pages", {
-            method: "POST",
-            headers: { [CLIENT_ID_HEADER]: "  web-tab-1  " },
-          }),
-        )
-
         yield* publishRequestChange(events, {
           type: "page_created",
           workspaceId: defaultWorkspaceId,
           entityId: "page-1",
           version: 1,
           timestamp: "2026-12-12T16:00:00.000Z",
-        }).pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request))
+        }).pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, makeChangeRequest("  web-tab-1  ")),
+        )
 
         const received = yield* Fiber.join(collector)
 
@@ -154,36 +222,41 @@ describe("publishRequestChange", () => {
     ).pipe(Effect.provide(WorkspaceEventsLayer)),
   )
 
-  it.effect("normalizes missing or blank client id headers to null", () =>
+  it.effect("normalizes missing, blank, and overly long client id headers to null while accepting 128 chars", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const events = yield* WorkspaceEventsService
         const stream = yield* events.subscribeScoped(defaultWorkspaceId)
 
         const collector = yield* stream.pipe(
-          Stream.take(1),
+          Stream.take(4),
           Stream.runCollect,
           Effect.forkScoped,
         )
 
-        const request = HttpServerRequest.fromWeb(
-          new Request("http://localhost/api/pages", {
-            method: "POST",
-            headers: { [CLIENT_ID_HEADER]: "   " },
-          }),
-        )
+        const exact128 = "a".repeat(128)
+        const over128 = "b".repeat(129)
 
-        yield* publishRequestChange(events, {
-          type: "folder_deleted",
-          workspaceId: defaultWorkspaceId,
-          entityId: "folder-1",
-          version: null,
-          timestamp: "2026-12-12T16:00:00.000Z",
-        }).pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request))
+        const requests = [
+          makeChangeRequest(undefined),
+          makeChangeRequest("   "),
+          makeChangeRequest(over128),
+          makeChangeRequest(exact128),
+        ]
+
+        yield* Effect.forEach(requests, (request, index) =>
+          publishRequestChange(events, {
+            type: "folder_deleted",
+            workspaceId: defaultWorkspaceId,
+            entityId: `folder-${index}`,
+            version: null,
+            timestamp: "2026-12-12T16:00:00.000Z",
+          }).pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request)),
+        )
 
         const received = yield* Fiber.join(collector)
 
-        expect(received[0]?.clientId).toBeNull()
+        expect(received.map((event) => event.clientId)).toEqual([null, null, null, exact128])
       }),
     ).pipe(Effect.provide(WorkspaceEventsLayer)),
   )

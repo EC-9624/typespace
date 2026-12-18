@@ -16,7 +16,7 @@ export default defineConfig({
     "dist/**",
     "tools/oxlint/anti-slop/**",
   ],
-  plugins: ["unicorn", "typescript", "oxc", "vitest"],
+  plugins: ["unicorn", "typescript", "oxc", "vitest", "import"],
   jsPlugins: [
     { name: "anti-slop", specifier: "./tools/oxlint/anti-slop/index.ts" },
     { name: "anti-slop-effect", specifier: "./tools/oxlint/anti-slop/effect/index.ts" },
@@ -27,6 +27,11 @@ export default defineConfig({
     "prefer-const": "error",
     "no-else-return": "error",
     "typescript/no-explicit-any": "error",
+    "typescript/no-non-null-assertion": "error",
+    "typescript/ban-ts-comment": "error",
+    "import/no-namespace": "error",
+    "import/no-cycle": "error",
+    "oxc/no-barrel-file": "error",
     "unicorn/filename-case": ["error", { case: "kebabCase" }],
 
     // Native Oxlint performance & correctness
@@ -70,4 +75,69 @@ export default defineConfig({
     ],
     "vitest/valid-title": "error",
   },
+  overrides: [
+    {
+      files: ["src/shared/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              {
+                group: ["prosemirror-*", "drizzle-orm*", "bun:*", "node:*", "**/web/*", "**/server/*"],
+                message: "src/shared/ must stay 100% pure effect + Schema (zero DOM, ProseMirror, SQL, or runtime imports).",
+              },
+            ],
+          },
+        ],
+        "no-restricted-globals": [
+          "error",
+          "window",
+          "document",
+          "localStorage",
+          "sessionStorage",
+          "HTMLElement",
+          "navigator",
+        ],
+      },
+    },
+    {
+      files: ["src/web/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              {
+                group: ["drizzle-orm*", "bun:*", "**/server/*"],
+                message: "Production src/web/ code must not import server or SQLite modules.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ["src/web/services/*.test.ts"],
+      rules: {
+        "no-restricted-imports": "off",
+      },
+    },
+    {
+      files: ["src/web/editor/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              {
+                group: ["**/ui/*", "../ui/*", "../../ui/*", "drizzle-orm*", "bun:*", "**/server/*"],
+                message: "src/web/editor/ must remain strictly isolated from src/web/ui/ and server modules.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ],
 })

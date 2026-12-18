@@ -1,6 +1,9 @@
 import { Predicate } from "effect"
-import { Schema } from "prosemirror-model"
+import { DOMParser, Fragment, Schema } from "prosemirror-model"
 import { isSafeImageUrl, isSafeLinkHref } from "../../shared/domain/url.ts"
+
+const MIN_IMAGE_WIDTH_PCT = 42
+const MAX_IMAGE_WIDTH_PCT = 114
 
 export const proseMirrorSchema = new Schema({
   nodes: {
@@ -34,7 +37,14 @@ export const proseMirrorSchema = new Schema({
       group: "block",
       content: "inline*",
       defining: true,
-      parseDOM: [{ tag: "blockquote" }],
+      parseDOM: [
+        {
+          tag: "blockquote",
+          getContent(dom, schema) {
+            return flattenBlockquoteContent(dom, schema)
+          },
+        },
+      ],
       toDOM() {
         return ["blockquote", 0]
       },
@@ -119,15 +129,23 @@ export const proseMirrorSchema = new Schema({
           getAttrs(dom) {
             const img = dom.querySelector("img")
             const figcaption = dom.querySelector("figcaption")
-            const rawWidth = Number(dom.getAttribute("data-width-pct"))
+            const rawWidthAttr = dom.getAttribute("data-width-pct")
+
+            const rawWidth =
+              rawWidthAttr !== null && rawWidthAttr.trim().length > 0 ? Number(rawWidthAttr) : Number.NaN
 
             const rawSrc = img?.getAttribute("src") ?? ""
             const safeSrc = isSafeImageUrl(rawSrc) ? rawSrc.trim() : ""
 
+            const widthPct =
+              Number.isFinite(rawWidth) && rawWidth > 0
+                ? Math.min(MAX_IMAGE_WIDTH_PCT, Math.max(MIN_IMAGE_WIDTH_PCT, rawWidth))
+                : 100
+
             return {
               src: safeSrc,
               caption: figcaption?.textContent ?? img?.getAttribute("alt") ?? "",
-              widthPct: Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 100,
+              widthPct,
             }
           },
         },
@@ -136,10 +154,13 @@ export const proseMirrorSchema = new Schema({
         const rawSrc = Predicate.isString(node.attrs.src) ? node.attrs.src : ""
         const safeSrc = isSafeImageUrl(rawSrc) ? rawSrc.trim() : ""
 
+        const imgAttrs =
+          safeSrc.length > 0 ? { src: safeSrc, alt: node.attrs.caption } : { alt: node.attrs.caption }
+
         return [
           "figure",
           { "data-block": "image", "data-width-pct": String(node.attrs.widthPct) },
-          ["img", { src: safeSrc, alt: node.attrs.caption }],
+          ["img", imgAttrs],
           ["figcaption", node.attrs.caption],
         ]
       },
@@ -147,6 +168,7 @@ export const proseMirrorSchema = new Schema({
     hard_break: {
       inline: true,
       group: "inline",
+      marks: "",
       selectable: false,
       parseDOM: [{ tag: "br" }],
       toDOM() {
@@ -159,7 +181,15 @@ export const proseMirrorSchema = new Schema({
   },
   marks: {
     bold: {
-      parseDOM: [{ tag: "strong" }, { tag: "b" }],
+      parseDOM: [
+        { tag: "strong" },
+        {
+          tag: "b",
+          getAttrs(dom) {
+            return dom.style.fontWeight !== "normal" && null
+          },
+        },
+      ],
       toDOM() {
         return ["strong", 0]
       },
@@ -226,3 +256,22 @@ export const proseMirrorSchema = new Schema({
     },
   },
 })
+
+function flattenBlockquoteContent(dom: globalThis.Node, schema: Schema): Fragment {
+  const parsedDoc = DOMParser.fromSchema(schema).parse(dom)
+  const hardBreakType = schema.nodes.hard_break
+
+  const nonEmptyBlocks = parsedDoc.content.content.filter(
+    (block) => block.isTextblock && block.content.size > 0,
+  )
+
+  const inlineNodes = nonEmptyBlocks.flatMap((block, index) => {
+    const children = block.content.content
+
+    if (index === 0 || !hardBreakType) return children
+
+    return [hardBreakType.create(), ...children]
+  })
+
+  return Fragment.fromArray(inlineNodes)
+}

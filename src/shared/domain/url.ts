@@ -7,77 +7,136 @@ const SAFE_IMAGE_DATA_URL_PREFIXES: ReadonlyArray<string> = [
 ]
 
 const SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i
+const PROTOCOL_RELATIVE_RE = /^[\\/]{2}/
+const BARE_HOST_PORT_RE = /^(?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+):\d+(?:[/?#]|$)/i
+const RELATIVE_BASE_ORIGIN = "https://typespace.invalid"
 
-function stripControlChars(raw: string): string {
-  return [...raw]
-    .filter((ch) => ch.charCodeAt(0) > 32)
-    .join("")
-    .toLowerCase()
+function hasControlChar(raw: string): boolean {
+  return Array.from(raw).some((ch) => {
+    const code = ch.charCodeAt(0)
+
+    return code <= 0x1f || code === 0x7f
+  })
 }
 
-function isSafeRelativePath(normalized: string): boolean {
-  if (normalized.startsWith("//")) return false
+function parseUrl(input: string, base?: string): URL | null {
+  try {
+    return new URL(input, base)
+  } catch {
+    return null
+  }
+}
+
+function isSafeHttpUrl(trimmed: string): boolean {
+  const lower = trimmed.toLowerCase()
+
+  if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false
+
+  const parsed = parseUrl(trimmed)
 
   return (
-    normalized.startsWith("/") ||
-    normalized.startsWith("./") ||
-    normalized.startsWith("../")
+    parsed !== null &&
+    (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+    parsed.hostname.length > 0
+  )
+}
+
+function isSafeRelativePath(trimmed: string): boolean {
+  if (PROTOCOL_RELATIVE_RE.test(trimmed)) return false
+
+  if (
+    !trimmed.startsWith("/") &&
+    !trimmed.startsWith("./") &&
+    !trimmed.startsWith("../")
+  ) {
+    return false
+  }
+
+  const parsed = parseUrl(trimmed, RELATIVE_BASE_ORIGIN)
+
+  return parsed !== null && parsed.origin === RELATIVE_BASE_ORIGIN
+}
+
+function isValidBareHost(hostname: string): boolean {
+  if (hostname === "localhost") return true
+
+  return (
+    hostname.includes(".") &&
+    !hostname.startsWith(".") &&
+    !hostname.endsWith(".") &&
+    !hostname.includes("..")
   )
 }
 
 export function isSafeLinkHref(raw: string): boolean {
-  const normalized = stripControlChars(raw)
+  if (hasControlChar(raw)) return false
 
-  if (normalized.length === 0 || normalized.startsWith("//")) return false
+  const trimmed = raw.trim()
 
-  return (
-    normalized.startsWith("https://") ||
-    normalized.startsWith("http://") ||
-    normalized.startsWith("mailto:") ||
-    normalized.startsWith("tel:") ||
-    normalized.startsWith("#") ||
-    isSafeRelativePath(normalized)
-  )
+  if (trimmed.length === 0 || PROTOCOL_RELATIVE_RE.test(trimmed)) return false
+
+  if (isSafeHttpUrl(trimmed)) return true
+
+  const lower = trimmed.toLowerCase()
+
+  if (lower.startsWith("mailto:")) {
+    const parsed = parseUrl(trimmed)
+
+    return parsed !== null && parsed.protocol === "mailto:" && trimmed.length > "mailto:".length
+  }
+
+  if (lower.startsWith("tel:")) {
+    const parsed = parseUrl(trimmed)
+
+    return parsed !== null && parsed.protocol === "tel:" && trimmed.length > "tel:".length
+  }
+
+  if (trimmed.startsWith("#")) return true
+
+  return isSafeRelativePath(trimmed)
 }
 
 export function normalizeLinkHref(raw: string): string | null {
+  if (hasControlChar(raw)) return null
+
   const trimmed = raw.trim()
 
   if (trimmed.length === 0) return ""
 
-  const normalized = stripControlChars(trimmed)
+  if (PROTOCOL_RELATIVE_RE.test(trimmed) || trimmed.startsWith("\\")) return null
 
-  if (normalized.startsWith("//")) return null
-
-  if (SCHEME_PREFIX_RE.test(normalized)) {
+  if (SCHEME_PREFIX_RE.test(trimmed) && !BARE_HOST_PORT_RE.test(trimmed)) {
     return isSafeLinkHref(trimmed) ? trimmed : null
   }
 
-  if (normalized.startsWith("#") || isSafeRelativePath(normalized)) {
+  if (trimmed.startsWith("#") || isSafeRelativePath(trimmed)) {
     return trimmed
   }
 
-  const candidate = `https://${trimmed}`
+  if (/\s/.test(trimmed)) return null
 
-  return isSafeLinkHref(candidate) ? candidate : null
+  const candidate = `https://${trimmed}`
+  const parsed = parseUrl(candidate)
+
+  if (parsed === null || parsed.protocol !== "https:" || !isValidBareHost(parsed.hostname)) {
+    return null
+  }
+
+  return candidate
 }
 
 export function isSafeImageUrl(raw: string): boolean {
+  if (hasControlChar(raw)) return false
+
   const trimmed = raw.trim()
 
-  if (trimmed.length === 0) return false
+  if (trimmed.length === 0 || PROTOCOL_RELATIVE_RE.test(trimmed)) return false
 
-  const normalized = stripControlChars(trimmed)
-
-  if (normalized.startsWith("//")) return false
-
-  if (
-    normalized.startsWith("https://") ||
-    normalized.startsWith("http://") ||
-    isSafeRelativePath(normalized)
-  ) {
+  if (isSafeHttpUrl(trimmed) || isSafeRelativePath(trimmed)) {
     return true
   }
 
-  return SAFE_IMAGE_DATA_URL_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+  const lower = trimmed.toLowerCase()
+
+  return SAFE_IMAGE_DATA_URL_PREFIXES.some((prefix) => lower.startsWith(prefix))
 }

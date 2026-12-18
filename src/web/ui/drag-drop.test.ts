@@ -41,4 +41,15 @@ describe("decodeDraggedItem", () => {
     expect(decodeDraggedItem({ [PAGE_DRAG_MIME]: "" })).toBeNull()
     expect(decodeDraggedItem({ "text/plain": "hello" })).toBeNull()
   })
+
+  it("trims MIME strings and rejects whitespace-only IDs", () => {
+    const folderId = FolderId.make("fld-notes")
+
+    expect(decodeDraggedItem({ [FOLDER_DRAG_MIME]: "   " })).toBeNull()
+    expect(decodeDraggedItem({ [PAGE_DRAG_MIME]: " \t\n " })).toBeNull()
+    expect(decodeDraggedItem({ [FOLDER_DRAG_MIME]: `  ${folderId}  ` })).toEqual({
+      kind: "folder",
+      id: folderId,
+    })
+  })
 })

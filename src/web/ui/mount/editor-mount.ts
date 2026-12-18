@@ -40,7 +40,16 @@ export const MountProseMirror = Mount.makeStream(
         const engine = yield* EditorEngineService
         const prevPageIdRef = yield* Ref.make(initialArgs.pageId)
 
-        yield* engine.attach(node, initialArgs.initialDoc).pipe(Effect.orDie)
+        const attached = yield* engine.attach(node, initialArgs.initialDoc, initialArgs.pageId).pipe(
+          Effect.as(true),
+          Effect.catchTag("EditorEngine.Error", (err) =>
+            Effect.logError("ProseMirror mount failed", err).pipe(Effect.as(false)),
+          ),
+        )
+
+        if (!attached) {
+          return Stream.empty
+        }
 
         const watchChanges = changes.pipe(
           Stream.tap((next) =>
@@ -48,7 +57,15 @@ export const MountProseMirror = Mount.makeStream(
               const prevPageId = yield* Ref.getAndSet(prevPageIdRef, next.pageId)
 
               if (next.pageId !== prevPageId) {
-                yield* engine.dispatch(EditorAction.cases.LoadDoc.make({ doc: next.initialDoc })).pipe(Effect.orDie)
+                yield* engine
+                  .dispatch(
+                    EditorAction.cases.LoadDoc.make({ doc: next.initialDoc, docId: next.pageId }),
+                  )
+                  .pipe(
+                    Effect.catchTag("EditorEngine.Error", (err) =>
+                      Effect.logError("ProseMirror LoadDoc failed", err),
+                    ),
+                  )
               }
             }),
           ),

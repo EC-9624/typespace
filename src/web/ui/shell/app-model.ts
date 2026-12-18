@@ -8,13 +8,15 @@ import {
   PageId,
   Theme,
   WorkspaceView,
+  defaultEmptyDoc,
+  defaultFileKind,
   directoryView,
   fileView,
   rootDirectoryView,
   seedFolders,
   seedPages,
 } from "../../../shared/domain/document.ts"
-import { canMoveFolderInto } from "../../../shared/domain/filesystem.ts"
+import { canMoveFolderInto, getFolderAncestors } from "../../../shared/domain/filesystem.ts"
 import {
   PageVersionEntry,
   VersionConflictInfo,
@@ -36,22 +38,40 @@ import { ConnectionStatus, SaveStatus } from "../features/header/header.ts"
 
 export const SAVE_DEBOUNCE_MS = 600
 
+export const UndoTarget = Schema.TaggedUnion({
+  Page: {
+    page: Page,
+    index: Schema.Finite,
+    fallbackPageId: Schema.NullOr(PageId),
+  },
+  Folder: {
+    folder: Folder,
+    index: Schema.Finite,
+    reparentedTo: Schema.NullOr(FolderId),
+    childFolderIds: Schema.Array(FolderId),
+    childPageIds: Schema.Array(PageId),
+  },
+})
+
 export const UndoEntry = Schema.Struct({
   label: Schema.String,
-  folders: Schema.Array(Folder),
-  pages: Schema.Array(Page),
+  target: UndoTarget,
   activePageId: PageId,
-  activeView: Schema.optionalKey(WorkspaceView),
+  activeView: WorkspaceView,
 })
 
 export const AppModel = Schema.Struct({
   theme: Theme,
+  hydrated: Schema.Boolean,
   sidebarOpen: Schema.Boolean,
   mobileViewport: Schema.Boolean,
   titleFocusSeq: Schema.Finite,
   headerScrolled: Schema.Boolean,
   saveStatus: SaveStatus,
   savePending: Schema.Boolean,
+  saveInFlight: Schema.Boolean,
+  saveQueued: Schema.Boolean,
+  dirtyPageId: Schema.NullOr(PageId),
   connectionStatus: ConnectionStatus,
   pendingRemoteRefresh: Schema.Boolean,
   folders: Schema.Array(Folder),
@@ -141,8 +161,10 @@ export class LoadWorkspace extends Command.Service<LoadWorkspace>()("Typespace.L
 
       return () =>
         sync.load.pipe(
-          Effect.catchTag("WorkspaceStorageError", () =>
-            Effect.succeed(WorkspaceLoadResult.make({ snapshot: null, versions: [] })),
+          Effect.catchTag("WorkspaceStorageError", (cause) =>
+            Effect.logWarning("Workspace load failed", cause).pipe(
+              Effect.as(WorkspaceLoadResult.make({ snapshot: null, versions: [] })),
+            ),
           ),
         )
     }),
@@ -193,18 +215,37 @@ export const ScheduleUndoDismiss = Command.make("Typespace.ScheduleUndoDismiss",
   Effect.sleep("5500 millis").pipe(Effect.as(AppMessage.DismissedUndoToast())),
 )
 
+const fallbackSeedPage =
+  seedPages[0] ??
+  Page.make({
+    id: PageId.make("page-1"),
+    folderId: null,
+    kind: defaultFileKind,
+    title: "",
+    doc: defaultEmptyDoc(),
+  })
+
+function readInitialTheme(): Theme {
+  if (typeof document === "undefined") return "light"
+
+  return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light"
+}
+
 export function buildInitialModel(): AppModel {
-  const initialPage = seedPages[0]
-  const initialPageId = initialPage ? initialPage.id : PageId.make("page-1")
+  const initialPageId = fallbackSeedPage.id
 
   return {
-    theme: "light",
+    theme: readInitialTheme(),
+    hydrated: false,
     sidebarOpen: true,
     mobileViewport: false,
     titleFocusSeq: 0,
     headerScrolled: false,
     saveStatus: "idle",
     savePending: false,
+    saveInFlight: false,
+    saveQueued: false,
+    dirtyPageId: null,
     connectionStatus: "silent",
     pendingRemoteRefresh: false,
     folders: [...seedFolders],
@@ -241,7 +282,9 @@ export function withPageVersion(
 
 export function findActivePage(model: AppModel): Page {
   return (
-    model.pages.find((page) => page.id === model.activePageId) ?? model.pages[0] ?? seedPages[0]!
+    model.pages.find((page) => page.id === model.activePageId) ??
+    model.pages[0] ??
+    fallbackSeedPage
   )
 }
 
@@ -298,6 +341,21 @@ export function reorderPageInList(
   )
 }
 
+export function openFolderAncestors(
+  folders: ReadonlyArray<Folder>,
+  folderId: FolderId | null,
+): Array<Folder> {
+  if (folderId === null) return [...folders]
+
+  const ancestorIds = new Set(getFolderAncestors(folders, folderId).map((folder) => folder.id))
+
+  if (ancestorIds.size === 0) return [...folders]
+
+  return folders.map((folder) =>
+    ancestorIds.has(folder.id) && !folder.isOpen ? Folder.make({ ...folder, isOpen: true }) : folder,
+  )
+}
+
 export function moveFolderToParent(
   folders: ReadonlyArray<Folder>,
   folderId: FolderId,
@@ -309,15 +367,11 @@ export function moveFolderToParent(
 
   if (!current || current.parentId === parentId) return null
 
-  return folders.map((folder) => {
-    if (folder.id === folderId) return Folder.make({ ...folder, parentId })
+  const reparented = folders.map((folder) =>
+    folder.id === folderId ? Folder.make({ ...folder, parentId }) : folder,
+  )
 
-    if (parentId !== null && folder.id === parentId) {
-      return Folder.make({ ...folder, isOpen: true })
-    }
-
-    return folder
-  })
+  return openFolderAncestors(reparented, parentId)
 }
 
 export function reorderFolderInList(

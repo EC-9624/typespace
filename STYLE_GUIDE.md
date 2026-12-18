@@ -131,7 +131,7 @@ const table = sqliteTable("session", {
   - Pure logic / helpers (`export.ts`, `filesystem.ts`, `block-commands.ts`): export named pure functions (primary export matching filename when the module represents one main function).
   - Effect services (`media-client.ts`, `workspace-sync.ts`): export the `Context.Service` tag (`ClientMediaService`, `EditorEngineService`) and explicit `Layer` constructors (`localMediaClientLayer`, `httpMediaClientLayer`).
   - UI features (`sidebar.ts`, `search-palette.ts`): export the `Html.component` (`Sidebar`, `SearchPalette`) and its `Events` schema (`SidebarEvents`, `SearchPaletteEvents`); stateless views (`header.ts`, `undo-toast.ts`) export a pure `render*` helper.
-  - Thin wiring & pure declarations (`schema.ts`, `contract.ts`, `contracts.ts`, `typespace-api.ts`, `services.ts`, `main.ts`, `index.ts`, thin `features/*/handler.ts`): no standalone unit test file required.
+  - Thin wiring & pure declarations (`src/server/db/schema.ts`, `contract.ts`, `contracts.ts`, `typespace-api.ts`, `services.ts`, `main.ts`, `index.ts`, `api-handlers.ts`, thin route files): no standalone unit test file required (covered via `tsc`, repository tests, and `router.test.ts`).
 - **No internal barrel re-exports**: Import symbols directly from their owning leaf module instead of re-exporting them through sibling components.
 
 ### Testing

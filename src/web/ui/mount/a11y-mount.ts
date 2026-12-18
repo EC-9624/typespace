@@ -2,28 +2,35 @@ import { Effect, Predicate, Schema, Stream } from "effect"
 import { Component, Mount } from "effect/ui"
 
 export interface FocusableNode {
+  readonly isConnected?: boolean | undefined
+  readonly disabled?: boolean | undefined
   focus(options?: { readonly preventScroll?: boolean }): void
   setAttribute(name: string, value: string): void
   getAttribute(name: string): string | null
   hasAttribute(name: string): boolean
   contains(target: Node | FocusableNode | null): boolean
   querySelectorAll(selector: string): Iterable<FocusableNode>
+  closest?(selector: string): Element | FocusableNode | null
+  checkVisibility?(options?: CheckVisibilityOptions): boolean
 }
 
 export interface KeyNavEvent {
   readonly key: string
   readonly shiftKey: boolean
+  readonly altKey: boolean
+  readonly ctrlKey: boolean
+  readonly metaKey: boolean
   preventDefault(): void
   stopPropagation(): void
 }
 
 const FOCUSABLE_SELECTOR = [
-  "a[href]",
-  "button:not([disabled]):not([aria-disabled='true'])",
-  "input:not([disabled]):not([type='hidden'])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  "[tabindex]:not([tabindex='-1'])",
+  "a[href]:not([aria-disabled='true']):not([tabindex='-1'])",
+  "button:not([disabled]):not([aria-disabled='true']):not([tabindex='-1'])",
+  "input:not([disabled]):not([type='hidden']):not([tabindex='-1'])",
+  "select:not([disabled]):not([tabindex='-1'])",
+  "textarea:not([disabled]):not([tabindex='-1'])",
+  "[tabindex]:not([tabindex='-1']):not([disabled]):not([aria-disabled='true'])",
 ].join(", ")
 
 const MENU_ITEM_SELECTOR = [
@@ -33,6 +40,8 @@ const MENU_ITEM_SELECTOR = [
 ].join(", ")
 
 const TOOLBAR_BUTTON_SELECTOR = "button:not([disabled]):not([aria-disabled='true'])"
+
+const UNREACHABLE_ANCESTOR_SELECTOR = "[inert], [aria-hidden='true'], [hidden]"
 
 export const MountAutoFocus = Mount.make(
   "Typespace.AutoFocus",
@@ -72,13 +81,20 @@ export const MountModalTrap = Mount.make(
 
       focusElement(findInitialFocusTarget(node) ?? node)
 
-      node.addEventListener("keydown", (event) => handleModalTabKey(event, node), {
-        signal: controller.signal,
-      })
+      if (typeof document !== "undefined") {
+        document.addEventListener(
+          "keydown",
+          (event) => {
+            if (!node.isConnected) return
+            handleModalTabKey(event, node)
+          },
+          { signal: controller.signal },
+        )
+      }
 
       return () => {
         controller.abort()
-        restoreFocusElement(previous)
+        restoreFocusIfNeeded(node, previous)
       }
     }),
 )
@@ -92,11 +108,9 @@ export const MountMenuFocus = Mount.make(
     mountDomEffect(changes, () => {
       const previous = captureActiveElement()
       const controller = new AbortController()
-      const firstItem = queryNodes(node, MENU_ITEM_SELECTOR)[0]
+      const firstItem = getAvailableNodes(node, MENU_ITEM_SELECTOR)[0]
 
-      if (firstItem) {
-        focusElement(firstItem)
-      }
+      focusElement(firstItem ?? node)
 
       node.addEventListener("keydown", (event) => handleMenuArrowKeys(event, node), {
         signal: controller.signal,
@@ -126,15 +140,32 @@ export const MountToolbarFocus = Mount.make(
       node.addEventListener(
         "focusin",
         (event) => {
-          if (event.target instanceof HTMLElement) {
+          if (
+            Predicate.isFunction(globalThis.HTMLElement) &&
+            event.target instanceof globalThis.HTMLElement
+          ) {
             syncToolbarTabIndexes(node, event.target)
           }
         },
         { signal: controller.signal },
       )
 
+      const observer = Predicate.isFunction(globalThis.MutationObserver)
+        ? new globalThis.MutationObserver(() => syncToolbarTabIndexes(node))
+        : null
+
+      if (observer) {
+        observer.observe(node, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["disabled", "aria-disabled"],
+        })
+      }
+
       return () => {
         controller.abort()
+        observer?.disconnect()
       }
     }),
 )
@@ -146,8 +177,8 @@ export const MountScrollActiveOption = Mount.make(
       activeIndex: Schema.Finite,
     },
   },
-  (node: HTMLElement, initialArgs, changes) =>
-    mountSyncArgs(initialArgs, changes, () => scrollActiveOptionIntoView(node)),
+  (node: HTMLElement, _initialArgs, changes) =>
+    mountSyncArgs(changes, () => scrollActiveOptionIntoView(node)),
 )
 
 export const MountTitleField = Mount.make(
@@ -158,17 +189,22 @@ export const MountTitleField = Mount.make(
       focusSeq: Schema.Finite,
     },
   },
-  (node: HTMLElement, initialArgs, changes) => {
+  (node: HTMLElement, _initialArgs, changes) => {
     const state = { lastFocusSeq: 0 }
 
-    return mountSyncArgs(initialArgs, changes, (args) => {
-      syncTextareaHeight(node)
+    return Effect.acquireUseRelease(
+      Effect.sync(() => attachTextareaResizeObserver(node)),
+      () =>
+        mountSyncArgs(changes, (args) => {
+          syncTextareaHeight(node)
 
-      if (args.focusSeq > state.lastFocusSeq) {
-        state.lastFocusSeq = args.focusSeq
-        focusTitleInput(node)
-      }
-    })
+          if (args.focusSeq > state.lastFocusSeq) {
+            state.lastFocusSeq = args.focusSeq
+            focusTitleInput(node)
+          }
+        }),
+      (disconnect) => Effect.sync(disconnect),
+    )
   },
 )
 
@@ -183,7 +219,7 @@ export function scrollActiveOptionIntoView(container: {
 }
 
 export function handleModalTabKey(event: KeyNavEvent, container: FocusableNode): void {
-  if (event.key !== "Tab") return
+  if (event.key !== "Tab" || hasNavModifier(event)) return
 
   const focusables = getFocusableElements(container)
   const first = focusables[0]
@@ -216,7 +252,7 @@ export function handleModalTabKey(event: KeyNavEvent, container: FocusableNode):
 export function handleMenuArrowKeys(event: KeyNavEvent, menu: FocusableNode): void {
   const target = stepCyclicFocus(
     event,
-    queryNodes(menu, MENU_ITEM_SELECTOR),
+    getAvailableNodes(menu, MENU_ITEM_SELECTOR),
     "ArrowUp",
     "ArrowDown",
     false,
@@ -231,7 +267,7 @@ export function handleMenuArrowKeys(event: KeyNavEvent, menu: FocusableNode): vo
 export function handleToolbarArrowKeys(event: KeyNavEvent, toolbar: FocusableNode): void {
   const target = stepCyclicFocus(
     event,
-    queryNodes(toolbar, TOOLBAR_BUTTON_SELECTOR),
+    getAvailableNodes(toolbar, TOOLBAR_BUTTON_SELECTOR),
     "ArrowLeft",
     "ArrowRight",
     true,
@@ -239,6 +275,7 @@ export function handleToolbarArrowKeys(event: KeyNavEvent, toolbar: FocusableNod
 
   if (target === null) return
 
+  event.stopPropagation()
   syncToolbarTabIndexes(toolbar, target)
   focusElement(target)
 }
@@ -251,14 +288,14 @@ function mountDomEffect<A>(changes: Stream.Stream<A>, attach: () => () => void) 
   )
 }
 
-function mountSyncArgs<A>(initialArgs: A, changes: Stream.Stream<A>, apply: (args: A) => void) {
-  return Effect.gen(function* () {
-    yield* Effect.sync(() => apply(initialArgs))
+function mountSyncArgs<A>(changes: Stream.Stream<A>, apply: (args: A) => void) {
+  return Stream.runForEach(changes, (next) => Effect.sync(() => apply(next))).pipe(
+    Effect.as(Component.noop),
+  )
+}
 
-    yield* Stream.runForEach(changes, (next) => Effect.sync(() => apply(next)))
-
-    return Component.noop
-  })
+function hasNavModifier(event: KeyNavEvent): boolean {
+  return event.altKey || event.ctrlKey || event.metaKey
 }
 
 function stepCyclicFocus(
@@ -268,6 +305,8 @@ function stepCyclicFocus(
   nextKey: string,
   requireActive: boolean,
 ): FocusableNode | null {
+  if (hasNavModifier(event)) return null
+
   const step =
     event.key === "Home"
       ? "first"
@@ -307,12 +346,13 @@ function captureActiveElement(): FocusableNode | null {
 
   const active = document.activeElement
 
+  if (active === null || active === document.body) return null
+
   if (
-    active &&
-    Predicate.isFunction(globalThis.HTMLElement) &&
-    active instanceof globalThis.HTMLElement
+    (Predicate.isFunction(globalThis.HTMLElement) && active instanceof globalThis.HTMLElement) ||
+    (Predicate.isFunction(globalThis.SVGElement) && active instanceof globalThis.SVGElement)
   ) {
-    return active
+    return Predicate.isFunction(active.focus) ? active : null
   }
 
   return null
@@ -324,10 +364,37 @@ function focusElement(element: FocusableNode): void {
   }
 }
 
-function restoreFocusElement(previous: FocusableNode | null): void {
-  if (previous === null) return
+function isElementUnavailable(element: FocusableNode): boolean {
+  if (element.isConnected === false) return true
 
-  if ("isConnected" in previous && previous.isConnected === false) return
+  if (element.disabled === true || element.hasAttribute("disabled")) return true
+
+  if (element.getAttribute("aria-disabled") === "true") return true
+
+  if (
+    element.hasAttribute("inert") ||
+    element.hasAttribute("hidden") ||
+    element.getAttribute("aria-hidden") === "true"
+  ) {
+    return true
+  }
+
+  if (
+    Predicate.isFunction(element.closest) &&
+    element.closest(UNREACHABLE_ANCESTOR_SELECTOR) !== null
+  ) {
+    return true
+  }
+
+  if (Predicate.isFunction(element.checkVisibility) && element.checkVisibility() === false) {
+    return true
+  }
+
+  return false
+}
+
+function restoreFocusElement(previous: FocusableNode | null): void {
+  if (previous === null || isElementUnavailable(previous)) return
 
   focusElement(previous)
 }
@@ -343,9 +410,9 @@ function restoreFocusIfNeeded(container: FocusableNode, previous: FocusableNode 
 }
 
 function findInitialFocusTarget(container: HTMLElement): FocusableNode | null {
-  const auto = container.querySelector<HTMLElement>("[autofocus], [data-autofocus='true']")
+  const auto = getAvailableNodes(container, "[autofocus], [data-autofocus='true']")[0]
 
-  if (auto) return auto
+  if (auto !== undefined) return auto
 
   return getFocusableElements(container)[0] ?? null
 }
@@ -354,35 +421,74 @@ function queryNodes(container: FocusableNode, selector: string): Array<Focusable
   return Array.from(container.querySelectorAll(selector))
 }
 
+function getAvailableNodes(container: FocusableNode, selector: string): Array<FocusableNode> {
+  return queryNodes(container, selector).filter((el) => !isElementUnavailable(el))
+}
+
 function getFocusableElements(container: FocusableNode): Array<FocusableNode> {
-  return queryNodes(container, FOCUSABLE_SELECTOR).filter(
-    (el) => !el.hasAttribute("inert") && el.getAttribute("aria-hidden") !== "true",
-  )
+  return getAvailableNodes(container, FOCUSABLE_SELECTOR)
 }
 
 function syncToolbarTabIndexes(toolbar: FocusableNode, activeTarget?: FocusableNode): void {
-  const buttons = queryNodes(toolbar, TOOLBAR_BUTTON_SELECTOR)
+  const buttons = getAvailableNodes(toolbar, TOOLBAR_BUTTON_SELECTOR)
+  const allButtons = queryNodes(toolbar, "button")
+
+  allButtons.forEach((button) => {
+    if (!buttons.includes(button) && button.getAttribute("tabindex") === "0") {
+      button.setAttribute("tabindex", "-1")
+    }
+  })
+
   const first = buttons[0]
 
   if (first === undefined) return
 
-  const target = activeTarget && buttons.includes(activeTarget) ? activeTarget : first
+  const active = captureActiveElement()
+  const current = buttons.find((button) => button.getAttribute("tabindex") === "0")
+
+  const target =
+    activeTarget && buttons.includes(activeTarget)
+      ? activeTarget
+      : active && buttons.includes(active)
+        ? active
+        : current ?? first
 
   buttons.forEach((button) => {
     button.setAttribute("tabindex", button === target ? "0" : "-1")
   })
 }
 
-function syncTextareaHeight(node: HTMLElement): void {
-  if (
+function supportsFieldSizing(): boolean {
+  return (
     typeof CSS !== "undefined" &&
     Predicate.isFunction(CSS.supports) &&
     CSS.supports("field-sizing", "content")
-  ) {
-    return
+  )
+}
+
+function attachTextareaResizeObserver(node: HTMLElement): () => void {
+  if (supportsFieldSizing() || !Predicate.isFunction(globalThis.ResizeObserver)) {
+    return () => undefined
   }
 
-  if (node instanceof HTMLTextAreaElement) {
+  const observer = new globalThis.ResizeObserver(() => {
+    syncTextareaHeight(node)
+  })
+
+  observer.observe(node)
+
+  return () => {
+    observer.disconnect()
+  }
+}
+
+function syncTextareaHeight(node: HTMLElement): void {
+  if (supportsFieldSizing()) return
+
+  if (
+    Predicate.isFunction(globalThis.HTMLTextAreaElement) &&
+    node instanceof globalThis.HTMLTextAreaElement
+  ) {
     node.style.height = "auto"
     node.style.height = `${node.scrollHeight}px`
   }
@@ -391,7 +497,13 @@ function syncTextareaHeight(node: HTMLElement): void {
 function focusTitleInput(node: HTMLElement): void {
   focusElement(node)
 
-  if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) {
+  const isTextField =
+    (Predicate.isFunction(globalThis.HTMLTextAreaElement) &&
+      node instanceof globalThis.HTMLTextAreaElement) ||
+    (Predicate.isFunction(globalThis.HTMLInputElement) &&
+      node instanceof globalThis.HTMLInputElement)
+
+  if (isTextField) {
     const end = node.value.length
     node.setSelectionRange(end, end)
   }

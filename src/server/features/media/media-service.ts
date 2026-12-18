@@ -1,8 +1,7 @@
-import { rmSync } from "node:fs"
+import { mkdir, rename, unlink } from "node:fs/promises"
 import path from "node:path"
 import { and, eq, inArray, lte } from "drizzle-orm"
-import { Effect, Layer, Option, Schema } from "effect"
-import { PageId, WorkspaceId } from "../../../shared/domain/document.ts"
+import { Clock, Effect, Layer, Option, Schema } from "effect"
 import {
   AllowedMediaMime,
   MAX_MEDIA_BYTE_SIZE,
@@ -13,14 +12,19 @@ import {
 import {
   InvalidMediaError,
   MediaNotFoundError,
-  type WorkspaceStorageError,
+  WorkspaceStorageError,
 } from "../../../shared/domain/workspace.ts"
-import { MediaService, tryStorage, tryStoragePromise } from "../../services.ts"
 import { DbService } from "../../db/client.ts"
 import { media_assets } from "../../db/schema.ts"
+import { MediaService, tryStorage, tryStoragePromise } from "../../services.ts"
 
 const decodeAllowedMime = Schema.decodeUnknownOption(AllowedMediaMime)
+const decodeMediaRecordSchema = Schema.decodeUnknownEffect(MediaAssetRecord)
+const isEnoent = Schema.is(Schema.Struct({ code: Schema.Literal("ENOENT") }))
+
 const DEFAULT_ORPHAN_MAX_AGE_MS = 24 * 60 * 60 * 1000
+const MAX_FTYP_COMPATIBLE_BRANDS = 1024
+const UNSAFE_KEY_CHARS = /[\\?#\s]/
 
 const MIME_EXTENSIONS: Record<AllowedMediaMime, string> = {
   "image/jpeg": "jpg",
@@ -42,13 +46,14 @@ const MAGIC_SIGNATURES: ReadonlyArray<{
 ]
 
 const FTYP_SIGNATURE = [0x66, 0x74, 0x79, 0x70]
-const AVIF_BRANDS = new Set(["avif", "avis", "mif1"])
+const AVIF_DIRECT_BRANDS = new Set(["avif", "avis"])
+const AVIF_CONTAINER_BRANDS = new Set(["mif1", "msf1", "miaf"])
 
 interface MediaBlobStore {
   readonly write: (key: string, bytes: Uint8Array) => Effect.Effect<void, WorkspaceStorageError>
   readonly exists: (key: string) => Effect.Effect<boolean, WorkspaceStorageError>
   readonly read: (key: string) => Effect.Effect<Uint8Array | null, WorkspaceStorageError>
-  readonly remove: (key: string) => Effect.Effect<void>
+  readonly remove: (key: string) => Effect.Effect<void, WorkspaceStorageError>
 }
 
 export function sqliteMediaServiceLayer(
@@ -58,7 +63,12 @@ export function sqliteMediaServiceLayer(
     MediaService,
     Effect.gen(function* () {
       const db = yield* DbService
-      const blobs = mediaDir === undefined ? memoryBlobStore() : diskBlobStore(mediaDir)
+      const trimmedMediaDir = mediaDir?.trim()
+
+      const blobs =
+        trimmedMediaDir !== undefined && trimmedMediaDir.length > 0
+          ? diskBlobStore(trimmedMediaDir)
+          : memoryBlobStore()
 
       const findSafeAsset = (assetId: string, operation: string) =>
         Effect.gen(function* () {
@@ -73,12 +83,27 @@ export function sqliteMediaServiceLayer(
           return row
         })
 
+      const requirePendingAsset = (assetId: string) =>
+        Effect.gen(function* () {
+          const row = yield* findSafeAsset(assetId, "media.upload.lookup")
+
+          if (row.status !== "pending") {
+            return yield* new InvalidMediaError({
+              reason: "Media asset is no longer pending upload",
+            })
+          }
+
+          return row
+        })
+
       const presign = Effect.fn("SqliteMediaService.presign")(function* (input: PresignMediaInput) {
         const prepared = preparePresign(input)
 
         if (prepared instanceof InvalidMediaError) {
           return yield* prepared
         }
+
+        const nowMillis = yield* Clock.currentTimeMillis
 
         yield* tryStorage("media.presign", () =>
           db
@@ -94,7 +119,7 @@ export function sqliteMediaServiceLayer(
               width: input.width ?? null,
               height: input.height ?? null,
               status: "pending",
-              created_at: new Date(),
+              created_at: new Date(nowMillis),
             })
             .run(),
         )
@@ -102,43 +127,80 @@ export function sqliteMediaServiceLayer(
         return prepared.result
       })
 
+      const assertPendingUpload = Effect.fn("SqliteMediaService.assertPendingUpload")(function* (
+        assetId: string,
+      ) {
+        yield* requirePendingAsset(assetId)
+      })
+
       const upload = Effect.fn("SqliteMediaService.upload")(function* (
         assetId: string,
         bytes: Uint8Array,
         contentType: string | null,
       ) {
-        const row = yield* findSafeAsset(assetId, "media.upload.lookup")
-        const invalid = validateUploadPayload(bytes, parseStoredMime(row.mime_type), contentType)
+        const row = yield* requirePendingAsset(assetId)
+        const expectedMime = yield* decodeStoredMime("media.upload.mime", row.mime_type)
+        const invalid = validateUploadPayload(bytes, expectedMime, contentType)
 
         if (invalid !== null) {
           return yield* invalid
         }
 
         yield* blobs.write(row.storage_key, bytes)
+
+        const updated = yield* tryStorage("media.upload.updateSize", () =>
+          db
+            .update(media_assets)
+            .set({ byte_size: bytes.byteLength })
+            .where(and(eq(media_assets.id, assetId), eq(media_assets.status, "pending")))
+            .returning({ id: media_assets.id })
+            .get(),
+        )
+
+        if (!updated) {
+          return yield* new InvalidMediaError({
+            reason: "Media asset is no longer pending upload",
+          })
+        }
       })
 
       const confirm = Effect.fn("SqliteMediaService.confirm")(function* (assetId: string) {
         const existing = yield* findSafeAsset(assetId, "media.confirm.lookup")
+
+        if (existing.status === "orphaned") {
+          return yield* new InvalidMediaError({ reason: "Media asset has been orphaned" })
+        }
+
         const exists = yield* blobs.exists(existing.storage_key)
 
         if (!exists) {
           return yield* new InvalidMediaError({ reason: "Media payload has not been uploaded" })
         }
 
+        if (existing.status === "ready") {
+          return yield* decodeMediaRecord("media.confirm", existing)
+        }
+
         const updated = yield* tryStorage("media.confirm", () =>
           db
             .update(media_assets)
             .set({ status: "ready" })
-            .where(eq(media_assets.id, assetId))
+            .where(and(eq(media_assets.id, assetId), eq(media_assets.status, "pending")))
             .returning()
             .get(),
         )
 
         if (!updated) {
-          return yield* new MediaNotFoundError({ assetId })
+          const current = yield* findSafeAsset(assetId, "media.confirm.recheck")
+
+          if (current.status === "ready") {
+            return yield* decodeMediaRecord("media.confirm", current)
+          }
+
+          return yield* new InvalidMediaError({ reason: "Media asset is no longer pending" })
         }
 
-        return toMediaRecord(updated)
+        return yield* decodeMediaRecord("media.confirm", updated)
       })
 
       const readObject = Effect.fn("SqliteMediaService.readObject")(function* (storageKey: string) {
@@ -159,44 +221,79 @@ export function sqliteMediaServiceLayer(
           return yield* new MediaNotFoundError({ assetId: storageKey })
         }
 
+        const mimeType = yield* decodeStoredMime("media.read.mime", row.mime_type)
         const bytes = yield* blobs.read(storageKey)
 
         if (bytes === null) {
           return yield* new MediaNotFoundError({ assetId: storageKey })
         }
 
-        return { bytes, mimeType: parseStoredMime(row.mime_type) }
+        return { bytes, mimeType }
       })
 
       const cleanupOrphans = Effect.fn("SqliteMediaService.cleanupOrphans")(function* (
         olderThanMs = DEFAULT_ORPHAN_MAX_AGE_MS,
       ) {
-        const cutoff = new Date(Date.now() - olderThanMs)
+        const nowMillis = yield* Clock.currentTimeMillis
+        const cutoff = new Date(nowMillis - olderThanMs)
 
-        const expired = yield* tryStorage("media.cleanupOrphans", () =>
-          db
-            .delete(media_assets)
-            .where(
-              and(
-                inArray(media_assets.status, ["pending", "orphaned"]),
-                lte(media_assets.created_at, cutoff),
-              ),
+        // Phase 1: mark expired rows `orphaned` atomically so concurrent upload/confirm cannot race with blob removal.
+        const expired = yield* tryStorage("media.cleanupOrphans.mark", () =>
+          db.transaction(
+            (tx) =>
+              tx
+                .update(media_assets)
+                .set({ status: "orphaned" })
+                .where(
+                  and(
+                    inArray(media_assets.status, ["pending", "orphaned"]),
+                    lte(media_assets.created_at, cutoff),
+                  ),
+                )
+                .returning({
+                  id: media_assets.id,
+                  storage_key: media_assets.storage_key,
+                })
+                .all(),
+            { behavior: "immediate" },
+          ),
+        )
+
+        // Phase 2: remove each blob before deleting its row; log per-file failures without aborting remaining sweeps.
+        const counts = yield* Effect.forEach(expired, (row) =>
+          Effect.gen(function* () {
+            if (validateSafeStorageKey(row.storage_key)) {
+              yield* blobs.remove(row.storage_key)
+            }
+
+            yield* tryStorage("media.cleanupOrphans.deleteRow", () =>
+              db
+                .delete(media_assets)
+                .where(and(eq(media_assets.id, row.id), eq(media_assets.status, "orphaned")))
+                .run(),
             )
-            .returning({ storage_key: media_assets.storage_key })
-            .all(),
+
+            return 1
+          }).pipe(
+            Effect.catchTag("WorkspaceStorageError", (err) =>
+              Effect.logWarning(`Failed to remove expired media asset ${row.id}`, err).pipe(
+                Effect.as(0),
+              ),
+            ),
+          ),
         )
 
-        yield* Effect.forEach(
-          expired,
-          (row) =>
-            validateSafeStorageKey(row.storage_key) ? blobs.remove(row.storage_key) : Effect.void,
-          { discard: true },
-        )
-
-        return expired.length
+        return counts.reduce((total, count) => total + count, 0)
       })
 
-      return MediaService.of({ presign, upload, confirm, readObject, cleanupOrphans })
+      return MediaService.of({
+        presign,
+        assertPendingUpload,
+        upload,
+        confirm,
+        readObject,
+        cleanupOrphans,
+      })
     }),
   )
 }
@@ -219,25 +316,77 @@ function memoryBlobStore(): MediaBlobStore {
 }
 
 function diskBlobStore(mediaDir: string): MediaBlobStore {
+  const resolvedRoot = path.resolve(mediaDir)
+
+  const resolveSafePath = (
+    operation: string,
+    key: string,
+  ): Effect.Effect<string, WorkspaceStorageError> => {
+    const candidate = path.resolve(resolvedRoot, key)
+
+    if (!candidate.startsWith(`${resolvedRoot}${path.sep}`)) {
+      return Effect.fail(
+        new WorkspaceStorageError({
+          operation,
+          cause: new Error(`Storage key escapes media directory: ${key}`),
+        }),
+      )
+    }
+
+    return Effect.succeed(candidate)
+  }
+
   return {
     write: (key, bytes) =>
-      tryStoragePromise("media.upload.write", () => Bun.write(path.join(mediaDir, key), bytes)).pipe(
-        Effect.asVoid,
-      ),
+      Effect.gen(function* () {
+        const targetPath = yield* resolveSafePath("media.upload.write", key)
+        const tempPath = `${targetPath}.${crypto.randomUUID()}.tmp`
+
+        yield* tryStoragePromise("media.upload.write", async () => {
+          await mkdir(path.dirname(targetPath), { recursive: true })
+          await Bun.write(tempPath, bytes)
+
+          await rename(tempPath, targetPath).catch(async (cause) => {
+            await unlink(tempPath).catch(() => undefined)
+            throw cause
+          })
+        })
+      }),
     exists: (key) =>
-      tryStoragePromise("media.confirm.exists", () => Bun.file(path.join(mediaDir, key)).exists()),
+      Effect.gen(function* () {
+        const targetPath = yield* resolveSafePath("media.confirm.exists", key)
+
+        return yield* tryStoragePromise("media.confirm.exists", () =>
+          Bun.file(targetPath).exists(),
+        )
+      }),
     read: (key) =>
       Effect.gen(function* () {
-        const file = Bun.file(path.join(mediaDir, key))
-        const exists = yield* tryStoragePromise("media.read.exists", () => file.exists())
+        const targetPath = yield* resolveSafePath("media.read.bytes", key)
 
-        if (!exists) return null
+        return yield* tryStoragePromise("media.read.bytes", () =>
+          Bun.file(targetPath)
+            .bytes()
+            .catch((cause) => {
+              if (isEnoent(cause)) return null
 
-        return yield* tryStoragePromise("media.read.bytes", () => file.bytes())
+              throw cause
+            }),
+        )
       }),
     remove: (key) =>
-      Effect.sync(() => {
-        rmSync(path.join(mediaDir, key), { force: true })
+      Effect.gen(function* () {
+        const targetPath = yield* resolveSafePath("media.cleanup.remove", key)
+
+        yield* tryStoragePromise("media.cleanup.remove", () =>
+          Bun.file(targetPath)
+            .delete()
+            .catch((cause) => {
+              if (isEnoent(cause)) return undefined
+
+              throw cause
+            }),
+        )
       }),
   }
 }
@@ -250,13 +399,21 @@ function preparePresign(input: PresignMediaInput) {
   }
 
   if (
-    !Number.isFinite(input.byteSize) ||
+    !Number.isInteger(input.byteSize) ||
     input.byteSize <= 0 ||
     input.byteSize > MAX_MEDIA_BYTE_SIZE
   ) {
     return new InvalidMediaError({
-      reason: `Image size must be between 1 byte and ${MAX_MEDIA_BYTE_SIZE} bytes`,
+      reason: `Image size must be an integer between 1 byte and ${MAX_MEDIA_BYTE_SIZE} bytes`,
     })
+  }
+
+  if (input.width !== undefined && (!Number.isInteger(input.width) || input.width <= 0)) {
+    return new InvalidMediaError({ reason: "Image width must be a positive integer" })
+  }
+
+  if (input.height !== undefined && (!Number.isInteger(input.height) || input.height <= 0)) {
+    return new InvalidMediaError({ reason: "Image height must be a positive integer" })
   }
 
   const assetId = crypto.randomUUID()
@@ -278,18 +435,65 @@ function preparePresign(input: PresignMediaInput) {
   }
 }
 
-function parseStoredMime(mimeType: string): AllowedMediaMime {
-  return Option.getOrElse(decodeAllowedMime(mimeType), () => "image/png" as const)
+function decodeStoredMime(
+  operation: string,
+  mimeType: string,
+): Effect.Effect<AllowedMediaMime, WorkspaceStorageError> {
+  const decoded = decodeAllowedMime(mimeType)
+
+  if (Option.isNone(decoded)) {
+    return Effect.fail(
+      new WorkspaceStorageError({
+        operation,
+        cause: new Error(`Invalid stored media MIME type: ${mimeType}`),
+      }),
+    )
+  }
+
+  return Effect.succeed(decoded.value)
+}
+
+function decodeMediaRecord(
+  operation: string,
+  row: typeof media_assets.$inferSelect,
+): Effect.Effect<MediaAssetRecord, WorkspaceStorageError> {
+  return decodeMediaRecordSchema({
+    id: row.id,
+    workspaceId: row.workspace_id,
+    pageId: row.page_id,
+    storageKey: row.storage_key,
+    publicUrl: row.public_url,
+    mimeType: row.mime_type,
+    byteSize: row.byte_size,
+    width: row.width,
+    height: row.height,
+    status: row.status,
+    createdAt: row.created_at.toISOString(),
+  }).pipe(Effect.mapError((cause) => new WorkspaceStorageError({ operation, cause })))
+}
+
+function hasControlChar(value: string): boolean {
+  return Array.from(value).some((char) => {
+    const code = char.charCodeAt(0)
+
+    return code <= 0x1f || code === 0x7f
+  })
 }
 
 function validateSafeStorageKey(storageKey: string): boolean {
-  if (storageKey.length === 0 || storageKey.startsWith("/") || storageKey.includes("\\")) {
+  if (
+    storageKey.length === 0 ||
+    UNSAFE_KEY_CHARS.test(storageKey) ||
+    hasControlChar(storageKey)
+  ) {
     return false
   }
 
-  return !storageKey
-    .split("/")
-    .some((segment) => segment.length === 0 || segment === "." || segment === "..")
+  const segments = storageKey.split("/")
+
+  if (segments.length !== 2) return false
+
+  return segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..")
 }
 
 function validateUploadPayload(
@@ -329,6 +533,15 @@ function matchesBytes(bytes: Uint8Array, offset: number, signature: ReadonlyArra
   )
 }
 
+function readFourCc(bytes: Uint8Array, offset: number): string {
+  return String.fromCharCode(
+    bytes[offset] ?? 0,
+    bytes[offset + 1] ?? 0,
+    bytes[offset + 2] ?? 0,
+    bytes[offset + 3] ?? 0,
+  )
+}
+
 function detectImageMimeFromMagicBytes(bytes: Uint8Array): AllowedMediaMime | null {
   const matched = MAGIC_SIGNATURES.find((entry) =>
     entry.checks.every((check) => matchesBytes(bytes, check[0], check[1])),
@@ -336,27 +549,28 @@ function detectImageMimeFromMagicBytes(bytes: Uint8Array): AllowedMediaMime | nu
 
   if (matched) return matched.mime
 
-  if (bytes.byteLength >= 12 && matchesBytes(bytes, 4, FTYP_SIGNATURE)) {
-    const brand = String.fromCharCode(...bytes.subarray(8, 12))
-
-    if (AVIF_BRANDS.has(brand)) return "image/avif"
+  if (bytes.byteLength < 16 || !matchesBytes(bytes, 4, FTYP_SIGNATURE)) {
+    return null
   }
 
-  return null
-}
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const boxSize = view.getUint32(0, false)
 
-function toMediaRecord(row: typeof media_assets.$inferSelect): MediaAssetRecord {
-  return MediaAssetRecord.make({
-    id: row.id,
-    workspaceId: WorkspaceId.make(row.workspace_id),
-    pageId: row.page_id !== null ? PageId.make(row.page_id) : null,
-    storageKey: row.storage_key,
-    publicUrl: row.public_url,
-    mimeType: parseStoredMime(row.mime_type),
-    byteSize: row.byte_size,
-    width: row.width ?? null,
-    height: row.height ?? null,
-    status: row.status,
-    createdAt: row.created_at.toISOString(),
-  })
+  if (boxSize < 16 || boxSize > bytes.byteLength || boxSize % 4 !== 0) {
+    return null
+  }
+
+  const majorBrand = readFourCc(bytes, 8)
+
+  if (AVIF_DIRECT_BRANDS.has(majorBrand)) return "image/avif"
+
+  if (!AVIF_CONTAINER_BRANDS.has(majorBrand)) return null
+
+  const brandCount = Math.min((boxSize - 16) / 4, MAX_FTYP_COMPATIBLE_BRANDS)
+
+  const hasAvifBrand = Array.from({ length: brandCount }, (_, index) =>
+    readFourCc(bytes, 16 + index * 4),
+  ).some((brand) => AVIF_DIRECT_BRANDS.has(brand))
+
+  return hasAvifBrand ? "image/avif" : null
 }

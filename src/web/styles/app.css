@@ -1,5 +1,8 @@
 @import "tailwindcss";
+@import "prosemirror-view/style/prosemirror.css";
 @import "./tokens.css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 html,
 body,
@@ -103,10 +106,14 @@ html[data-theme-switching="true"] *::after {
 }
 
 @media (max-width: 767px) {
+  .typespace-sidebar-backdrop {
+    z-index: 55;
+  }
+
   .typespace-sidebar-shell {
     position: fixed;
     inset: 0 auto 0 0;
-    z-index: 50;
+    z-index: 60;
     width: 240px;
     justify-content: flex-start;
     overflow: visible;
@@ -141,11 +148,13 @@ html[data-theme-switching="true"] *::after {
 @keyframes popIn {
   from {
     opacity: 0;
-    transform: translateY(4px) scale(0.985);
+    translate: 0 4px;
+    scale: 0.985;
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    translate: 0 0;
+    scale: 1;
   }
 }
 
@@ -161,17 +170,12 @@ html[data-theme-switching="true"] *::after {
 @keyframes toastIn {
   from {
     opacity: 0;
-    transform: translate(-50%, 8px) scale(0.98);
+    transform: translateY(8px) scale(0.98);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0) scale(1);
+    transform: translateY(0) scale(1);
   }
-}
-
-.typespace-saving-delay {
-  opacity: 0;
-  animation: fadeIn 180ms ease 300ms forwards;
 }
 
 @keyframes savedFade {
@@ -184,22 +188,18 @@ html[data-theme-switching="true"] *::after {
   }
 }
 
-.typespace-saved-flash {
-  animation: savedFade 1.8s ease-out forwards;
-}
-
 @media (prefers-reduced-motion: no-preference) {
   .typespace-sidebar-backdrop {
     transition: opacity 200ms ease;
   }
 
   .typespace-sidebar-shell {
-    transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: width 220ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   .typespace-sidebar-panel {
     transition:
-      translate 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      translate 220ms cubic-bezier(0.16, 1, 0.3, 1),
       opacity 180ms ease;
   }
 
@@ -217,6 +217,15 @@ html[data-theme-switching="true"] *::after {
 
   .typespace-toast-in {
     animation: toastIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .typespace-saving-delay {
+    opacity: 0;
+    animation: fadeIn 180ms ease 300ms forwards;
+  }
+
+  .typespace-saved-flash {
+    animation: savedFade 1.8s ease-out forwards;
   }
 
   .typespace-gutter {
@@ -277,6 +286,16 @@ html[data-theme-switching="true"] *::after {
   letter-spacing: -0.015em;
   margin: 1.35rem 0 0.35rem;
   scroll-margin-top: 72px;
+}
+
+@media (max-width: 767px) {
+  .ProseMirror h1 {
+    font-size: 24px;
+  }
+
+  .ProseMirror h2 {
+    font-size: 19px;
+  }
 }
 
 .ProseMirror blockquote {
@@ -353,6 +372,10 @@ html[data-theme-switching="true"] *::after {
   border-radius: 999px;
 }
 
+.ProseMirror-selectednode {
+  outline: none;
+}
+
 .ProseMirror hr.ProseMirror-selectednode {
   border-top-color: var(--ed-accent);
   box-shadow: 0 0 0 2px var(--ed-accent-soft);
@@ -379,6 +402,7 @@ html[data-theme-switching="true"] *::after {
   #workspace-scroll::-webkit-scrollbar,
   .typespace-scroll::-webkit-scrollbar {
     width: 7px;
+    height: 7px;
   }
 
   #workspace-scroll::-webkit-scrollbar-track,
@@ -388,12 +412,12 @@ html[data-theme-switching="true"] *::after {
 
   #workspace-scroll::-webkit-scrollbar-thumb,
   .typespace-scroll::-webkit-scrollbar-thumb {
-    background: var(--ed-border);
+    background: var(--ed-border-strong);
     border-radius: 999px;
   }
 
   #workspace-scroll::-webkit-scrollbar-thumb:hover,
   .typespace-scroll::-webkit-scrollbar-thumb:hover {
-    background: var(--ed-border-strong);
+    background: var(--ed-ink-muted);
   }
 }

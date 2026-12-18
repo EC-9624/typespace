@@ -53,8 +53,40 @@ describe("uiButton", () => {
 
       expect(ghost.html).toContain("text-[var(--ed-ink-2)]")
       expect(subtle.html).toContain("bg-[var(--ed-subtle)]")
-      expect(accent.html).toContain("bg-[var(--ed-accent)]")
+      expect(accent.html).toContain("bg-[var(--ed-accent-bg)] text-[var(--ed-accent-ink)]")
     }),
+  )
+
+  it.effect("renders type button, aria-label, and title attributes", () =>
+    Effect.gen(function* () {
+      const rendered = yield* HtmlServer.renderToHtml(
+        makeButtonHarness({
+          variant: "ghost",
+          label: "Apply link",
+          title: "Apply link (Enter)",
+        }),
+        {},
+      )
+
+      expect(rendered.html).toContain('type="button"')
+      expect(rendered.html).toContain('aria-label="Apply link"')
+      expect(rendered.html).toContain('title="Apply link (Enter)"')
+    }),
+  )
+
+  it.effect("suppresses clicks and applies disabled styling when disabled", () =>
+    Effect.gen(function* () {
+      const scene = yield* HtmlScene.make(
+        makeButtonHarness({ variant: "accent", disabled: true }),
+        {},
+      )
+
+      scene
+        .expect(HtmlLocator.role("button", { name: "Apply" }))
+        .toHaveAttribute("disabled", "")
+        .fire(HtmlLocator.role("button", { name: "Apply" }), "click")
+        .expectIgnored()
+    }).pipe(Effect.scoped),
   )
 
   it.effect("applies size, align, and rounded utility classes", () =>

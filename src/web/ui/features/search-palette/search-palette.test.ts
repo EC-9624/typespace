@@ -80,6 +80,36 @@ describe("searchPages", () => {
 
     expect(hits[0]?.snippet).toBe("Overview Details below.")
   })
+
+  it("matches nested ancestor folder names and exposes the folder path", () => {
+    const parentFolder = Folder.make({
+      id: FolderId.make("fld-parent"),
+      parentId: null,
+      name: "Projects",
+      isOpen: true,
+    })
+
+    const childFolder = Folder.make({
+      id: FolderId.make("fld-child"),
+      parentId: parentFolder.id,
+      name: "Specs",
+      isOpen: true,
+    })
+
+    const nestedPage = Page.make({
+      id: PageId.make("page-nested"),
+      folderId: childFolder.id,
+      kind: defaultFileKind,
+      title: "API Contract",
+      doc: TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] }),
+    })
+
+    const hits = searchPages([nestedPage, pageBeta], [parentFolder, childFolder], "projects")
+
+    expect(hits.map((hit) => ({ id: hit.page.id, folderName: hit.folderName }))).toEqual([
+      { id: nestedPage.id, folderName: "Projects / Specs" },
+    ])
+  })
 })
 
 describe("SearchPalette", () => {
@@ -126,6 +156,8 @@ describe("SearchPalette", () => {
         .expect(HtmlLocator.role("button", { name: "Clear search" }))
         .toBeAbsent()
         .type(input, "sqlite")
+        .expect(HtmlLocator.role("button", { name: "Clear search" }))
+        .toHaveAttribute("tabindex", "-1")
         .click(HtmlLocator.role("button", { name: "Clear search" }))
         .expect(input)
         .toHaveValue("")
@@ -163,6 +195,71 @@ describe("SearchPalette", () => {
         .emitted(SearchPaletteEvents.Closed())
         .click(Locator.testId("search-palette-backdrop"))
         .emitted(SearchPaletteEvents.Closed())
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("wraps selection with ArrowUp and marks the active note indicator with role=img", () =>
+    Effect.gen(function* () {
+      const scene = yield* makePaletteScene()
+      const input = HtmlLocator.label("Search pages")
+
+      scene
+        .expectMount(MountModalTrap({}))
+        .expectMount(MountScrollActiveOption({ activeIndex: 0 }))
+        .expect(HtmlLocator.role("img", { name: "Current note" }))
+        .toExist()
+        .keydown(input, "ArrowUp")
+        .keydown(input, "Enter")
+        .emitted(SearchPaletteEvents.SelectedPage({ pageId: pageBeta.id }))
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("clamps activeIndex when pages shrink before pressing Enter", () =>
+    Effect.gen(function* () {
+      const pageGamma = Page.make({
+        id: PageId.make("page-c"),
+        folderId: null,
+        kind: defaultFileKind,
+        title: "Third Note",
+        doc: TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] }),
+      })
+
+      const scene = yield* HtmlScene.make(SearchPalette, {
+        pages: [pageAlpha, pageBeta, pageGamma],
+        folders: [folderNotes],
+        activePageId: pageAlpha.id,
+      })
+
+      const input = HtmlLocator.label("Search pages")
+
+      scene
+        .expectMount(MountModalTrap({}))
+        .expectMount(MountScrollActiveOption({ activeIndex: 0 }))
+        .keydown(input, "ArrowDown")
+        .keydown(input, "ArrowDown")
+        .props({
+          pages: [pageAlpha, pageBeta],
+          folders: [folderNotes],
+          activePageId: pageAlpha.id,
+        })
+        .keydown(input, "Enter")
+        .emitted(SearchPaletteEvents.SelectedPage({ pageId: pageBeta.id }))
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect("closes on Escape at the dialog container and emits CreatedPage on Create click", () =>
+    Effect.gen(function* () {
+      const scene = yield* makePaletteScene()
+      const input = HtmlLocator.label("Search pages")
+
+      scene
+        .expectMount(MountModalTrap({}))
+        .expectMount(MountScrollActiveOption({ activeIndex: 0 }))
+        .keydown(HtmlLocator.role("dialog", { name: "Search workspace" }), "Escape")
+        .emitted(SearchPaletteEvents.Closed())
+        .type(input, "Fresh Idea")
+        .click(HtmlLocator.role("option", { name: /Create "Fresh Idea"/ }))
+        .emitted(SearchPaletteEvents.CreatedPage({ title: "Fresh Idea" }))
     }).pipe(Effect.scoped),
   )
 })

@@ -11,7 +11,13 @@ const sampleSnapshot = WorkspaceSnapshot.make({
   activePageId: PageId.make("page-1"),
 })
 
-function createMockStorage(backing: Map<string, string>, failSetItem = false): Storage {
+function createMockStorage(
+  backing: Map<string, string>,
+  options: {
+    readonly failGetItem?: boolean | undefined
+    readonly failSetItem?: boolean | undefined
+  } = {},
+): Storage {
   return {
     get length() {
       return backing.size
@@ -20,6 +26,10 @@ function createMockStorage(backing: Map<string, string>, failSetItem = false): S
       backing.clear()
     },
     getItem(key: string) {
+      if (options.failGetItem === true) {
+        throw new Error("SecurityError")
+      }
+
       return backing.get(key) ?? null
     },
     key(index: number) {
@@ -29,7 +39,7 @@ function createMockStorage(backing: Map<string, string>, failSetItem = false): S
       backing.delete(key)
     },
     setItem(key: string, value: string) {
-      if (failSetItem) {
+      if (options.failSetItem === true) {
         throw new Error("QuotaExceededError")
       }
 
@@ -38,20 +48,14 @@ function createMockStorage(backing: Map<string, string>, failSetItem = false): S
   }
 }
 
-function withMockLocalStorage<A, E, R>(
-  backing: Map<string, string>,
+function withLocalStorageDescriptor<A, E, R>(
+  descriptor: PropertyDescriptor,
   effect: Effect.Effect<A, E, R>,
-  failSetItem = false,
 ) {
   return Effect.acquireUseRelease(
     Effect.sync(() => {
       const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
-
-      Object.defineProperty(globalThis, "localStorage", {
-        value: createMockStorage(backing, failSetItem),
-        configurable: true,
-        writable: true,
-      })
+      Object.defineProperty(globalThis, "localStorage", descriptor)
 
       return previous
     }),
@@ -64,12 +68,26 @@ function withMockLocalStorage<A, E, R>(
           return
         }
 
-        Object.defineProperty(globalThis, "localStorage", {
-          value: undefined,
-          configurable: true,
-          writable: true,
-        })
+        Reflect.deleteProperty(globalThis, "localStorage")
       }),
+  )
+}
+
+function withMockLocalStorage<A, E, R>(
+  backing: Map<string, string>,
+  effect: Effect.Effect<A, E, R>,
+  options?: {
+    readonly failGetItem?: boolean | undefined
+    readonly failSetItem?: boolean | undefined
+  },
+) {
+  return withLocalStorageDescriptor(
+    {
+      value: createMockStorage(backing, options),
+      configurable: true,
+      writable: true,
+    },
+    effect,
   )
 }
 
@@ -106,14 +124,17 @@ describe("inMemoryWorkspaceStorageLayer", () => {
 
 describe("LocalStorageWorkspaceLayer", () => {
   it.effect("no-ops cleanly when globalThis.localStorage is unavailable", () =>
-    Effect.gen(function* () {
-      const store = yield* WorkspaceStorageService
+    withLocalStorageDescriptor(
+      { value: undefined, configurable: true, writable: true },
+      Effect.gen(function* () {
+        const store = yield* WorkspaceStorageService
 
-      yield* store.save(sampleSnapshot)
-      const loaded = yield* store.load
+        yield* store.save(sampleSnapshot)
+        const loaded = yield* store.load
 
-      expect(Option.isNone(loaded)).toBe(true)
-    }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
+        expect(Option.isNone(loaded)).toBe(true)
+      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+    ),
   )
 
   it.effect("round-trips valid snapshots under typespace_studio_v2", () => {
@@ -210,7 +231,59 @@ describe("LocalStorageWorkspaceLayer", () => {
         expect(err).toBeInstanceOf(WorkspaceStorageError)
         expect(err.operation).toBe("localStorage.setItem")
       }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
-      true,
+      { failSetItem: true },
     )
   })
+
+  it.effect("fails with WorkspaceStorageError when localStorage.getItem throws", () => {
+    const backing = new Map<string, string>()
+
+    return withMockLocalStorage(
+      backing,
+      Effect.gen(function* () {
+        const store = yield* WorkspaceStorageService
+        const err = yield* Effect.flip(store.load)
+
+        expect(err).toBeInstanceOf(WorkspaceStorageError)
+        expect(err.operation).toBe("localStorage.getItem")
+      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+      { failGetItem: true },
+    )
+  })
+
+  it.effect("fails with WorkspaceStorageError when accessing globalThis.localStorage throws SecurityError on load", () =>
+    withLocalStorageDescriptor(
+      {
+        get() {
+          throw new DOMException("The operation is insecure.", "SecurityError")
+        },
+        configurable: true,
+      },
+      Effect.gen(function* () {
+        const store = yield* WorkspaceStorageService
+        const err = yield* Effect.flip(store.load)
+
+        expect(err).toBeInstanceOf(WorkspaceStorageError)
+        expect(err.operation).toBe("localStorage.access")
+      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+    ),
+  )
+
+  it.effect("fails with WorkspaceStorageError when accessing globalThis.localStorage throws SecurityError on save", () =>
+    withLocalStorageDescriptor(
+      {
+        get() {
+          throw new DOMException("The operation is insecure.", "SecurityError")
+        },
+        configurable: true,
+      },
+      Effect.gen(function* () {
+        const store = yield* WorkspaceStorageService
+        const err = yield* Effect.flip(store.save(sampleSnapshot))
+
+        expect(err).toBeInstanceOf(WorkspaceStorageError)
+        expect(err.operation).toBe("localStorage.access")
+      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+    ),
+  )
 })

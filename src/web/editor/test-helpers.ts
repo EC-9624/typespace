@@ -28,6 +28,9 @@ export class FakeDomElement extends EventTarget {
   readonly childNodes: Array<FakeDomElement> = []
   readonly classList = new FakeClassList()
   readonly clientWidth = 680
+  id = ""
+  isConnected = true
+  parentElement: FakeDomElement | null = null
   className = ""
   textContent = ""
   contentEditable = "true"
@@ -85,6 +88,7 @@ export class FakeDomElement extends EventTarget {
 
   appendChild<T extends FakeDomElement | HTMLElement>(child: T): T {
     if (child instanceof FakeDomElement) {
+      child.parentElement = this
       this.childNodes.push(child)
     }
 
@@ -93,7 +97,18 @@ export class FakeDomElement extends EventTarget {
 
   replaceChildren(...children: Array<FakeDomElement>) {
     this.childNodes.length = 0
+    children.forEach((child) => {
+      child.parentElement = this
+    })
     this.childNodes.push(...children)
+  }
+
+  closest(selector: string): FakeDomElement | null {
+    if (selector.startsWith("#") && this.id === selector.slice(1)) {
+      return this
+    }
+
+    return this.parentElement ? this.parentElement.closest(selector) : null
   }
 
   remove() {
@@ -180,6 +195,11 @@ export function installFakeFileReader(result: string | null | Error): () => void
     error: Error | null = null
     onload: (() => void) | null = null
     onerror: (() => void) | null = null
+    onabort: (() => void) | null = null
+
+    abort() {
+      this.onabort?.()
+    }
 
     readAsDataURL() {
       if (result instanceof Error) {
@@ -198,6 +218,61 @@ export function installFakeFileReader(result: string | null | Error): () => void
 
   return () => {
     restoreGlobalProperty("FileReader", prev)
+  }
+}
+
+export function installControlledFileReader() {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, "FileReader")
+
+  class ControlledReader {
+    result: string | ArrayBuffer | null = null
+    error: Error | null = null
+    onload: (() => void) | null = null
+    onerror: (() => void) | null = null
+    onabort: (() => void) | null = null
+    aborted = false
+
+    abort() {
+      this.aborted = true
+      state.abortCount += 1
+      this.onabort?.()
+    }
+
+    readAsDataURL() {
+      state.active = this
+    }
+  }
+
+  interface ControlledReaderState {
+    active: ControlledReader | null
+    abortCount: number
+  }
+
+  const state: ControlledReaderState = { active: null, abortCount: 0 }
+
+  defineGlobal("FileReader", ControlledReader)
+
+  return {
+    finish: (value: string | null) => {
+      const reader = state.active
+
+      if (!reader || reader.aborted) return
+
+      reader.result = value
+      reader.onload?.()
+    },
+    fail: (error: Error) => {
+      const reader = state.active
+
+      if (!reader || reader.aborted) return
+
+      reader.error = error
+      reader.onerror?.()
+    },
+    abortCount: () => state.abortCount,
+    restore: () => {
+      restoreGlobalProperty("FileReader", prev)
+    },
   }
 }
 

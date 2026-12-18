@@ -1,6 +1,5 @@
 -- Typespace Initial SQLite Schema (Bun bun:sqlite + Drizzle)
-
-PRAGMA foreign_keys = ON;
+-- PRAGMA foreign_keys = ON is enabled by client.ts before migrations run inside a transaction.
 
 CREATE TABLE IF NOT EXISTS users (
   id text PRIMARY KEY,

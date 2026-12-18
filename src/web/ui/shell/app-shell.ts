@@ -6,7 +6,6 @@ import { Html, HtmlSubscription } from "effect/ui/html"
 
 import {
   Folder,
-  type FolderId,
   Page,
   PageId,
   WorkspaceView,
@@ -19,8 +18,8 @@ import {
 } from "../../../shared/domain/document.ts"
 
 import {
+  canMoveFolderInto,
   getBreadcrumbSegments,
-  getFolderAncestors,
   reparentChildrenOnFolderDelete,
 } from "../../../shared/domain/filesystem.ts"
 
@@ -50,9 +49,11 @@ import {
   ScheduleDebouncedSave,
   ScheduleUndoDismiss,
   UndoEntry,
+  UndoTarget,
   buildInitialModel,
   findActivePage,
   moveFolderToParent,
+  openFolderAncestors,
   reorderFolderInList,
   reorderPageInList,
   resolveActiveView,
@@ -63,12 +64,14 @@ import {
 
 import { appShellShortcuts } from "./shortcuts.ts"
 
-const CLEARED_OVERLAYS = {
+const CLEARED_OVERLAYS: Pick<AppModel, "bubble" | "activeLink" | "slash" | "activeBlock"> = {
   bubble: null,
   activeLink: null,
   slash: null,
   activeBlock: null,
-} as const
+}
+
+const EMPTY_DOC_JSON = JSON.stringify(defaultEmptyDoc())
 
 const workspaceEventsSubscription = Subscription.make(
   "Typespace.WorkspaceEvents",
@@ -141,6 +144,7 @@ export const AppShell = Html.component({
         }),
       editorOverlays:
         WorkspaceView.guards.File($.model.activeView) &&
+        activePage.kind === "note" &&
         Component.child<typeof EditorOverlays, AppMessage>(EditorOverlays, {
           key: activePage.id,
           props: {
@@ -239,13 +243,26 @@ export const AppShell = Html.component({
   update: {
     // --- Workspace Load, Sync & Conflicts ---
     LoadedWorkspace: ($, payload) => {
-      if (payload.loaded.snapshot === null) return $.model
+      if (payload.loaded.snapshot === null) {
+        const shouldRefresh = $.model.pendingRemoteRefresh && !hasPendingLocalEdit($.model)
+
+        const hydratedModel: AppModel = {
+          ...$.model,
+          hydrated: true,
+          pendingRemoteRefresh: shouldRefresh ? false : $.model.pendingRemoteRefresh,
+        }
+
+        if (shouldRefresh) return $.set(hydratedModel).run(refreshWorkspaceCmd())
+
+        return hydratedModel
+      }
 
       const snapshot = payload.loaded.snapshot
       const loadedPages = snapshot.pages.length > 0 ? snapshot.pages : $.model.pages
       const loadedFolders = snapshot.folders
-      const preferredId = snapshot.activePageId ?? loadedPages[0]!.id
-      const fallbackPage = findPageById(loadedPages, preferredId) ?? loadedPages[0]!
+      const firstLoadedPage = loadedPages[0] ?? findActivePage($.model)
+      const preferredId = snapshot.activePageId ?? firstLoadedPage.id
+      const fallbackPage = findPageById(loadedPages, preferredId) ?? firstLoadedPage
 
       const nextActiveView = resolveActiveView(
         snapshot.activeView,
@@ -271,10 +288,14 @@ export const AppShell = Html.component({
           }
         : CLEARED_OVERLAYS
 
+      const shouldRefresh = $.model.pendingRemoteRefresh && $.model.conflict === null
+
       const nextModel: AppModel = {
         ...$.model,
         ...overlays,
+        hydrated: true,
         theme: snapshot.theme,
+        titleFocusSeq: 0,
         folders: [...loadedFolders],
         pages: [...loadedPages],
         pageVersions:
@@ -284,9 +305,24 @@ export const AppShell = Html.component({
         directoryLayout: snapshot.directoryLayout ?? $.model.directoryLayout,
         saveStatus: "idle",
         savePending: false,
+        saveInFlight: false,
+        saveQueued: false,
+        dirtyPageId: null,
+        pendingRemoteRefresh: shouldRefresh ? false : $.model.pendingRemoteRefresh,
       }
 
-      if (staysOnSameFileView) return $.set(nextModel).run(loadDocCmd(nextActivePage.doc))
+      if (staysOnSameFileView && shouldRefresh) {
+        return $.set(nextModel).run(
+          loadDocCmd(nextActivePage.doc, nextActivePage.id),
+          refreshWorkspaceCmd(),
+        )
+      }
+
+      if (staysOnSameFileView) {
+        return $.set(nextModel).run(loadDocCmd(nextActivePage.doc, nextActivePage.id))
+      }
+
+      if (shouldRefresh) return $.set(nextModel).run(refreshWorkspaceCmd())
 
       return nextModel
     },
@@ -298,7 +334,7 @@ export const AppShell = Html.component({
 
           if (!wasDisconnected) return $.evolve({ connectionStatus: "connected" })
 
-          if (hasPendingLocalEdit($.model)) {
+          if (!$.model.hydrated || hasPendingLocalEdit($.model)) {
             return $.evolve({
               connectionStatus: "connected",
               pendingRemoteRefresh: true,
@@ -313,7 +349,7 @@ export const AppShell = Html.component({
         Reconnecting: () => $.evolve({ connectionStatus: "reconnecting" }),
         Offline: () => $.evolve({ connectionStatus: "offline" }),
         RemoteChange: () => {
-          if (hasPendingLocalEdit($.model)) {
+          if (!$.model.hydrated || hasPendingLocalEdit($.model)) {
             return $.evolve({ pendingRemoteRefresh: true })
           }
 
@@ -321,41 +357,20 @@ export const AppShell = Html.component({
         },
       }),
     RefreshedRemoteWorkspace: ($, payload) => {
-      if (payload.loaded.snapshot === null) return $.model
+      if (hasPendingLocalEdit($.model)) {
+        return $.evolve({ pendingRemoteRefresh: true })
+      }
+
+      if (payload.loaded.snapshot === null) {
+        return $.evolve({ pendingRemoteRefresh: false })
+      }
 
       const snapshot = payload.loaded.snapshot
       const loadedPages = snapshot.pages.length > 0 ? snapshot.pages : $.model.pages
       const loadedFolders = snapshot.folders
       const currentActive = findActivePage($.model)
       const remoteActive = findPageById(loadedPages, $.model.activePageId)
-
-      if (hasPendingLocalEdit($.model)) {
-        const mergedPages = remoteActive
-          ? loadedPages.map((page) => (page.id === currentActive.id ? currentActive : page))
-          : [currentActive, ...loadedPages]
-
-        const activeVersion = versionOfPage($.model, currentActive.id)
-
-        const mergedVersions =
-          payload.loaded.versions.length > 0
-            ? withPageVersion(payload.loaded.versions, currentActive.id, activeVersion)
-            : $.model.pageVersions
-
-        return $.evolve({
-          folders: [...loadedFolders],
-          pages: mergedPages,
-          pageVersions: mergedVersions,
-          activeView: resolveActiveView(
-            $.model.activeView,
-            loadedFolders,
-            mergedPages,
-            currentActive.id,
-          ),
-          pendingRemoteRefresh: true,
-        })
-      }
-
-      const nextActive = remoteActive ?? loadedPages[0]!
+      const nextActive = remoteActive ?? loadedPages[0] ?? currentActive
 
       const nextActiveView = resolveActiveView(
         $.model.activeView,
@@ -364,25 +379,37 @@ export const AppShell = Html.component({
         nextActive.id,
       )
 
-      const sameFileView =
-        WorkspaceView.guards.File($.model.activeView) &&
-        isSameWorkspaceView($.model.activeView, nextActiveView)
+      const viewChanged = !isSameWorkspaceView($.model.activeView, nextActiveView)
+      const sameFileView = WorkspaceView.guards.File($.model.activeView) && !viewChanged
 
       const activeDocChanged =
         sameFileView && JSON.stringify(currentActive.doc) !== JSON.stringify(nextActive.doc)
 
+      const overlays =
+        viewChanged || activeDocChanged
+          ? CLEARED_OVERLAYS
+          : {
+              bubble: $.model.bubble,
+              activeLink: $.model.activeLink,
+              slash: $.model.slash,
+              activeBlock: $.model.activeBlock,
+            }
+
       const nextModel: AppModel = {
         ...$.model,
+        ...overlays,
         folders: [...loadedFolders],
         pages: [...loadedPages],
         pageVersions:
           payload.loaded.versions.length > 0 ? [...payload.loaded.versions] : $.model.pageVersions,
         activePageId: nextActive.id,
         activeView: nextActiveView,
+        headerScrolled: viewChanged ? false : $.model.headerScrolled,
+        titleFocusSeq: viewChanged ? 0 : $.model.titleFocusSeq,
         pendingRemoteRefresh: false,
       }
 
-      if (activeDocChanged) return $.set(nextModel).run(loadDocCmd(nextActive.doc))
+      if (activeDocChanged) return $.set(nextModel).run(loadDocCmd(nextActive.doc, nextActive.id))
 
       return nextModel
     },
@@ -401,23 +428,64 @@ export const AppShell = Html.component({
             withPrimary,
           )
 
-          return finishSave($, { conflict: null, pageVersions: nextVersions })
+          const nextConflict =
+            $.model.conflict !== null && $.model.conflict.pageId === synced.pageId
+              ? null
+              : $.model.conflict
+
+          return finishSave($, {
+            patch: { conflict: nextConflict, pageVersions: nextVersions },
+            syncedPageId: synced.pageId,
+          })
         },
         Conflict: (entry) =>
           $.evolve({
-            saveStatus: "saved",
+            saveStatus: "idle",
+            savePending: false,
+            saveInFlight: false,
+            saveQueued: false,
             conflict: entry.conflict,
             pendingRemoteRefresh: false,
-          }),
-        SaveFailed: () => $.evolve({ saveStatus: "error" }),
+          }).run(Command.interrupt(ScheduleDebouncedSave)),
+        SaveFailed: () => {
+          if ($.model.saveQueued) {
+            const next: AppModel = {
+              ...$.model,
+              saveInFlight: true,
+              saveQueued: false,
+              saveStatus: "saving",
+            }
+
+            return $.set(next).run(saveWorkspaceCmd(next, resolveSavePageId(next)))
+          }
+
+          return $.evolve({
+            saveInFlight: false,
+            saveStatus: "error",
+          })
+        },
       }),
     ResolvedConflictReload: ($) => {
       const conflict = $.model.conflict
 
       if (conflict === null) return $.model
 
+      const viewingConflictedPage =
+        WorkspaceView.guards.File($.model.activeView) &&
+        $.model.activeView.pageId === conflict.pageId
+
+      const overlays = viewingConflictedPage
+        ? CLEARED_OVERLAYS
+        : {
+            bubble: $.model.bubble,
+            activeLink: $.model.activeLink,
+            slash: $.model.slash,
+            activeBlock: $.model.activeBlock,
+          }
+
       const next: AppModel = {
         ...$.model,
+        ...overlays,
         pages: updateById($.model.pages, conflict.pageId, (page) =>
           Page.make({ ...page, doc: conflict.serverDoc }),
         ),
@@ -429,16 +497,19 @@ export const AppShell = Html.component({
         conflict: null,
         saveStatus: "idle",
         savePending: false,
+        saveQueued: false,
+        dirtyPageId: $.model.dirtyPageId === conflict.pageId ? null : $.model.dirtyPageId,
+        pendingRemoteRefresh: false,
       }
 
-      if (
-        WorkspaceView.guards.File($.model.activeView) &&
-        $.model.activeView.pageId === conflict.pageId
-      ) {
-        return $.set(next).run(loadDocCmd(conflict.serverDoc))
+      if (viewingConflictedPage) {
+        return $.set(next).run(
+          loadDocCmd(conflict.serverDoc, conflict.pageId),
+          refreshWorkspaceCmd(),
+        )
       }
 
-      return next
+      return $.set(next).run(refreshWorkspaceCmd())
     },
     ResolvedConflictKeepLocal: ($) => {
       const conflict = $.model.conflict
@@ -452,6 +523,7 @@ export const AppShell = Html.component({
           conflict.serverVersion,
         ),
         conflict: null,
+        dirtyPageId: conflict.pageId,
       })
     },
     FlushedDebouncedSave: ($) => {
@@ -519,9 +591,15 @@ export const AppShell = Html.component({
     ClickedCreatePage: ($, payload) => {
       const explicitTitle = payload.title?.trim() ?? ""
 
+      const validFolderId =
+        payload.folderId !== null &&
+        $.model.folders.some((folder) => folder.id === payload.folderId)
+          ? payload.folderId
+          : null
+
       const created = Page.make({
         id: PageId.make(`page-${crypto.randomUUID()}`),
-        folderId: payload.folderId,
+        folderId: validFolderId,
         kind: defaultFileKind,
         title: explicitTitle,
         doc: defaultEmptyDoc(),
@@ -531,8 +609,8 @@ export const AppShell = Html.component({
         ...CLEARED_OVERLAYS,
         searchOpen: false,
         sidebarOpen: $.model.mobileViewport ? false : $.model.sidebarOpen,
-        titleFocusSeq: explicitTitle.length === 0 ? $.model.titleFocusSeq + 1 : $.model.titleFocusSeq,
-        folders: openFolderAncestors($.model.folders, payload.folderId),
+        titleFocusSeq: explicitTitle.length === 0 ? $.model.titleFocusSeq + 1 : 0,
+        folders: openFolderAncestors($.model.folders, validFolderId),
         pages: [created, ...$.model.pages],
         activePageId: created.id,
         activeView: fileView(created.id),
@@ -555,12 +633,16 @@ export const AppShell = Html.component({
           Folder.make({ ...folder, name: payload.name }),
         ),
       }),
-    RenamedPage: ($, payload) =>
-      commitAndSave($, {
+    RenamedPage: ($, payload) => {
+      if (!findPageById($.model.pages, payload.pageId)) return $.model
+
+      return commitAndSave($, {
+        dirtyPageId: $.model.dirtyPageId ?? payload.pageId,
         pages: updateById($.model.pages, payload.pageId, (page) =>
           Page.make({ ...page, title: payload.title }),
         ),
-      }),
+      })
+    },
     DuplicatedPage: ($, payload) => {
       const source = findPageById($.model.pages, payload.pageId)
 
@@ -576,57 +658,116 @@ export const AppShell = Html.component({
 
       return commitAndSave($, {
         ...CLEARED_OVERLAYS,
+        sidebarOpen: $.model.mobileViewport ? false : $.model.sidebarOpen,
+        headerScrolled: false,
+        titleFocusSeq: 0,
         pages: [duplicate, ...$.model.pages],
         activePageId: duplicate.id,
         activeView: fileView(duplicate.id),
       })
     },
     DeletedPage: ($, payload) => {
-      const target = findPageById($.model.pages, payload.pageId)
+      const targetIndex = $.model.pages.findIndex((page) => page.id === payload.pageId)
+      const target = targetIndex >= 0 ? $.model.pages[targetIndex] : undefined
 
       if (!target) return $.model
 
-      const undoEntry = makeUndoEntry($.model, `Deleted "${displayPageTitle(target.title)}"`)
       const remaining = $.model.pages.filter((page) => page.id !== payload.pageId)
 
-      const fallbackPages =
-        remaining.length > 0
-          ? remaining
-          : [
-              Page.make({
-                id: PageId.make(`page-${crypto.randomUUID()}`),
-                folderId: null,
-                kind: defaultFileKind,
-                title: "Untitled",
-                doc: defaultEmptyDoc(),
-              }),
-            ]
+      const syntheticFallback =
+        remaining.length === 0
+          ? Page.make({
+              id: PageId.make(`page-${crypto.randomUUID()}`),
+              folderId: null,
+              kind: defaultFileKind,
+              title: "",
+              doc: defaultEmptyDoc(),
+            })
+          : null
+
+      const firstFallbackPage = remaining[0] ?? syntheticFallback ?? target
+      const fallbackPages = syntheticFallback !== null ? [syntheticFallback] : remaining
+
+      const undoEntry = UndoEntry.make({
+        label: `Deleted "${displayPageTitle(target.title)}"`,
+        target: UndoTarget.cases.Page.make({
+          page: target,
+          index: targetIndex,
+          fallbackPageId: syntheticFallback ? syntheticFallback.id : null,
+        }),
+        activePageId: $.model.activePageId,
+        activeView: $.model.activeView,
+      })
 
       const nextActivePage =
         $.model.activePageId === payload.pageId
-          ? fallbackPages[0]!
-          : (findPageById(fallbackPages, $.model.activePageId) ?? fallbackPages[0]!)
+          ? firstFallbackPage
+          : (findPageById(fallbackPages, $.model.activePageId) ?? firstFallbackPage)
 
       const viewingDeletedPage =
         WorkspaceView.guards.File($.model.activeView) && $.model.activeView.pageId === payload.pageId
 
+      const nextView = viewingDeletedPage ? fileView(nextActivePage.id) : $.model.activeView
+      const viewChanged = !isSameWorkspaceView($.model.activeView, nextView)
+
+      const nextConflict =
+        $.model.conflict !== null && $.model.conflict.pageId === payload.pageId
+          ? null
+          : $.model.conflict
+
+      const nextDirtyPageId = $.model.dirtyPageId === payload.pageId ? null : $.model.dirtyPageId
+
       return commitAndSave(
         $,
         {
+          ...(viewChanged && CLEARED_OVERLAYS),
           pages: [...fallbackPages],
           activePageId: nextActivePage.id,
-          activeView: viewingDeletedPage ? fileView(nextActivePage.id) : $.model.activeView,
+          activeView: nextView,
+          headerScrolled: viewChanged ? false : $.model.headerScrolled,
+          titleFocusSeq: viewChanged ? 0 : $.model.titleFocusSeq,
+          conflict: nextConflict,
+          dirtyPageId: nextDirtyPageId,
           undoEntry,
         },
         ScheduleUndoDismiss.make(),
       )
     },
     DeletedFolder: ($, payload) => {
-      const target = $.model.folders.find((folder) => folder.id === payload.folderId)
+      const targetIndex = $.model.folders.findIndex((folder) => folder.id === payload.folderId)
+      const target = targetIndex >= 0 ? $.model.folders[targetIndex] : undefined
 
       if (!target) return $.model
 
-      const undoEntry = makeUndoEntry($.model, `Deleted folder "${target.name}"`)
+      const remainingFolderIds = new Set(
+        $.model.folders.flatMap((folder) => (folder.id === payload.folderId ? [] : [folder.id])),
+      )
+
+      const nextParentId =
+        target.parentId !== null && remainingFolderIds.has(target.parentId)
+          ? target.parentId
+          : null
+
+      const childFolderIds = $.model.folders.flatMap((folder) =>
+        folder.id !== payload.folderId && folder.parentId === payload.folderId ? [folder.id] : [],
+      )
+
+      const childPageIds = $.model.pages.flatMap((page) =>
+        page.folderId === payload.folderId ? [page.id] : [],
+      )
+
+      const undoEntry = UndoEntry.make({
+        label: `Deleted folder "${target.name}"`,
+        target: UndoTarget.cases.Folder.make({
+          folder: target,
+          index: targetIndex,
+          reparentedTo: nextParentId,
+          childFolderIds,
+          childPageIds,
+        }),
+        activePageId: $.model.activePageId,
+        activeView: $.model.activeView,
+      })
 
       const reparented = reparentChildrenOnFolderDelete(
         $.model.folders,
@@ -638,26 +779,42 @@ export const AppShell = Html.component({
         WorkspaceView.guards.Directory($.model.activeView) &&
         $.model.activeView.folderId === payload.folderId
 
-      const nextParentId = target.parentId === payload.folderId ? null : target.parentId
+      const nextView = viewingDeletedFolder ? directoryView(nextParentId) : $.model.activeView
+      const viewChanged = !isSameWorkspaceView($.model.activeView, nextView)
 
       return commitAndSave(
         $,
         {
+          ...(viewChanged && CLEARED_OVERLAYS),
           folders: [...reparented.folders],
           pages: [...reparented.pages],
-          activeView: viewingDeletedFolder ? directoryView(nextParentId) : $.model.activeView,
+          activeView: nextView,
+          headerScrolled: viewChanged ? false : $.model.headerScrolled,
+          titleFocusSeq: viewChanged ? 0 : $.model.titleFocusSeq,
           undoEntry,
         },
         ScheduleUndoDismiss.make(),
       )
     },
-    MovedPageToFolder: ($, payload) =>
-      commitAndSave($, {
+    MovedPageToFolder: ($, payload) => {
+      const page = findPageById($.model.pages, payload.pageId)
+
+      if (!page || page.folderId === payload.folderId) return $.model
+
+      if (
+        payload.folderId !== null &&
+        !$.model.folders.some((folder) => folder.id === payload.folderId)
+      ) {
+        return $.model
+      }
+
+      return commitAndSave($, {
         folders: openFolderAncestors($.model.folders, payload.folderId),
-        pages: updateById($.model.pages, payload.pageId, (page) =>
-          Page.make({ ...page, folderId: payload.folderId }),
+        pages: updateById($.model.pages, payload.pageId, (item) =>
+          Page.make({ ...item, folderId: payload.folderId }),
         ),
-      }),
+      })
+    },
     MovedFolderToParent: ($, payload) => {
       const folders = moveFolderToParent($.model.folders, payload.folderId, payload.parentId)
 
@@ -699,19 +856,38 @@ export const AppShell = Html.component({
       scheduleActivePageEdit($, (page) => Page.make({ ...page, title: payload.value })),
     ReceivedEditorEvent: ($, payload) =>
       EditorEvent.match(payload.event, {
-        DocChanged: (docEvent) =>
-          scheduleActivePageEdit($, (page) => Page.make({ ...page, doc: docEvent.doc })),
-        SelectionChanged: (selEvent) =>
-          $.evolve({
+        DocChanged: (docEvent) => {
+          if (
+            !WorkspaceView.guards.File($.model.activeView) ||
+            (docEvent.docId !== undefined && docEvent.docId !== $.model.activePageId)
+          ) {
+            return $.model
+          }
+
+          return scheduleActivePageEdit($, (page) => Page.make({ ...page, doc: docEvent.doc }))
+        },
+        SelectionChanged: (selEvent) => {
+          if (
+            !WorkspaceView.guards.File($.model.activeView) ||
+            (selEvent.docId !== undefined && selEvent.docId !== $.model.activePageId)
+          ) {
+            return $.model
+          }
+
+          return $.evolve({
             bubble: selEvent.bubble,
             activeLink: selEvent.activeLink,
             slash: selEvent.slash,
             activeBlock: selEvent.activeBlock,
-          }),
-        FocusTitleRequested: () =>
-          $.evolve({
+          })
+        },
+        FocusTitleRequested: () => {
+          if (!WorkspaceView.guards.File($.model.activeView)) return $.model
+
+          return $.evolve({
             titleFocusSeq: $.model.titleFocusSeq + 1,
-          }),
+          })
+        },
       }),
     ScrolledWorkspace: ($, payload) => {
       const scrolled = payload.top > 10
@@ -736,26 +912,26 @@ export const AppShell = Html.component({
 
       if (entry === null) return $.model
 
-      const restoredPage = findPageById(entry.pages, entry.activePageId) ?? entry.pages[0]!
-      const restoredView = entry.activeView ?? fileView(restoredPage.id)
+      const restored = applyUndoEntry($.model, entry)
+      const viewChanged = !isSameWorkspaceView($.model.activeView, restored.activeView)
 
       const patch: Partial<AppModel> = {
-        folders: [...entry.folders],
-        pages: [...entry.pages],
-        activePageId: restoredPage.id,
-        activeView: restoredView,
+        ...(viewChanged && CLEARED_OVERLAYS),
+        folders: restored.folders,
+        pages: restored.pages,
+        activePageId: restored.activePageId,
+        activeView: restored.activeView,
+        headerScrolled: viewChanged ? false : $.model.headerScrolled,
+        titleFocusSeq: viewChanged ? 0 : $.model.titleFocusSeq,
         undoEntry: null,
       }
 
-      const staysOnSameFile =
-        WorkspaceView.guards.File($.model.activeView) &&
-        isSameWorkspaceView($.model.activeView, restoredView)
-
-      if (staysOnSameFile) return commitAndSave($, patch, loadDocCmd(restoredPage.doc))
-
-      return commitAndSave($, patch)
+      return commitAndSave($, patch, Command.interrupt(ScheduleUndoDismiss))
     },
-    DismissedUndoToast: ($) => $.evolve({ undoEntry: null }),
+    DismissedUndoToast: ($) =>
+      $.model.undoEntry === null
+        ? $.model
+        : $.evolve({ undoEntry: null }).run(Command.interrupt(ScheduleUndoDismiss)),
   },
   view: (h, model) => renderAppShellView(h, model, h.children),
 })
@@ -785,76 +961,233 @@ function navigateToView($: AppStep, nextView: WorkspaceView, extraPatch: Partial
     sidebarOpen: nextSidebarOpen,
     activeView: nextView,
     headerScrolled: false,
+    titleFocusSeq: 0,
   })
 }
 
-function loadDocCmd(doc: Page["doc"]) {
+function loadDocCmd(doc: Page["doc"], docId: PageId) {
   return DispatchEditorAction.make({
-    action: EditorAction.cases.LoadDoc.make({ doc }),
+    action: EditorAction.cases.LoadDoc.make({ doc, docId }),
   })
 }
 
 function scheduleActivePageEdit($: AppStep, updater: (page: Page) => Page) {
   return $.evolve({
     pages: updateById($.model.pages, $.model.activePageId, updater),
+    dirtyPageId: $.model.activePageId,
     savePending: true,
     saveStatus: $.model.saveStatus === "error" ? "error" : "idle",
   }).run(ScheduleDebouncedSave.make())
 }
 
-function makeUndoEntry(model: AppModel, label: string) {
-  return UndoEntry.make({
-    label,
-    folders: model.folders,
-    pages: model.pages,
-    activePageId: model.activePageId,
-    activeView: model.activeView,
+function applyUndoEntry(model: AppModel, entry: typeof UndoEntry.Type) {
+  return UndoTarget.match(entry.target, {
+    Page: (deleted) => {
+      const withoutUntouchedFallback =
+        deleted.fallbackPageId !== null
+          ? model.pages.filter((page) => {
+              if (page.id !== deleted.fallbackPageId) return true
+
+              return page.title.length > 0 || JSON.stringify(page.doc) !== EMPTY_DOC_JSON
+            })
+          : [...model.pages]
+
+      const alreadyPresent = withoutUntouchedFallback.some((page) => page.id === deleted.page.id)
+
+      const validFolderId =
+        deleted.page.folderId !== null &&
+        model.folders.some((folder) => folder.id === deleted.page.folderId)
+          ? deleted.page.folderId
+          : null
+
+      const restoredPage = Page.make({ ...deleted.page, folderId: validFolderId })
+      const nextPages = [...withoutUntouchedFallback]
+
+      if (!alreadyPresent) {
+        nextPages.splice(Math.min(Math.max(deleted.index, 0), nextPages.length), 0, restoredPage)
+      }
+
+      const restoredView = resolveActiveView(
+        entry.activeView,
+        model.folders,
+        nextPages,
+        restoredPage.id,
+      )
+
+      const nextActivePageId = WorkspaceView.guards.File(restoredView)
+        ? restoredView.pageId
+        : nextPages.some((page) => page.id === model.activePageId)
+          ? model.activePageId
+          : restoredPage.id
+
+      return {
+        folders: [...model.folders],
+        pages: nextPages,
+        activePageId: nextActivePageId,
+        activeView: restoredView,
+      }
+    },
+    Folder: (deleted) => {
+      const alreadyPresent = model.folders.some((folder) => folder.id === deleted.folder.id)
+
+      const validParentId =
+        deleted.folder.parentId !== null &&
+        model.folders.some((folder) => folder.id === deleted.folder.parentId)
+          ? deleted.folder.parentId
+          : null
+
+      const restoredFolder = Folder.make({ ...deleted.folder, parentId: validParentId })
+      const withRestored = [...model.folders]
+
+      if (!alreadyPresent) {
+        withRestored.splice(
+          Math.min(Math.max(deleted.index, 0), withRestored.length),
+          0,
+          restoredFolder,
+        )
+      }
+
+      const childFolderIdSet = new Set(deleted.childFolderIds)
+      const childPageIdSet = new Set(deleted.childPageIds)
+
+      const nextFolders = withRestored.map((folder) => {
+        if (
+          childFolderIdSet.has(folder.id) &&
+          folder.parentId === deleted.reparentedTo &&
+          canMoveFolderInto(withRestored, folder.id, deleted.folder.id)
+        ) {
+          return Folder.make({ ...folder, parentId: deleted.folder.id })
+        }
+
+        return folder
+      })
+
+      const nextPages = model.pages.map((page) =>
+        childPageIdSet.has(page.id) && page.folderId === deleted.reparentedTo
+          ? Page.make({ ...page, folderId: deleted.folder.id })
+          : page,
+      )
+
+      const nextActivePageId = nextPages.some((page) => page.id === model.activePageId)
+        ? model.activePageId
+        : (nextPages[0]?.id ?? entry.activePageId)
+
+      const restoredView =
+        WorkspaceView.guards.Directory(entry.activeView) &&
+        entry.activeView.folderId === deleted.folder.id
+          ? directoryView(deleted.folder.id)
+          : resolveActiveView(model.activeView, nextFolders, nextPages, nextActivePageId)
+
+      return {
+        folders: nextFolders,
+        pages: nextPages,
+        activePageId: nextActivePageId,
+        activeView: restoredView,
+      }
+    },
   })
 }
 
 function commitAndSave<
   const C extends ReadonlyArray<Command.Command<AppMessage | Component.Noop, unknown>>,
 >($: AppStep, patch: Partial<AppModel>, ...extraCmds: C) {
+  const cancelDebounce = $.model.savePending
+
+  if ($.model.saveInFlight) {
+    const next: AppModel = {
+      ...$.model,
+      ...patch,
+      savePending: false,
+      saveQueued: true,
+      saveStatus: "saving",
+    }
+
+    if (cancelDebounce) {
+      return $.set(next).run(Command.interrupt(ScheduleDebouncedSave), ...extraCmds)
+    }
+
+    if (extraCmds.length > 0) return $.set(next).run(...extraCmds)
+
+    return next
+  }
+
   const next: AppModel = {
     ...$.model,
     ...patch,
     savePending: false,
+    saveInFlight: true,
+    saveQueued: false,
     saveStatus: "saving",
   }
 
-  return $.set(next).run(saveWorkspaceCmd(next), ...extraCmds)
+  const saveCmd = saveWorkspaceCmd(next, resolveSavePageId(next))
+
+  if (cancelDebounce) {
+    return $.set(next).run(saveCmd, Command.interrupt(ScheduleDebouncedSave), ...extraCmds)
+  }
+
+  return $.set(next).run(saveCmd, ...extraCmds)
 }
 
-function finishSave($: AppStep, patch: Partial<AppModel> = {}) {
-  const shouldRefresh = $.model.pendingRemoteRefresh && !$.model.savePending
+function finishSave(
+  $: AppStep,
+  options?: {
+    readonly patch?: Partial<AppModel>
+    readonly syncedPageId?: PageId
+  },
+) {
+  const base: AppModel = {
+    ...$.model,
+    ...options?.patch,
+    saveInFlight: false,
+  }
+
+  if (base.saveQueued) {
+    const next: AppModel = {
+      ...base,
+      saveInFlight: true,
+      saveQueued: false,
+      saveStatus: "saving",
+    }
+
+    return $.set(next).run(saveWorkspaceCmd(next, resolveSavePageId(next)))
+  }
+
+  const clearDirty =
+    !base.savePending &&
+    (options?.syncedPageId === undefined ||
+      base.dirtyPageId === null ||
+      base.dirtyPageId === options.syncedPageId)
+
+  const shouldRefresh = base.pendingRemoteRefresh && !base.savePending && base.conflict === null
 
   const next: AppModel = {
-    ...$.model,
-    ...patch,
-    saveStatus: "saved",
-    pendingRemoteRefresh: shouldRefresh ? false : $.model.pendingRemoteRefresh,
+    ...base,
+    dirtyPageId: clearDirty ? null : base.dirtyPageId,
+    saveStatus: base.savePending ? "idle" : "saved",
+    pendingRemoteRefresh: shouldRefresh ? false : base.pendingRemoteRefresh,
   }
 
   return shouldRefresh ? $.set(next).run(refreshWorkspaceCmd()) : next
 }
 
-function openFolderAncestors(
-  folders: ReadonlyArray<Folder>,
-  folderId: FolderId | null,
-): ReadonlyArray<Folder> {
-  if (folderId === null) return folders
+function resolveSavePageId(model: AppModel): PageId {
+  if (model.dirtyPageId !== null && model.pages.some((page) => page.id === model.dirtyPageId)) {
+    return model.dirtyPageId
+  }
 
-  const ancestorIds = new Set(getFolderAncestors(folders, folderId).map((folder) => folder.id))
-
-  if (ancestorIds.size === 0) return folders
-
-  return folders.map((folder) =>
-    ancestorIds.has(folder.id) && !folder.isOpen ? Folder.make({ ...folder, isOpen: true }) : folder,
-  )
+  return model.activePageId
 }
 
 function hasPendingLocalEdit(model: AppModel): boolean {
-  return model.savePending || model.saveStatus === "saving" || model.conflict !== null
+  return (
+    model.savePending ||
+    model.saveInFlight ||
+    model.saveQueued ||
+    model.saveStatus === "saving" ||
+    model.saveStatus === "error" ||
+    model.conflict !== null
+  )
 }
 
 function findPageById(pages: ReadonlyArray<Page>, id: PageId): Page | undefined {
@@ -871,10 +1204,10 @@ function refreshWorkspaceCmd() {
   )
 }
 
-function saveWorkspaceCmd(model: AppModel) {
+function saveWorkspaceCmd(model: AppModel, pageId: PageId) {
   return SaveWorkspace.make({
     snapshot: snapshotOf(model),
-    pageId: model.activePageId,
-    expectedVersion: versionOfPage(model, model.activePageId),
+    pageId,
+    expectedVersion: versionOfPage(model, pageId),
   }).pipe(Command.map((outcome) => AppMessage.CompletedSave({ outcome })))
 }

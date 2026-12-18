@@ -18,7 +18,6 @@ interface DragDropContainer {
 interface DragDropView {
   readonly state: EditorState
   readonly dom: { readonly children: ArrayLike<EventTarget> }
-  updateState(state: EditorState): void
 }
 
 export function attachBlockDragDrop(args: {
@@ -108,9 +107,9 @@ export function attachBlockDragDrop(args: {
 
     if (!isDragEvent(event)) return
 
-    const rawFrom = event.dataTransfer?.getData(BLOCK_DRAG_MIME)
+    const rawFrom = event.dataTransfer?.getData(BLOCK_DRAG_MIME)?.trim() ?? ""
 
-    if (!rawFrom) return
+    if (rawFrom.length === 0) return
 
     event.preventDefault()
 
@@ -124,7 +123,6 @@ export function attachBlockDragDrop(args: {
 
     if (!next) return
 
-    args.view.updateState(next)
     args.onReordered(next)
   }
 
@@ -134,6 +132,10 @@ export function attachBlockDragDrop(args: {
   args.container.addEventListener("dragover", onDragOver, { signal })
   args.container.addEventListener("dragleave", onDragLeave, { signal })
   args.container.addEventListener("drop", onDrop, { signal })
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("dragend", hideDropGuide, { signal })
+  }
 
   return () => {
     listeners.abort()

@@ -54,7 +54,10 @@ export const ActiveBlockInfo = Schema.Struct({
 export interface ActiveBlockInfo extends Schema.Schema.Type<typeof ActiveBlockInfo> {}
 
 export const EditorAction = Schema.TaggedUnion({
-  LoadDoc: { doc: TypespaceDoc },
+  LoadDoc: {
+    doc: TypespaceDoc,
+    docId: Schema.optionalKey(Schema.String),
+  },
   ToggleMark: { mark: MarkName },
   SetLink: { href: Schema.String },
   SetBlockType: {
@@ -86,12 +89,14 @@ export type EditorAction = typeof EditorAction.Type
 export const EditorEvent = Schema.TaggedUnion({
   DocChanged: {
     doc: TypespaceDoc,
+    docId: Schema.optionalKey(Schema.String),
   },
   SelectionChanged: {
     bubble: Schema.NullOr(SelectionBubbleInfo),
     activeLink: Schema.NullOr(ActiveLinkInfo),
     slash: Schema.NullOr(SlashPickerInfo),
     activeBlock: Schema.NullOr(ActiveBlockInfo),
+    docId: Schema.optionalKey(Schema.String),
   },
   FocusTitleRequested: {},
 })
@@ -112,6 +117,7 @@ interface EditorEngineInterface {
   readonly attach: (
     container: HTMLElement,
     initialDoc: TypespaceDoc,
+    docId?: string,
   ) => Effect.Effect<void, EditorError, Scope.Scope>
   readonly dispatch: (action: EditorAction) => Effect.Effect<void, EditorError>
   readonly currentDoc: Effect.Effect<TypespaceDoc, EditorError>

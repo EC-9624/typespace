@@ -16,6 +16,7 @@ interface UiButtonOptions<Msg> {
   readonly rounded?: ButtonRounded | undefined
   readonly label?: string | undefined
   readonly title?: string | undefined
+  readonly disabled?: boolean | undefined
   readonly className?: Html.ClassToken | undefined
   readonly onClick: View.Handler<Msg, Html.PointerPayload>
 }
@@ -41,21 +42,25 @@ const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   ghost: "text-[var(--ed-ink-2)] hover:text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)]",
   subtle:
     "border border-[var(--ed-border)] bg-[var(--ed-subtle)] text-[var(--ed-ink)] hover:bg-[var(--ed-subtle-hover)]",
-  accent: "bg-[var(--ed-accent)] text-white hover:opacity-90",
+  accent: "bg-[var(--ed-accent-bg)] text-[var(--ed-accent-ink)] hover:opacity-90",
 }
 
 export function uiButton<Msg>(h: Html.H<Msg>, options: UiButtonOptions<Msg>) {
+  const disabled = options.disabled ?? false
+
   return h.button
     .attr("type", "button")
     .attr("aria-label", options.label)
     .attr("title", options.title)
+    .disabled(disabled)
     .class(
-      "inline-flex items-center gap-1.5 font-medium transition-colors cursor-pointer",
+      "inline-flex items-center gap-1.5 font-medium transition-[color,background-color,border-color,opacity]",
+      disabled ? "opacity-45 cursor-not-allowed" : "cursor-pointer",
       ALIGN_CLASSES[options.align ?? "center"],
       SIZE_CLASSES[options.size ?? "sm"],
       ROUNDED_CLASSES[options.rounded ?? "md"],
       VARIANT_CLASSES[options.variant],
       options.className,
     )
-    .on("click", options.onClick)
+    .on("click", disabled ? () => undefined : options.onClick)
 }

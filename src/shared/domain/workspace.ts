@@ -1,6 +1,8 @@
 import { Context, Effect, Option, Schema } from "effect"
 import { DirectoryLayout, Folder, Page, PageId, Theme, TypespaceDoc, WorkspaceView } from "./document.ts"
 
+const VersionNumber = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))
+
 export const WorkspaceSnapshot = Schema.Struct({
   theme: Theme,
   folders: Schema.Array(Folder),
@@ -26,10 +28,18 @@ export class FolderNotFoundError extends Schema.TaggedError<
   folderId: Schema.String,
 }) {}
 
+export class EntityConflictError extends Schema.TaggedError<
+  EntityConflictError,
+  { readonly brand: unique symbol }
+>()("EntityConflictError", {
+  entityId: Schema.String,
+  message: Schema.String,
+}) {}
+
 export const VersionConflictInfo = Schema.Struct({
   pageId: PageId,
-  expectedVersion: Schema.Finite,
-  serverVersion: Schema.Finite,
+  expectedVersion: VersionNumber,
+  serverVersion: VersionNumber,
   serverDoc: TypespaceDoc,
 })
 
@@ -71,7 +81,7 @@ export class MediaNotFoundError extends Schema.TaggedError<
 
 export const PageVersionEntry = Schema.Struct({
   pageId: PageId,
-  version: Schema.Finite,
+  version: VersionNumber,
 })
 
 export interface PageVersionEntry extends Schema.Schema.Type<typeof PageVersionEntry> {}
@@ -87,7 +97,7 @@ export const WorkspaceSaveOutcome = Schema.TaggedUnion({
   LocalSaved: {},
   Synced: {
     pageId: PageId,
-    draftVersion: Schema.Finite,
+    draftVersion: VersionNumber,
     updatedVersions: Schema.optionalKey(Schema.Array(PageVersionEntry)),
   },
   Conflict: { conflict: VersionConflictInfo },

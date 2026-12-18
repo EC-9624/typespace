@@ -6,7 +6,12 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts"],
-      exclude: ["**/*.test.ts", "src/web/main.ts", "src/server/index.ts"],
+      exclude: [
+        "**/*.test.ts",
+        "src/web/editor/test-helpers.ts",
+        "src/web/main.ts",
+        "src/server/index.ts",
+      ],
     },
   },
 })

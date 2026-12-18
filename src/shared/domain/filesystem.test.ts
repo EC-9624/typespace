@@ -114,6 +114,13 @@ describe("getBreadcrumbSegments", () => {
       getBreadcrumbSegments(sampleFolders, fileView(PageId.make("page-missing")), samplePages),
     ).toEqual([{ kind: "root", label: "Workspace", folderId: null }])
   })
+
+  it("omits folder segments for root-level files", () => {
+    expect(getBreadcrumbSegments(sampleFolders, fileView(rootPage.id), samplePages)).toEqual([
+      { kind: "root", label: "Workspace", folderId: null },
+      { kind: "file", label: "Scratchpad", pageId: rootPage.id },
+    ])
+  })
 })
 
 describe("getDirectoryChildren", () => {
@@ -137,6 +144,25 @@ describe("getDirectoryChildren", () => {
       pages: [pageB.id],
     })
   })
+
+  it("surfaces orphaned folders and pages at root when folderId is null", () => {
+    const orphanFolder = makeFolder("fld-orphan", "fld-missing", "Orphan Folder", true)
+    const orphanPage = makePage("page-orphan", "fld-missing", "Orphan Note")
+
+    const rootChildren = getDirectoryChildren(
+      [...sampleFolders, orphanFolder],
+      [...samplePages, orphanPage],
+      null,
+    )
+
+    expect({
+      folders: rootChildren.folders.map((folder) => folder.id),
+      pages: rootChildren.pages.map((page) => page.id),
+    }).toEqual({
+      folders: [folderA.id, folderOther.id, orphanFolder.id],
+      pages: [rootPage.id, orphanPage.id],
+    })
+  })
 })
 
 describe("canMoveFolderInto", () => {
@@ -157,7 +183,12 @@ describe("canMoveFolderInto", () => {
   it("allows moving a folder to root, a sibling, or an ancestor while rejecting unknown source", () => {
     expect(canMoveFolderInto(sampleFolders, folderB.id, null)).toBe(true)
     expect(canMoveFolderInto(sampleFolders, folderC.id, folderOther.id)).toBe(true)
+    expect(canMoveFolderInto(sampleFolders, folderC.id, folderA.id)).toBe(true)
+  })
+
+  it("rejects moving an unknown source folder", () => {
     expect(canMoveFolderInto(sampleFolders, FolderId.make("fld-missing"), null)).toBe(false)
+    expect(canMoveFolderInto(sampleFolders, FolderId.make("fld-missing"), folderA.id)).toBe(false)
   })
 })
 
@@ -191,6 +222,32 @@ describe("reparentChildrenOnFolderDelete", () => {
     expect(unchanged.folders).toEqual(sampleFolders)
     expect(unchanged.pages).toEqual(samplePages)
   })
+
+  it("breaks 2-cycles instead of creating a self-cycle and falls back to null for dangling parents", () => {
+    const cycA = makeFolder("cyc-a", "cyc-b", "A")
+    const cycB = makeFolder("cyc-b", "cyc-a", "B")
+    const dangling = makeFolder("fld-dangling", "fld-missing", "Dangling")
+    const childOfDangling = makeFolder("fld-child", "fld-dangling", "Child")
+    const pageInDangling = makePage("page-dangling", "fld-dangling", "Note")
+
+    const brokenCycle = reparentChildrenOnFolderDelete([cycA, cycB], [], cycB.id)
+
+    const clearedDangling = reparentChildrenOnFolderDelete(
+      [dangling, childOfDangling],
+      [pageInDangling],
+      dangling.id,
+    )
+
+    expect(brokenCycle.folders.map((folder) => ({ id: folder.id, parentId: folder.parentId }))).toEqual([
+      { id: cycA.id, parentId: null },
+    ])
+    expect(
+      clearedDangling.folders.map((folder) => ({ id: folder.id, parentId: folder.parentId })),
+    ).toEqual([{ id: childOfDangling.id, parentId: null }])
+    expect(clearedDangling.pages.map((page) => ({ id: page.id, folderId: page.folderId }))).toEqual([
+      { id: pageInDangling.id, folderId: null },
+    ])
+  })
 })
 
 describe("flattenSidebarTree", () => {
@@ -213,13 +270,31 @@ describe("flattenSidebarTree", () => {
     ])
   })
 
-  it("stays cycle-safe and surfaces orphaned pages cleanly at depth 0", () => {
+  it("stays cycle-safe and surfaces orphaned and cyclic-folder pages cleanly at depth 0", () => {
     const cycA = makeFolder("cyc-a", "cyc-b", "A", true)
     const cycB = makeFolder("cyc-b", "cyc-a", "B", true)
+    const orphanFolder = makeFolder("fld-orphan", "fld-deleted", "Orphan Folder", true)
     const orphanPage = makePage("page-orphan", "fld-deleted", "Orphan")
+    const cyclicPage = makePage("page-cyclic", "cyc-a", "Cyclic Note")
 
-    const entries = flattenSidebarTree([cycA, cycB], [orphanPage])
+    const entries = flattenSidebarTree([cycA, cycB, orphanFolder], [orphanPage, cyclicPage])
 
-    expect(entries).toEqual([{ kind: "file", page: orphanPage, depth: 0 }])
+    expect(entries).toEqual([
+      { kind: "folder", folder: orphanFolder, depth: 0, hasChildren: false },
+      { kind: "file", page: orphanPage, depth: 0 },
+      { kind: "file", page: cyclicPage, depth: 0 },
+    ])
+  })
+
+  it("keeps pages inside nested descendants of closed folders hidden instead of surfacing at root", () => {
+    const closedParent = makeFolder("fld-closed", null, "Closed", false)
+    const nestedOpen = makeFolder("fld-nested", "fld-closed", "Nested", true)
+    const nestedPage = makePage("page-nested", "fld-nested", "Hidden Note")
+
+    const entries = flattenSidebarTree([closedParent, nestedOpen], [nestedPage])
+
+    expect(entries).toEqual([
+      { kind: "folder", folder: closedParent, depth: 0, hasChildren: true },
+    ])
   })
 })

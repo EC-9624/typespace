@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "@effect/vitest"
 import { MAX_MEDIA_BYTE_SIZE } from "../../../shared/api/contracts.ts"
-import { installFakeDom, installFakeFileReader } from "../test-helpers.ts"
+import { installControlledFileReader, installFakeDom, installFakeFileReader } from "../test-helpers.ts"
 import {
   type NodeViewClients,
   clampImageWidth,
@@ -168,7 +168,7 @@ describe("validateImageFile", () => {
     const oversized = new File([new Uint8Array(MAX_MEDIA_BYTE_SIZE + 1)], "huge.png", { type: "image/png" })
 
     expect(validateImageFile(svg)).toContain("Unsupported image type")
-    expect(validateImageFile(empty)).toContain("10MB upload limit")
+    expect(validateImageFile(empty)).toBe("Image file is empty.")
     expect(validateImageFile(oversized)).toContain("10MB upload limit")
   })
 })
@@ -188,6 +188,19 @@ describe("readFileAsDataUrl", () => {
     await expect(
       readFileAsDataUrl(new File(["bad"], "bad.png", { type: "image/png" })),
     ).rejects.toThrow("Failed to read image file")
+  })
+
+  it("aborts FileReader and rejects when the AbortSignal fires", async () => {
+    const controlled = installControlledFileReader()
+    restoreHooks.push(controlled.restore)
+
+    const controller = new AbortController()
+    const promise = readFileAsDataUrl(new File(["img"], "img.png", { type: "image/png" }), controller.signal)
+
+    controller.abort()
+
+    await expect(promise).rejects.toThrow("Image file read aborted")
+    expect(controlled.abortCount()).toBe(1)
   })
 })
 
@@ -211,20 +224,96 @@ describe("uploadImageWithPreview", () => {
     ])
   })
 
-  it("skips onUploaded when isStillCurrent returns false for stale previews", async () => {
+  it("skips onPreview and uploadImage when isStillCurrent is already false before preview", async () => {
     restoreHooks.push(installFakeFileReader("data:image/png;base64,STALE"))
 
-    const uploaded: Array<string> = []
-    const clients: NodeViewClients = { uploadImage: async () => "/media/ws-1/stale.png" }
+    const calls: Array<string> = []
+
+    const clients: NodeViewClients = {
+      uploadImage: async () => {
+        calls.push("upload")
+
+        return "/media/ws-1/stale.png"
+      },
+    }
+
     const file = new File([new Uint8Array([1])], "stale.png", { type: "image/png" })
 
     await uploadImageWithPreview(file, clients, {
-      onPreview: () => {},
+      onPreview: () => calls.push("preview"),
       isStillCurrent: () => false,
-      onUploaded: (publicUrl) => uploaded.push(publicUrl),
+      onUploaded: (publicUrl) => calls.push(`uploaded:${publicUrl}`),
     })
 
+    expect(calls).toEqual([])
+  })
+
+  it("skips onUploaded when isStillCurrent turns false during upload or publicUrl is unsafe", async () => {
+    restoreHooks.push(installFakeFileReader("data:image/png;base64,PREVIEW"))
+
+    const state = { current: true }
+    const uploaded: Array<string> = []
+
+    const file = new File([new Uint8Array([1])], "pic.png", { type: "image/png" })
+
+    await uploadImageWithPreview(
+      file,
+      {
+        uploadImage: async () => {
+          state.current = false
+
+          return "/media/ws-1/late.png"
+        },
+      },
+      {
+        onPreview: () => {},
+        isStillCurrent: () => state.current,
+        onUploaded: (publicUrl) => uploaded.push(publicUrl),
+      },
+    )
+
+    await uploadImageWithPreview(
+      file,
+      { uploadImage: async () => "data:image/svg+xml,<svg/>" },
+      {
+        onPreview: () => {},
+        isStillCurrent: () => true,
+        onUploaded: (publicUrl) => uploaded.push(publicUrl),
+      },
+    )
+
     expect(uploaded).toEqual([])
+  })
+
+  it("exits silently without calling onError when aborted during FileReader read", async () => {
+    const controlled = installControlledFileReader()
+    restoreHooks.push(controlled.restore)
+
+    const controller = new AbortController()
+    const events: Array<string> = []
+
+    const run = uploadImageWithPreview(
+      new File([new Uint8Array([1])], "pic.png", { type: "image/png" }),
+      {
+        uploadImage: async () => {
+          events.push("upload")
+
+          return "/media/ws-1/pic.png"
+        },
+      },
+      {
+        signal: controller.signal,
+        onPreview: () => events.push("preview"),
+        onUploaded: () => events.push("uploaded"),
+        onError: () => events.push("error"),
+      },
+    )
+
+    controller.abort()
+    await run
+
+    expect(events).toEqual([])
+    expect(controlled.abortCount()).toBe(1)
   })
 
   it("invokes onError without calling uploadImage when FileReader fails", async () => {

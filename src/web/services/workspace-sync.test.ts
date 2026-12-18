@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Layer, Option } from "effect"
+import { Effect, Layer, Option, Schema } from "effect"
 import { FetchHttpClient, HttpRouter } from "effect/http"
 import { sqliteDbLayer } from "../../server/db/client.ts"
 import { createTypespaceAppLayer } from "../../server/http/router.ts"
@@ -15,14 +15,33 @@ import {
 } from "../../shared/domain/document.ts"
 import { reparentChildrenOnFolderDelete } from "../../shared/domain/filesystem.ts"
 import {
+  PageNotFoundError,
+  PageVersionEntry,
   WorkspaceSaveOutcome,
   WorkspaceSnapshot,
+  WorkspaceStorageError,
   WorkspaceStorageService,
   WorkspaceSyncService,
 } from "../../shared/domain/workspace.ts"
-import { TypespaceApiClientLayer, typespaceHttpClientLayer } from "./api-client.ts"
+import {
+  TypespaceApiClient,
+  TypespaceApiClientLayer,
+  typespaceHttpClientLayer,
+} from "./api-client.ts"
 import { inMemoryWorkspaceStorageLayer } from "./local-storage-workspace.ts"
 import { httpWorkspaceSyncLayer, localWorkspaceSyncLayer } from "./workspace-sync.ts"
+
+interface RecordedRequest {
+  readonly method: string
+  readonly pathname: string
+  readonly body: string
+}
+
+interface HttpSyncEnvOptions {
+  readonly initialLocalSnapshot?: WorkspaceSnapshot | undefined
+  readonly capturedRequests?: Array<RecordedRequest> | undefined
+  readonly onRequest?: ((req: Request) => Response | null) | undefined
+}
 
 function makeTestPage(args: {
   readonly id: string
@@ -46,22 +65,60 @@ function makeTestPage(args: {
   })
 }
 
+const encodePageNotFoundJson = Schema.encodeSync(Schema.fromJsonString(PageNotFoundError))
+
+function makePageNotFoundResponse(pageId: string): Response {
+  return new Response(encodePageNotFoundJson(new PageNotFoundError({ pageId })), {
+    status: 404,
+    headers: { "content-type": "application/json" },
+  })
+}
+
+function firstTextOf(page: Page | undefined): string {
+  const leaf = page?.doc.content[0]?.content?.[0]
+
+  return leaf?.type === "text" ? leaf.text : ""
+}
+
 const loadInitialWorkspace = Effect.gen(function* () {
   const sync = yield* WorkspaceSyncService
   const loaded = yield* sync.load
-  const snapshot = loaded.snapshot
-  const firstPage = snapshot?.pages[0]
-  const firstVersion = loaded.versions.find((entry) => entry.pageId === firstPage?.id)?.version
+  const snapshot = Option.getOrThrow(Option.fromNullishOr(loaded.snapshot))
+  const firstPage = Option.getOrThrow(Option.fromUndefinedOr(snapshot.pages[0]))
+  const secondPage = Option.getOrThrow(Option.fromUndefinedOr(snapshot.pages[1]))
+  const firstFolder = Option.getOrThrow(Option.fromUndefinedOr(snapshot.folders[0]))
+  const secondFolder = Option.getOrThrow(Option.fromUndefinedOr(snapshot.folders[1]))
 
-  if (!snapshot || !firstPage || firstVersion === undefined) {
-    throw new Error("Expected loaded workspace snapshot with first page")
+  const firstVersion = Option.getOrThrow(
+    Option.fromUndefinedOr(loaded.versions.find((entry) => entry.pageId === firstPage.id)?.version),
+  )
+
+  const secondVersion = Option.getOrThrow(
+    Option.fromUndefinedOr(
+      loaded.versions.find((entry) => entry.pageId === secondPage.id)?.version,
+    ),
+  )
+
+  return {
+    sync,
+    snapshot,
+    versions: loaded.versions,
+    firstPage,
+    secondPage,
+    firstFolder,
+    secondFolder,
+    firstVersion,
+    secondVersion,
   }
-
-  return { sync, snapshot, versions: loaded.versions, firstPage, firstVersion }
 })
 
 function withHttpSyncEnv<A, E, R>(
-  use: Effect.Effect<A, E, R | WorkspaceSyncService | WorkspaceStorageService>,
+  use: Effect.Effect<
+    A,
+    E,
+    R | WorkspaceSyncService | WorkspaceStorageService | TypespaceApiClient
+  >,
+  options: HttpSyncEnvOptions = {},
 ) {
   return Effect.acquireUseRelease(
     Effect.sync(() =>
@@ -72,8 +129,27 @@ function withHttpSyncEnv<A, E, R>(
     ),
     (app) => {
       const mockFetch: typeof globalThis.fetch = Object.assign(
-        (input: string | URL | globalThis.Request, init?: RequestInit) =>
-          app.handler(new Request(input, init)),
+        async (input: string | URL | globalThis.Request, init?: RequestInit) => {
+          const req = new Request(input, init)
+
+          if (options.capturedRequests !== undefined) {
+            const cloned = req.clone()
+            const body = await cloned.text()
+            options.capturedRequests.push({
+              method: req.method,
+              pathname: new URL(req.url).pathname,
+              body,
+            })
+          }
+
+          const override = options.onRequest?.(req)
+
+          if (override !== undefined && override !== null) {
+            return override
+          }
+
+          return app.handler(req)
+        },
         { preconnect: globalThis.fetch.preconnect },
       )
 
@@ -82,7 +158,7 @@ function withHttpSyncEnv<A, E, R>(
       )
 
       const clientLayer = TypespaceApiClientLayer.pipe(Layer.provide(httpClientLayer))
-      const storageLayer = inMemoryWorkspaceStorageLayer()
+      const storageLayer = inMemoryWorkspaceStorageLayer(options.initialLocalSnapshot)
 
       const syncLayer = httpWorkspaceSyncLayer(defaultWorkspaceId).pipe(
         Layer.provideMerge(Layer.mergeAll(clientLayer, storageLayer)),
@@ -119,24 +195,151 @@ describe("localWorkspaceSyncLayer", () => {
 })
 
 describe("httpWorkspaceSyncLayer", () => {
-  it.effect("hydrates pages, folders, and draftVersions from HttpApi", () =>
+  it.effect("hydrates pages, folders, and draftVersions from HttpApi and refreshes localBuffer", () =>
     withHttpSyncEnv(
       Effect.gen(function* () {
+        const localBuffer = yield* WorkspaceStorageService
         const sync = yield* WorkspaceSyncService
         const loaded = yield* sync.load
+        const buffered = yield* localBuffer.load
 
         expect(loaded.snapshot).not.toBeNull()
         expect(loaded.versions.length).toBeGreaterThanOrEqual(3)
-        expect(loaded.versions.every((entry) => entry.version >= 1)).toBe(true)
+        expect(Option.isSome(buffered)).toBe(true)
       }),
     ),
   )
 
-  it.effect("saves locally as crash buffer, increments server draftVersion, and detects 409 conflicts", () =>
-    withHttpSyncEnv(
+  it.effect("filters out a concurrently deleted page (404) during load without failing hydration", () => {
+    const missingId = PageId.make("page-2")
+
+    return withHttpSyncEnv(
+      Effect.gen(function* () {
+        const sync = yield* WorkspaceSyncService
+        const loaded = yield* sync.load
+        const pageIds = loaded.snapshot?.pages.map((page) => page.id) ?? []
+
+        expect(pageIds).not.toContain(missingId)
+        expect(pageIds.length).toBeGreaterThanOrEqual(2)
+      }),
+      {
+        onRequest: (req) =>
+          req.method === "GET" && new URL(req.url).pathname === `/api/pages/${missingId}`
+            ? makePageNotFoundResponse(missingId)
+            : null,
+      },
+    )
+  })
+
+  it.effect("falls back to localBuffer on initial offline boot, then fails load after hydration instead of rolling back", () => {
+    const localPage = makeTestPage({ id: "page-offline", title: "Offline Local Copy" })
+
+    const localSnapshot = WorkspaceSnapshot.make({
+      theme: "dark",
+      folders: [],
+      pages: [localPage],
+      activePageId: localPage.id,
+    })
+
+    const offline = { enabled: true }
+
+    return withHttpSyncEnv(
+      Effect.gen(function* () {
+        const sync = yield* WorkspaceSyncService
+        const initialOffline = yield* sync.load
+
+        expect(initialOffline.snapshot?.activePageId).toBe(localPage.id)
+
+        offline.enabled = false
+        const hydrated = yield* sync.load
+        expect(hydrated.versions.length).toBeGreaterThanOrEqual(3)
+
+        offline.enabled = true
+        const err = yield* Effect.flip(sync.load)
+        expect(err).toBeInstanceOf(WorkspaceStorageError)
+      }),
+      {
+        initialLocalSnapshot: localSnapshot,
+        onRequest: () => (offline.enabled ? new Response("Unavailable", { status: 503 }) : null),
+      },
+    )
+  })
+
+  it.effect("returns consistent server snapshot when workspace has zero pages instead of mismatched localSnapshot", () => {
+    const staleLocalFolder = Folder.make({
+      id: FolderId.make("fld-local-only"),
+      parentId: null,
+      name: "Stale Local Folder",
+      isOpen: true,
+    })
+
+    const staleLocalPage = makeTestPage({ id: "page-local-only", title: "Stale Local" })
+
+    const localSnapshot = WorkspaceSnapshot.make({
+      theme: "dark",
+      folders: [staleLocalFolder],
+      pages: [staleLocalPage],
+      activePageId: staleLocalPage.id,
+    })
+
+    return withHttpSyncEnv(
+      Effect.gen(function* () {
+        const api = yield* TypespaceApiClient
+        const sync = yield* WorkspaceSyncService
+        const tree = yield* api.workspaces.getTree({ params: { wsId: defaultWorkspaceId } })
+
+        yield* Effect.forEach(tree.pages, (meta) => api.pages.remove({ params: { id: meta.id } }))
+
+        const loaded = yield* sync.load
+
+        expect({
+          theme: loaded.snapshot?.theme,
+          pageCount: loaded.snapshot?.pages.length,
+          folderIds: loaded.snapshot?.folders.map((folder) => folder.id),
+        }).toEqual({
+          theme: "dark",
+          pageCount: 0,
+          folderIds: tree.folders.map((folder) => folder.id),
+        })
+      }),
+      { initialLocalSnapshot: localSnapshot },
+    )
+  })
+
+  it.effect("skips active-page PATCH on no-op save such as theme changes", () => {
+    const capturedRequests: Array<RecordedRequest> = []
+
+    return withHttpSyncEnv(
+      Effect.gen(function* () {
+        const initial = yield* loadInitialWorkspace
+        capturedRequests.length = 0
+
+        const outcome = yield* initial.sync.save({
+          snapshot: WorkspaceSnapshot.make({ ...initial.snapshot, theme: "dark" }),
+          pageId: initial.firstPage.id,
+          expectedVersion: initial.firstVersion,
+        })
+
+        expect(outcome).toEqual(
+          WorkspaceSaveOutcome.cases.Synced.make({
+            pageId: initial.firstPage.id,
+            draftVersion: initial.firstVersion,
+          }),
+        )
+        expect(capturedRequests).toHaveLength(0)
+      }),
+      { capturedRequests },
+    )
+  })
+
+  it.effect("increments draftVersion on active-page edit and omits unchanged folderId from PATCH payload", () => {
+    const capturedRequests: Array<RecordedRequest> = []
+
+    return withHttpSyncEnv(
       Effect.gen(function* () {
         const localBuffer = yield* WorkspaceStorageService
         const initial = yield* loadInitialWorkspace
+        capturedRequests.length = 0
 
         const updatedPage = Page.make({ ...initial.firstPage, title: "Synced Title" })
 
@@ -153,23 +356,46 @@ describe("httpWorkspaceSyncLayer", () => {
           expectedVersion: initial.firstVersion,
         })
 
+        const patchRequest = Option.getOrThrow(
+          Option.fromUndefinedOr(capturedRequests.find((req) => req.method === "PATCH")),
+        )
+
         expect(saved).toEqual(
           WorkspaceSaveOutcome.cases.Synced.make({
             pageId: initial.firstPage.id,
             draftVersion: initial.firstVersion + 1,
           }),
         )
+        expect(patchRequest.body).not.toContain("folderId")
+        expect(Option.isSome(yield* localBuffer.load)).toBe(true)
+      }),
+      { capturedRequests },
+    )
+  })
+
+  it.effect("detects 409 VersionConflictError on stale active-page save", () =>
+    withHttpSyncEnv(
+      Effect.gen(function* () {
+        const initial = yield* loadInitialWorkspace
+
+        const editedOnce = WorkspaceSnapshot.make({
+          ...initial.snapshot,
+          pages: initial.snapshot.pages.map((p) =>
+            p.id === initial.firstPage.id ? Page.make({ ...p, title: "Version 2" }) : p,
+          ),
+        })
+
+        yield* initial.sync.save({
+          snapshot: editedOnce,
+          pageId: initial.firstPage.id,
+          expectedVersion: initial.firstVersion,
+        })
 
         const staleSnapshot = WorkspaceSnapshot.make({
-          ...nextSnapshot,
-          pages: nextSnapshot.pages.map((p) =>
+          ...editedOnce,
+          pages: editedOnce.pages.map((p) =>
             p.id === initial.firstPage.id
-              ? makeTestPage({
-                  id: p.id,
-                  folderId: p.folderId,
-                  title: p.title,
-                  text: "Stale edit",
-                })
+              ? makeTestPage({ id: p.id, folderId: p.folderId, title: p.title, text: "Stale edit" })
               : p,
           ),
         })
@@ -181,12 +407,91 @@ describe("httpWorkspaceSyncLayer", () => {
         })
 
         expect(WorkspaceSaveOutcome.guards.Conflict(conflict)).toBe(true)
-        expect(Option.isSome(yield* localBuffer.load)).toBe(true)
       }),
     ),
   )
 
-  it.effect("reconciles folder creation, rename, and deletion on the server", () =>
+  it.effect("returns Conflict instead of WorkspaceStorageError on a non-active page 409 conflict", () =>
+    withHttpSyncEnv(
+      Effect.gen(function* () {
+        const api = yield* TypespaceApiClient
+        const initial = yield* loadInitialWorkspace
+
+        // Another tab advances `secondPage` on the server behind `syncRef`'s back.
+        yield* api.pages.save({
+          params: { id: initial.secondPage.id },
+          payload: { expectedVersion: initial.secondVersion, title: "Remote Tab Edit" },
+        })
+
+        const localRenamedSecond = WorkspaceSnapshot.make({
+          ...initial.snapshot,
+          pages: initial.snapshot.pages.map((p) =>
+            p.id === initial.secondPage.id ? Page.make({ ...p, title: "Local Tab Rename" }) : p,
+          ),
+        })
+
+        const outcome = yield* initial.sync.save({
+          snapshot: localRenamedSecond,
+          pageId: initial.firstPage.id,
+          expectedVersion: initial.firstVersion,
+        })
+
+        expect(WorkspaceSaveOutcome.guards.Conflict(outcome)).toBe(true)
+        expect(
+          WorkspaceSaveOutcome.match(outcome, {
+            Conflict: (item) => ({
+              pageId: item.conflict.pageId,
+              serverVersion: item.conflict.serverVersion,
+            }),
+            LocalSaved: () => null,
+            Synced: () => null,
+            SaveFailed: () => null,
+          }),
+        ).toEqual({
+          pageId: initial.secondPage.id,
+          serverVersion: initial.secondVersion + 1,
+        })
+      }),
+    ),
+  )
+
+  it.effect("detects 409 conflict during offline boot recovery when server advanced a page", () =>
+    withHttpSyncEnv(
+      Effect.gen(function* () {
+        const api = yield* TypespaceApiClient
+        const sync = yield* WorkspaceSyncService
+        const pageId = PageId.make("page-1")
+
+        // Server advances page-1 from v1 -> v2 before this client ever hydrates.
+        yield* api.pages.save({
+          params: { id: pageId },
+          payload: { expectedVersion: 1, title: "Remote v2" },
+        })
+
+        const offlineEdit = makeTestPage({
+          id: pageId,
+          folderId: FolderId.make("fld-notes"),
+          title: "Offline Local Edit",
+          text: "Conflicting offline prose",
+        })
+
+        const outcome = yield* sync.save({
+          snapshot: WorkspaceSnapshot.make({
+            theme: "light",
+            folders: [],
+            pages: [offlineEdit],
+            activePageId: pageId,
+          }),
+          pageId,
+          expectedVersion: 1,
+        })
+
+        expect(WorkspaceSaveOutcome.guards.Conflict(outcome)).toBe(true)
+      }),
+    ),
+  )
+
+  it.effect("reconciles folder creation, rename, and deletion without bumping untouched active page", () =>
     withHttpSyncEnv(
       Effect.gen(function* () {
         const initial = yield* loadInitialWorkspace
@@ -216,7 +521,7 @@ describe("httpWorkspaceSyncLayer", () => {
             ],
           }),
           pageId: initial.firstPage.id,
-          expectedVersion: initial.firstVersion + 1,
+          expectedVersion: initial.firstVersion,
         })
 
         const afterRename = yield* initial.sync.load
@@ -230,7 +535,7 @@ describe("httpWorkspaceSyncLayer", () => {
         yield* initial.sync.save({
           snapshot: initial.snapshot,
           pageId: initial.firstPage.id,
-          expectedVersion: initial.firstVersion + 2,
+          expectedVersion: initial.firstVersion,
         })
 
         const afterDelete = yield* initial.sync.load
@@ -277,15 +582,52 @@ describe("httpWorkspaceSyncLayer", () => {
     ),
   )
 
-  it.effect("reconciles page creation, soft-deletion, and restore on the server", () =>
-    withHttpSyncEnv(
+  it.effect("creates an active page once at draftVersion 1 without issuing a redundant PATCH", () => {
+    const capturedRequests: Array<RecordedRequest> = []
+
+    return withHttpSyncEnv(
       Effect.gen(function* () {
         const initial = yield* loadInitialWorkspace
+        capturedRequests.length = 0
 
         const newPage = makeTestPage({
           id: "page-sync-new",
           title: "Remote Draft",
           text: "Persisted prose",
+        })
+
+        const outcome = yield* initial.sync.save({
+          snapshot: WorkspaceSnapshot.make({
+            ...initial.snapshot,
+            pages: [newPage, ...initial.snapshot.pages],
+            activePageId: newPage.id,
+          }),
+          pageId: newPage.id,
+          expectedVersion: 1,
+        })
+
+        expect(outcome).toEqual(
+          WorkspaceSaveOutcome.cases.Synced.make({ pageId: newPage.id, draftVersion: 1 }),
+        )
+        expect(capturedRequests.map((req) => `${req.method} ${req.pathname}`)).toEqual([
+          "POST /api/pages",
+        ])
+      }),
+      { capturedRequests },
+    )
+  })
+
+  it.effect("soft-deletes and restores a page via POST /api/pages/:id/restore without intermediate load", () => {
+    const capturedRequests: Array<RecordedRequest> = []
+
+    return withHttpSyncEnv(
+      Effect.gen(function* () {
+        const initial = yield* loadInitialWorkspace
+
+        const newPage = makeTestPage({
+          id: "page-restore-me",
+          title: "Restorable Draft",
+          text: "Keep me safe",
         })
 
         const withNew = WorkspaceSnapshot.make({
@@ -294,42 +636,127 @@ describe("httpWorkspaceSyncLayer", () => {
           activePageId: newPage.id,
         })
 
-        const createdOutcome = yield* initial.sync.save({
-          snapshot: withNew,
-          pageId: newPage.id,
-          expectedVersion: 1,
-        })
-
-        expect(createdOutcome).toEqual(
-          WorkspaceSaveOutcome.cases.Synced.make({ pageId: newPage.id, draftVersion: 2 }),
-        )
-
+        yield* initial.sync.save({ snapshot: withNew, pageId: newPage.id, expectedVersion: 1 })
         yield* initial.sync.save({
           snapshot: initial.snapshot,
           pageId: initial.firstPage.id,
           expectedVersion: initial.firstVersion,
         })
 
-        const afterRemove = yield* initial.sync.load
+        capturedRequests.length = 0
 
-        expect(afterRemove.snapshot?.pages.some((p) => p.id === newPage.id)).toBe(false)
-
-        yield* initial.sync.save({
+        const restoredOutcome = yield* initial.sync.save({
           snapshot: withNew,
           pageId: newPage.id,
-          expectedVersion: 2,
+          expectedVersion: 1,
         })
 
-        const afterRestore = yield* initial.sync.load
+        const restoreRequests = capturedRequests.map((req) => `${req.method} ${req.pathname}`)
+        const reloaded = yield* initial.sync.load
 
-        expect(afterRestore.snapshot?.pages.find((p) => p.id === newPage.id)?.title).toBe(
-          "Remote Draft",
+        expect(restoredOutcome).toEqual(
+          WorkspaceSaveOutcome.cases.Synced.make({ pageId: newPage.id, draftVersion: 1 }),
+        )
+        expect(restoreRequests).toEqual([`POST /api/pages/${newPage.id}/restore`])
+        expect(firstTextOf(reloaded.snapshot?.pages.find((p) => p.id === newPage.id))).toBe(
+          "Keep me safe",
+        )
+      }),
+      { capturedRequests },
+    )
+  })
+
+  it.effect("reports updatedVersions when restoring a non-active page", () =>
+    withHttpSyncEnv(
+      Effect.gen(function* () {
+        const initial = yield* loadInitialWorkspace
+
+        const withoutSecond = WorkspaceSnapshot.make({
+          ...initial.snapshot,
+          pages: initial.snapshot.pages.filter((page) => page.id !== initial.secondPage.id),
+        })
+
+        yield* initial.sync.save({
+          snapshot: withoutSecond,
+          pageId: initial.firstPage.id,
+          expectedVersion: initial.firstVersion,
+        })
+
+        const restoredOutcome = yield* initial.sync.save({
+          snapshot: initial.snapshot,
+          pageId: initial.firstPage.id,
+          expectedVersion: initial.firstVersion,
+        })
+
+        expect(restoredOutcome).toEqual(
+          WorkspaceSaveOutcome.cases.Synced.make({
+            pageId: initial.firstPage.id,
+            draftVersion: initial.firstVersion,
+            updatedVersions: [
+              PageVersionEntry.make({
+                pageId: initial.secondPage.id,
+                version: initial.secondVersion,
+              }),
+            ],
+          }),
         )
       }),
     ),
   )
 
-  it.effect("keeps newly created non-active pages at draftVersion 1 without false 409 conflicts", () =>
+  it.effect("falls back to pages.create when pages.restore returns 404 PageNotFoundError", () => {
+    const capturedRequests: Array<RecordedRequest> = []
+
+    return withHttpSyncEnv(
+      Effect.gen(function* () {
+        const initial = yield* loadInitialWorkspace
+
+        const newPage = makeTestPage({
+          id: "page-purged",
+          title: "Purged Draft",
+          text: "Recreated prose",
+        })
+
+        const withNew = WorkspaceSnapshot.make({
+          ...initial.snapshot,
+          pages: [newPage, ...initial.snapshot.pages],
+          activePageId: newPage.id,
+        })
+
+        yield* initial.sync.save({ snapshot: withNew, pageId: newPage.id, expectedVersion: 1 })
+        yield* initial.sync.save({
+          snapshot: initial.snapshot,
+          pageId: initial.firstPage.id,
+          expectedVersion: initial.firstVersion,
+        })
+
+        capturedRequests.length = 0
+
+        const outcome = yield* initial.sync.save({
+          snapshot: withNew,
+          pageId: newPage.id,
+          expectedVersion: 1,
+        })
+
+        expect(outcome).toEqual(
+          WorkspaceSaveOutcome.cases.Synced.make({ pageId: newPage.id, draftVersion: 1 }),
+        )
+        expect(capturedRequests.map((req) => `${req.method} ${req.pathname}`)).toEqual([
+          `POST /api/pages/${newPage.id}/restore`,
+          "POST /api/pages",
+        ])
+      }),
+      {
+        capturedRequests,
+        onRequest: (req) =>
+          req.method === "POST" && new URL(req.url).pathname === "/api/pages/page-purged/restore"
+            ? makePageNotFoundResponse("page-purged")
+            : null,
+      },
+    )
+  })
+
+  it.effect("reports updatedVersions for newly created non-active pages and avoids false 409s", () =>
     withHttpSyncEnv(
       Effect.gen(function* () {
         const initial = yield* loadInitialWorkspace
@@ -342,11 +769,19 @@ describe("httpWorkspaceSyncLayer", () => {
           activePageId: pageA.id,
         })
 
-        yield* initial.sync.save({
+        const batchOutcome = yield* initial.sync.save({
           snapshot: batchSnapshot,
           pageId: pageA.id,
           expectedVersion: 1,
         })
+
+        expect(batchOutcome).toEqual(
+          WorkspaceSaveOutcome.cases.Synced.make({
+            pageId: pageA.id,
+            draftVersion: 1,
+            updatedVersions: [PageVersionEntry.make({ pageId: pageB.id, version: 1 })],
+          }),
+        )
 
         const editedPageB = Page.make({ ...pageB, title: "Batch B Updated" })
 
@@ -366,10 +801,11 @@ describe("httpWorkspaceSyncLayer", () => {
 
         const reloaded = yield* initial.sync.load
         const hydratedB = reloaded.snapshot?.pages.find((p) => p.id === pageB.id)
-        const firstLeaf = hydratedB?.doc.content[0]?.content?.[0]
 
-        expect(hydratedB?.title).toBe("Batch B Updated")
-        expect(firstLeaf?.type === "text" ? firstLeaf.text : "").toBe("Body B")
+        expect({ title: hydratedB?.title, text: firstTextOf(hydratedB) }).toEqual({
+          title: "Batch B Updated",
+          text: "Body B",
+        })
       }),
     ),
   )
@@ -379,22 +815,16 @@ describe("httpWorkspaceSyncLayer", () => {
       Effect.gen(function* () {
         const initial = yield* loadInitialWorkspace
 
-        if (initial.snapshot.pages.length < 2 || initial.snapshot.folders.length < 2) {
-          throw new Error("Expected seeded workspace with at least 2 pages and 2 folders")
-        }
-
-        const otherPage = initial.snapshot.pages[1]!
-
         const reorderedFolders = [
-          initial.snapshot.folders[1]!,
-          initial.snapshot.folders[0]!,
+          initial.secondFolder,
+          initial.firstFolder,
           ...initial.snapshot.folders.slice(2),
         ]
 
         const editedOther = Page.make({
-          ...otherPage,
+          ...initial.secondPage,
           title: "Renamed Inactive Page",
-          folderId: reorderedFolders[0]!.id,
+          folderId: initial.secondFolder.id,
         })
 
         const reorderedPages = [editedOther, initial.firstPage, ...initial.snapshot.pages.slice(2)]
@@ -421,10 +851,10 @@ describe("httpWorkspaceSyncLayer", () => {
           firstTitle: reloadedPages[0]?.title,
           firstFolderId: reloadedPages[0]?.folderId,
         }).toEqual({
-          folderOrder: [reorderedFolders[0]!.id, reorderedFolders[1]!.id],
+          folderOrder: [initial.secondFolder.id, initial.firstFolder.id],
           pageOrder: [editedOther.id, initial.firstPage.id],
           firstTitle: "Renamed Inactive Page",
-          firstFolderId: reorderedFolders[0]!.id,
+          firstFolderId: initial.secondFolder.id,
         })
       }),
     ),
@@ -435,43 +865,36 @@ describe("httpWorkspaceSyncLayer", () => {
       Effect.gen(function* () {
         const initial = yield* loadInitialWorkspace
 
-        if (initial.snapshot.pages.length < 2) {
-          throw new Error("Expected seeded workspace with at least 2 pages")
-        }
-
-        const pageA = initial.firstPage
-        const pageB = initial.snapshot.pages[1]!
-        const versionB = initial.versions.find((entry) => entry.pageId === pageB.id)?.version ?? 1
-
         const editedPageA = makeTestPage({
-          id: pageA.id,
-          folderId: pageA.folderId,
-          title: pageA.title,
+          id: initial.firstPage.id,
+          folderId: initial.firstPage.folderId,
+          title: initial.firstPage.title,
           text: "Flushed before switch",
         })
 
         const outcome = yield* initial.sync.save({
           snapshot: WorkspaceSnapshot.make({
             ...initial.snapshot,
-            pages: initial.snapshot.pages.map((p) => (p.id === pageA.id ? editedPageA : p)),
-            activePageId: pageB.id,
+            pages: initial.snapshot.pages.map((p) =>
+              p.id === initial.firstPage.id ? editedPageA : p,
+            ),
+            activePageId: initial.secondPage.id,
           }),
-          pageId: pageB.id,
-          expectedVersion: versionB,
+          pageId: initial.secondPage.id,
+          expectedVersion: initial.secondVersion,
         })
 
         expect(WorkspaceSaveOutcome.guards.Synced(outcome)).toBe(true)
 
         const reloaded = yield* initial.sync.load
-        const savedA = reloaded.snapshot?.pages.find((p) => p.id === pageA.id)
-        const firstLeaf = savedA?.doc.content[0]?.content?.[0]
+        const savedA = reloaded.snapshot?.pages.find((p) => p.id === initial.firstPage.id)
 
-        expect(firstLeaf?.type === "text" ? firstLeaf.text : "").toBe("Flushed before switch")
+        expect(firstTextOf(savedA)).toBe("Flushed before switch")
       }),
     ),
   )
 
-  it.effect("creates nested folders topologically parent-first, syncs parentId moves, reparents on delete, and preserves page kind", () =>
+  it.effect("creates nested folders parent-first and preserves page kind and view preferences", () =>
     withHttpSyncEnv(
       Effect.gen(function* () {
         const initial = yield* loadInitialWorkspace
@@ -504,7 +927,7 @@ describe("httpWorkspaceSyncLayer", () => {
           text: "Spec body",
         })
 
-        // Intentionally order child & grandchild BEFORE parent to verify parent-first creation.
+        // Intentionally order child & grandchild BEFORE parent to verify topological creation.
         const withNested = WorkspaceSnapshot.make({
           ...initial.snapshot,
           folders: [...initial.snapshot.folders, grandChildFolder, childFolder, parentFolder],
@@ -535,44 +958,62 @@ describe("httpWorkspaceSyncLayer", () => {
           activeView: directoryView(childFolder.id),
           directoryLayout: "grid",
         })
+      }),
+    ),
+  )
 
-        // Move grandchild directly to root and verify parentId update persists.
-        const movedToRoot = WorkspaceSnapshot.make({
-          ...withNested,
-          folders: withNested.folders.map((folder) =>
-            folder.id === grandChildFolder.id
-              ? Folder.make({ ...folder, parentId: null })
-              : folder,
-          ),
+  it.effect("syncs nested folder reparenting moves and reparents children when deleting middle folder", () =>
+    withHttpSyncEnv(
+      Effect.gen(function* () {
+        const initial = yield* loadInitialWorkspace
+
+        const parentFolder = Folder.make({
+          id: FolderId.make("fld-parent-2"),
+          parentId: null,
+          name: "Engineering",
+          isOpen: true,
+        })
+
+        const childFolder = Folder.make({
+          id: FolderId.make("fld-child-2"),
+          parentId: parentFolder.id,
+          name: "Architecture",
+          isOpen: true,
+        })
+
+        const nestedPage = makeTestPage({
+          id: "page-nested-reparent",
+          folderId: childFolder.id,
+          title: "Nested Spec",
+          text: "Spec body",
+        })
+
+        const withNested = WorkspaceSnapshot.make({
+          ...initial.snapshot,
+          folders: [...initial.snapshot.folders, parentFolder, childFolder],
+          pages: [nestedPage, ...initial.snapshot.pages],
         })
 
         yield* initial.sync.save({
-          snapshot: movedToRoot,
+          snapshot: withNested,
           pageId: initial.firstPage.id,
-          expectedVersion: initial.firstVersion + 1,
+          expectedVersion: initial.firstVersion,
         })
 
-        const afterMove = yield* initial.sync.load
-
-        expect(
-          afterMove.snapshot?.folders.find((f) => f.id === grandChildFolder.id)?.parentId,
-        ).toBeNull()
-
-        // Delete middle folder (`childFolder`) and verify nested page reparents to `parentFolder`.
         const reparented = reparentChildrenOnFolderDelete(
-          movedToRoot.folders,
-          movedToRoot.pages,
+          withNested.folders,
+          withNested.pages,
           childFolder.id,
         )
 
         yield* initial.sync.save({
           snapshot: WorkspaceSnapshot.make({
-            ...movedToRoot,
+            ...withNested,
             folders: [...reparented.folders],
             pages: [...reparented.pages],
           }),
           pageId: initial.firstPage.id,
-          expectedVersion: initial.firstVersion + 2,
+          expectedVersion: initial.firstVersion,
         })
 
         const afterDelete = yield* initial.sync.load

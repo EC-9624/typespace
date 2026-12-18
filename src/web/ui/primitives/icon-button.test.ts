@@ -57,7 +57,7 @@ describe("iconButton", () => {
     }).pipe(Effect.scoped),
   )
 
-  it.effect("applies size, active bubble, rounded, and grab cursor styling tokens", () =>
+  it.effect("applies size, active bubble, and rounded styling tokens", () =>
     Effect.gen(function* () {
       const rendered = yield* HtmlServer.renderToHtml(
         makeIconButtonHarness({
@@ -66,7 +66,6 @@ describe("iconButton", () => {
           size: "md",
           tone: "bubble",
           rounded: "full",
-          cursor: "grab",
           active: true,
         }),
         {},
@@ -75,6 +74,23 @@ describe("iconButton", () => {
       expect(rendered.html).toContain("w-7 h-7")
       expect(rendered.html).toContain("rounded-full")
       expect(rendered.html).toContain("bg-[var(--ed-bubble-hover)] text-[var(--ed-accent)]")
+    }),
+  )
+
+  it.effect("applies grab cursor tokens and maintains 24px minimum target size for xs", () =>
+    Effect.gen(function* () {
+      const rendered = yield* HtmlServer.renderToHtml(
+        makeIconButtonHarness({
+          icon: "grip",
+          label: "Drag block",
+          size: "xs",
+          cursor: "grab",
+        }),
+        {},
+      )
+
+      expect(rendered.html).toContain("w-6 h-6")
+      expect(rendered.html).toContain("cursor-grab active:cursor-grabbing")
     }),
   )
 })

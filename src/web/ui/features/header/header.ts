@@ -38,7 +38,8 @@ export function renderHeader<Msg>(h: Html.H<Msg>, props: HeaderProps<Msg>) {
         .children(
           iconButton(h, {
             icon: "sidebar",
-            label: props.sidebarOpen ? "Hide sidebar" : "Show sidebar",
+            label: "Toggle sidebar",
+            title: "Toggle sidebar (⌘\\)",
             size: "md",
             pressed: props.sidebarOpen,
             className: "active:scale-[0.96]",
@@ -57,12 +58,18 @@ export function renderHeader<Msg>(h: Html.H<Msg>, props: HeaderProps<Msg>) {
         ),
       h.div
         .key("header-right")
-        .attr("role", "status")
-        .attr("aria-live", "polite")
         .class("flex items-center gap-2.5 shrink-0")
         .children(
-          renderConnectionIndicator(h, props.connectionStatus ?? "silent"),
-          renderSaveIndicator(h, props.saveStatus, props.onRetrySave),
+          h.div
+            .key("header-status")
+            .attr("role", "status")
+            .attr("aria-live", "polite")
+            .class("flex items-center gap-2.5")
+            .children(
+              renderConnectionIndicator(h, props.connectionStatus ?? "silent"),
+              renderSaveStatusText(h, props.saveStatus),
+            ),
+          props.saveStatus === "error" && renderRetrySaveButton(h, props.onRetrySave),
         ),
     )
 }
@@ -85,7 +92,7 @@ function renderBreadcrumbs<Msg>(
 
             return h.li
               .key(itemKey)
-              .class("inline-flex items-center gap-1 min-w-0", isLast ? "shrink" : "shrink-0")
+              .class("inline-flex items-center gap-1 min-w-0", isLast ? "shrink-[0.5]" : "shrink")
               .children(
                 index > 0 &&
                   h.span
@@ -126,7 +133,7 @@ function renderConnectionIndicator<Msg>(h: Html.H<Msg>, connectionStatus: Connec
       key: "conn-offline",
       label: "Offline",
       title: "Offline — edits saved locally",
-      dotClass: "bg-amber-500/80",
+      dotClass: "bg-[var(--ed-warning-dot)]",
       className: "typespace-fade",
     })
   }
@@ -140,22 +147,11 @@ function renderConnectionIndicator<Msg>(h: Html.H<Msg>, connectionStatus: Connec
   })
 }
 
-function renderSaveIndicator<Msg>(h: Html.H<Msg>, saveStatus: SaveStatus, onRetrySave: () => Msg) {
+function renderSaveStatusText<Msg>(h: Html.H<Msg>, saveStatus: SaveStatus) {
   if (saveStatus === "idle") return false
 
   if (saveStatus === "error") {
-    return h.button
-      .key("save-error")
-      .attr("type", "button")
-      .attr("title", "Save failed. Click to retry.")
-      .class(
-        "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:bg-[var(--ed-subtle-hover)] transition-colors cursor-pointer",
-      )
-      .on("click", () => onRetrySave())
-      .children(
-        h.span.attr("aria-hidden", "true").class("w-1.5 h-1.5 rounded-full bg-amber-500"),
-        h.span.children("Retry save"),
-      )
+    return h.span.key("save-error-status").class("sr-only").children("Save failed")
   }
 
   if (saveStatus === "saving") {
@@ -175,6 +171,23 @@ function renderSaveIndicator<Msg>(h: Html.H<Msg>, saveStatus: SaveStatus, onRetr
     icon: "check",
     className: "typespace-saved-flash opacity-85 pointer-events-none",
   })
+}
+
+function renderRetrySaveButton<Msg>(h: Html.H<Msg>, onRetrySave: () => Msg) {
+  return h.button
+    .key("save-error")
+    .attr("type", "button")
+    .attr("title", "Save failed. Click to retry.")
+    .class(
+      "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium text-[var(--ed-warning)] hover:bg-[var(--ed-subtle-hover)] transition-colors cursor-pointer",
+    )
+    .on("click", () => onRetrySave())
+    .children(
+      h.span
+        .attr("aria-hidden", "true")
+        .class("w-1.5 h-1.5 rounded-full bg-[var(--ed-warning-dot)]"),
+      h.span.children("Retry save"),
+    )
 }
 
 function renderQuietStatus<Msg>(

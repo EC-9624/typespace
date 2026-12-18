@@ -3,12 +3,15 @@ import { Node } from "prosemirror-model"
 import { type NodeView } from "prosemirror-view"
 import { type InteractiveNodeViewHost, createSvgIcon, el } from "./shared.ts"
 
+const checklistIdCounter = { value: 0 }
+
 export function createChecklistNodeView(
   initialNode: Node,
   view: InteractiveNodeViewHost,
   getPos: () => number | undefined,
 ): NodeView {
   const state = { node: initialNode }
+  const contentId = nextChecklistContentId()
 
   const dom = el("div", {
     attrs: { "data-block": "checklist" },
@@ -33,7 +36,19 @@ export function createChecklistNodeView(
     button,
   )
 
-  const contentDOM = el("div", { attrs: { "data-checklist-content": "true" } })
+  const contentDOM = el("div", { attrs: { id: contentId, "data-checklist-content": "true" } })
+
+  const syncAccessibility = (node: Node) => {
+    if (node.textContent.trim().length > 0) {
+      button.setAttribute("aria-labelledby", contentId)
+      button.removeAttribute("aria-label")
+
+      return
+    }
+
+    button.removeAttribute("aria-labelledby")
+    button.setAttribute("aria-label", "Toggle checklist item")
+  }
 
   const syncChecked = (checked: boolean) => {
     const flag = checked ? "true" : "false"
@@ -51,6 +66,7 @@ export function createChecklistNodeView(
   }
 
   syncChecked(isChecked(initialNode))
+  syncAccessibility(initialNode)
 
   const listeners = new AbortController()
   const signal = listeners.signal
@@ -74,10 +90,14 @@ export function createChecklistNodeView(
 
       if (pos === undefined) return
 
+      const current = view.state.doc.nodeAt(pos)
+
+      if (current === null || current.type.name !== "checklist_item") return
+
       view.dispatch(
         view.state.tr.setNodeMarkup(pos, undefined, {
-          ...state.node.attrs,
-          checked: !isChecked(state.node),
+          ...current.attrs,
+          checked: !isChecked(current),
         }),
       )
     },
@@ -95,6 +115,7 @@ export function createChecklistNodeView(
 
       state.node = updatedNode
       syncChecked(isChecked(updatedNode))
+      syncAccessibility(updatedNode)
 
       return true
     },
@@ -102,7 +123,12 @@ export function createChecklistNodeView(
       return event.target instanceof globalThis.Node && checkboxWrap.contains(event.target)
     },
     ignoreMutation(mutation) {
-      if (mutation.target === dom && mutation.type === "attributes") return true
+      if (
+        (mutation.target === dom || mutation.target === contentDOM) &&
+        mutation.type === "attributes"
+      ) {
+        return true
+      }
 
       return checkboxWrap.contains(mutation.target)
     },
@@ -110,6 +136,12 @@ export function createChecklistNodeView(
       listeners.abort()
     },
   }
+}
+
+function nextChecklistContentId(): string {
+  checklistIdCounter.value += 1
+
+  return `typespace-checklist-content-${checklistIdCounter.value}`
 }
 
 function isChecked(node: Node): boolean {

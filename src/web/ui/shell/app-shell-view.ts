@@ -1,3 +1,4 @@
+import { Match } from "effect"
 import { Mount, type View } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { type Page, WorkspaceView } from "../../../shared/domain/document.ts"
@@ -34,7 +35,7 @@ export function renderAppShellView(
   return h.div
     .attr("id", "editor-root")
     .class("h-screen overflow-hidden flex bg-[var(--ed-canvas)] text-[var(--ed-ink)]")
-    .onMount(MountThemeSync({ theme: model.theme }))
+    .onMount(MountThemeSync({ theme: model.theme, deferInitialSync: !model.hydrated }))
     .children(
       h.a
         .key("skip-link")
@@ -48,7 +49,7 @@ export function renderAppShellView(
         .attr("data-open", model.sidebarOpen ? "true" : "false")
         .attr("aria-hidden", "true")
         .class(
-          "typespace-sidebar-backdrop fixed inset-0 z-[45] bg-black/25 backdrop-blur-[1px] md:hidden",
+          "typespace-sidebar-backdrop fixed inset-0 z-[45] bg-[var(--ed-scrim)] backdrop-blur-[1px] md:hidden",
         )
         .on("click", () => AppMessage.ClickedToggleSidebar()),
       h.div
@@ -85,6 +86,7 @@ export function renderAppShellView(
         visible: model.undoEntry !== null,
         label: model.undoEntry?.label ?? "",
         sidebarOpen: model.sidebarOpen,
+        inert: modalActive,
         onUndo: () => AppMessage.ClickedUndoDelete(),
         onDismiss: () => AppMessage.DismissedUndoToast(),
       }),
@@ -101,7 +103,10 @@ function renderActiveView(
     File: (file) => {
       const page = model.pages.find((item) => item.id === file.pageId) ?? findActivePage(model)
 
-      return renderNoteFileView(h, page, model, slots.editorOverlays)
+      return Match.value(page.kind).pipe(
+        Match.when("note", () => renderNoteFileView(h, page, model, slots.editorOverlays)),
+        Match.exhaustive,
+      )
     },
   })
 }
@@ -150,9 +155,28 @@ function renderNoteFileView(
                 .on(
                   "keydown",
                   (payload) => {
-                    if (payload.composing) return undefined
+                    if (
+                      payload.composing ||
+                      payload.shift ||
+                      payload.alt ||
+                      payload.meta ||
+                      payload.ctrl
+                    ) {
+                      return undefined
+                    }
 
-                    if (payload.key === "Enter" || payload.key === "ArrowDown") {
+                    if (payload.key === "Enter") {
+                      return AppMessage.DispatchedEditorAction({
+                        action: EditorAction.cases.FocusStart.make({}),
+                      })
+                    }
+
+                    if (
+                      payload.key === "ArrowDown" &&
+                      (payload.selectionEnd === null ||
+                        (payload.selectionStart === payload.selectionEnd &&
+                          payload.selectionEnd >= page.title.length))
+                    ) {
                       return AppMessage.DispatchedEditorAction({
                         action: EditorAction.cases.FocusStart.make({}),
                       })

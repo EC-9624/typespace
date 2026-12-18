@@ -4,7 +4,7 @@ const DEFAULT_STROKE_WIDTH = 1.8
 
 type SvgChildTag = "path" | "line" | "rect" | "circle" | "polyline"
 
-export interface SvgPrimitive {
+interface SvgPrimitive {
   readonly tag: SvgChildTag
   readonly attrs: Readonly<Record<string, string>>
 }

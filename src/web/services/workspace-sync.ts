@@ -1,14 +1,17 @@
-import { Effect, Layer, Option, Ref, Schema, Semaphore } from "effect"
+import { Effect, Layer, Option, Ref, Result, Schema, Semaphore } from "effect"
+import type { FolderRecord, PageRecord } from "../../shared/api/contracts.ts"
 import {
   Folder,
   type FolderId,
   Page,
   type PageId,
+  TypespaceDoc,
   type WorkspaceId,
   defaultWorkspaceId,
 } from "../../shared/domain/document.ts"
 import {
   PageVersionEntry,
+  VersionConflictError,
   VersionConflictInfo,
   WorkspaceLoadResult,
   WorkspaceSaveOutcome,
@@ -22,6 +25,8 @@ import { TypespaceApiClient } from "./api-client.ts"
 const LOAD_PAGE_CONCURRENCY = 8
 const SORT_ORDER_STEP = 1024
 
+const isSameDoc = Schema.toEquivalence(TypespaceDoc)
+
 interface SyncedFolderEntry {
   readonly folder: Folder
   readonly sortOrder: number
@@ -32,10 +37,11 @@ interface SyncedPageEntry {
   readonly folderId: FolderId | null
   readonly sortOrder: number
   readonly version: number
-  readonly docJson: string
+  readonly doc: TypespaceDoc
 }
 
 interface SyncState {
+  readonly hasHydrated: boolean
   readonly folders: Map<FolderId, SyncedFolderEntry>
   readonly pages: Map<PageId, SyncedPageEntry>
   readonly deletedPages: Map<PageId, SyncedPageEntry>
@@ -82,6 +88,7 @@ export function httpWorkspaceSyncLayer(
       // `syncRef` tracks the last server-confirmed state; `mutex` (Semaphore 1) serializes HTTP sync calls.
 
       const syncRef = yield* Ref.make<SyncState>({
+        hasHydrated: false,
         folders: new Map(),
         pages: new Map(),
         deletedPages: new Map(),
@@ -90,241 +97,328 @@ export function httpWorkspaceSyncLayer(
       const mutex = yield* Semaphore.make(1)
 
       const markFolderRemoved = (folderId: FolderId) =>
-        Ref.update(syncRef, (current) => {
-          const folders = new Map(current.folders)
-          const pages = new Map(current.pages)
-          const removed = folders.get(folderId)
-
-          const nextParentId =
-            removed !== undefined && removed.folder.parentId !== folderId
-              ? removed.folder.parentId
-              : null
-
-          folders.delete(folderId)
-
-          folders.forEach((entry, id) => {
-            if (entry.folder.parentId === folderId) {
-              folders.set(id, {
-                ...entry,
-                folder: Folder.make({ ...entry.folder, parentId: nextParentId }),
-              })
-            }
-          })
-
-          pages.forEach((entry, pageId) => {
-            if (entry.folderId === folderId) {
-              pages.set(pageId, { ...entry, folderId: nextParentId })
-            }
-          })
-
-          return { ...current, folders, pages }
-        })
+        Ref.update(syncRef, (current) => removeFolderFromSyncState(current, folderId))
 
       const markFolderSynced = (folder: Folder, sortOrder: number) =>
-        Ref.update(syncRef, (current) => {
-          const folders = new Map(current.folders)
-          folders.set(folder.id, { folder, sortOrder })
-
-          return { ...current, folders }
-        })
+        Ref.update(syncRef, (current) => upsertFolderInSyncState(current, folder, sortOrder))
 
       const markPageRemoved = (pageId: PageId, softDeleted: boolean) =>
-        Ref.update(syncRef, (current) => {
-          const pages = new Map(current.pages)
-          const deletedPages = new Map(current.deletedPages)
-          const previous = pages.get(pageId)
-          pages.delete(pageId)
-
-          if (softDeleted && previous) {
-            deletedPages.set(pageId, previous)
-          }
-
-          return { ...current, pages, deletedPages }
-        })
+        Ref.update(syncRef, (current) => removePageFromSyncState(current, pageId, softDeleted))
 
       const markPageSynced = (pageId: PageId, entry: SyncedPageEntry) =>
-        Ref.update(syncRef, (current) => {
-          const pages = new Map(current.pages)
-          const deletedPages = new Map(current.deletedPages)
-          pages.set(pageId, entry)
-          deletedPages.delete(pageId)
+        Ref.update(syncRef, (current) => upsertPageInSyncState(current, pageId, entry))
 
-          return { ...current, pages, deletedPages }
-        })
+      const persistLocalBufferBestEffort = (snapshot: WorkspaceSnapshot, context: string) =>
+        localBuffer.save(snapshot).pipe(
+          Effect.catchTag("WorkspaceStorageError", (cause) =>
+            Effect.logWarning(`${context} failed to persist local buffer`, cause),
+          ),
+        )
 
-      const persistPage = (args: {
+      const fetchPagesIgnoringMissing = (pageIds: ReadonlyArray<PageId>) =>
+        Effect.forEach(
+          pageIds,
+          (id) =>
+            client.pages.get({ params: { id } }).pipe(
+              Effect.asSome,
+              Effect.catchTag("PageNotFoundError", (err) =>
+                Effect.logWarning("HttpWorkspaceSync skipped remotely deleted page", err).pipe(
+                  Effect.as(Option.none<PageRecord>()),
+                ),
+              ),
+            ),
+          { concurrency: LOAD_PAGE_CONCURRENCY },
+        ).pipe(
+          Effect.map((entries) =>
+            entries.flatMap((entry) => (Option.isSome(entry) ? [entry.value] : [])),
+          ),
+        )
+
+      const persistPage = Effect.fn("HttpWorkspaceSync.persistPage")(function* (args: {
         readonly page: Page
         readonly expectedVersion: number
         readonly sortOrder: number
         readonly includeDoc: boolean
-        readonly docJson?: string | undefined
-      }) =>
-        client.pages
+        readonly includeFolderId: boolean
+        readonly includeTitle: boolean
+        readonly includeSortOrder: boolean
+        readonly fallbackFolderId: FolderId | null
+      }) {
+        const basePayload = {
+          expectedVersion: args.expectedVersion,
+          ...(args.includeTitle && { title: args.page.title }),
+          ...(args.includeSortOrder && { sortOrder: args.sortOrder }),
+          ...(args.includeDoc && { draftDoc: args.page.doc }),
+        }
+
+        const payload = {
+          ...basePayload,
+          ...(args.includeFolderId && { folderId: args.page.folderId }),
+        }
+
+        const savedResult = yield* client.pages
           .save({
             params: { id: args.page.id },
-            payload: {
-              expectedVersion: args.expectedVersion,
-              folderId: args.page.folderId,
-              title: args.page.title,
-              sortOrder: args.sortOrder,
-              ...(args.includeDoc && { draftDoc: args.page.doc }),
-            },
+            payload,
           })
           .pipe(
-            Effect.tap((saved) =>
-              markPageSynced(args.page.id, {
-                title: args.page.title,
-                folderId: args.page.folderId,
-                sortOrder: args.sortOrder,
-                version: saved.draftVersion,
-                docJson: args.docJson ?? JSON.stringify(args.page.doc),
+            Effect.map((saved) => ({ saved, retriedWithoutFolder: false })),
+            Effect.catchTag("FolderNotFoundError", (err) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning(
+                  "HttpWorkspaceSync.persistPage target folder missing remotely; retrying without folderId",
+                  err,
+                )
+
+                if (args.page.folderId !== null) {
+                  yield* markFolderRemoved(args.page.folderId)
+                }
+
+                const retried = yield* client.pages.save({
+                  params: { id: args.page.id },
+                  payload: basePayload,
+                })
+
+                return { saved: retried, retriedWithoutFolder: true }
               }),
             ),
+            Effect.tapErrorTag("PageNotFoundError", () => markPageRemoved(args.page.id, false)),
           )
 
-      // Hold `mutex` uninterruptibly so initial hydration populates `syncRef` atomically before any save runs.
-      const load = Effect.uninterruptible(
-        Semaphore.withPermit(mutex)(
-          Effect.gen(function* () {
-            const localSnapshot: WorkspaceSnapshot | null = yield* localBuffer.load.pipe(
-              Effect.map(Option.getOrNull),
-              Effect.catchTag("WorkspaceStorageError", () => Effect.succeed(null)),
-            )
+        const syncedFolderId = savedResult.retriedWithoutFolder
+          ? ((yield* Ref.get(syncRef)).pages.get(args.page.id)?.folderId ?? null)
+          : args.includeFolderId
+            ? args.page.folderId
+            : args.fallbackFolderId
 
-            const serverData = yield* client.workspaces
-              .getTree({ params: { wsId: workspaceId } })
-              .pipe(
-                Effect.flatMap((tree) =>
-                  Effect.forEach(
-                    tree.pages,
-                    (meta) => client.pages.get({ params: { id: meta.id } }),
-                    { concurrency: LOAD_PAGE_CONCURRENCY },
-                  ).pipe(Effect.map((pageRecords) => ({ tree, pageRecords }))),
-                ),
-                Effect.option,
-              )
+        yield* markPageSynced(args.page.id, {
+          title: args.page.title,
+          folderId: syncedFolderId,
+          sortOrder: args.sortOrder,
+          version: savedResult.saved.draftVersion,
+          doc: args.page.doc,
+        })
 
-            if (Option.isNone(serverData)) {
-              return WorkspaceLoadResult.make({ snapshot: localSnapshot, versions: [] })
-            }
+        return savedResult.saved
+      })
 
-            const tree = serverData.value.tree
-            const pageRecords = serverData.value.pageRecords
+      const hydrateMatchingEntities = Effect.fn("HttpWorkspaceSync.hydrateMatchingEntities")(
+        function* (snapshot: WorkspaceSnapshot) {
+          const tree = yield* client.workspaces.getTree({ params: { wsId: workspaceId } })
+          const localFolderIds = new Set(snapshot.folders.map((folder) => folder.id))
+          const localPagesById = new Map(snapshot.pages.map((page) => [page.id, page]))
 
-            const folders = tree.folders.map((folder) =>
-              Folder.make({
-                id: folder.id,
-                parentId: folder.parentId,
-                name: folder.name,
-                isOpen: folder.isOpen,
-              }),
-            )
+          const matchingFolders = tree.folders.filter((record) => localFolderIds.has(record.id))
 
-            const nextFolders = new Map<FolderId, SyncedFolderEntry>(
-              tree.folders.map((folder, idx) => [
-                folder.id,
-                { folder: folders[idx]!, sortOrder: folder.sortOrder },
-              ]),
-            )
+          const matchingPageIds = tree.pages.flatMap((meta) =>
+            localPagesById.has(meta.id) ? [meta.id] : [],
+          )
 
-            if (pageRecords.length === 0) {
-              yield* Ref.set(syncRef, {
-                folders: nextFolders,
-                pages: new Map(),
-                deletedPages: new Map(),
-              })
+          const pageRecords = yield* fetchPagesIgnoringMissing(matchingPageIds)
 
-              return WorkspaceLoadResult.make({ snapshot: localSnapshot, versions: [] })
-            }
+          const seededFolders = new Map<FolderId, SyncedFolderEntry>(
+            matchingFolders.map((record) => [
+              record.id,
+              { folder: toDomainFolder(record), sortOrder: record.sortOrder },
+            ]),
+          )
 
-            const pages = pageRecords.map((record) =>
-              Page.make({
-                id: record.id,
-                folderId: record.folderId,
-                kind: record.kind,
-                title: record.title,
-                doc: record.draftDoc,
-              }),
-            )
+          const seededPages = new Map<PageId, SyncedPageEntry>(
+            pageRecords.map((record) => {
+              const localPage = localPagesById.get(record.id)
 
-            const versions = pageRecords.map((record) =>
-              PageVersionEntry.make({ pageId: record.id, version: record.draftVersion }),
-            )
+              const isUnchanged =
+                localPage !== undefined &&
+                localPage.title === record.title &&
+                localPage.folderId === record.folderId &&
+                !hasPageDocChanged(record.draftDoc, localPage.doc)
 
-            const nextPages = new Map<PageId, SyncedPageEntry>(
-              pageRecords.map((record) => [
+              // Avoid silently adopting bumped remote versions for offline-diverged non-active pages.
+              const baselineVersion = isUnchanged ? record.draftVersion : 1
+
+              return [
                 record.id,
                 {
                   title: record.title,
                   folderId: record.folderId,
                   sortOrder: record.sortOrder,
-                  version: record.draftVersion,
-                  docJson: JSON.stringify(record.draftDoc),
+                  version: baselineVersion,
+                  doc: record.draftDoc,
                 },
-              ]),
-            )
+              ]
+            }),
+          )
 
-            yield* Ref.set(syncRef, {
-              folders: nextFolders,
-              pages: nextPages,
-              deletedPages: new Map(),
-            })
+          const hasExtraRemoteEntities =
+            matchingFolders.length < tree.folders.length ||
+            matchingPageIds.length < tree.pages.length
 
-            const preferredActive = localSnapshot?.activePageId ?? null
+          yield* Ref.set(syncRef, {
+            hasHydrated: !hasExtraRemoteEntities,
+            folders: seededFolders,
+            pages: seededPages,
+            deletedPages: new Map(),
+          })
+        },
+      )
 
-            const activePageId =
-              preferredActive !== null && pages.some((page) => page.id === preferredActive)
-                ? preferredActive
-                : (pages[0]?.id ?? null)
-
-            const snapshot = WorkspaceSnapshot.make({
-              theme: localSnapshot?.theme ?? "light",
-              folders,
-              pages,
-              activePageId,
-              ...(localSnapshot?.activeView !== undefined && {
-                activeView: localSnapshot.activeView,
-              }),
-              ...(localSnapshot?.directoryLayout !== undefined && {
-                directoryLayout: localSnapshot.directoryLayout,
-              }),
-            })
-
-            return WorkspaceLoadResult.make({ snapshot, versions })
-          }),
-        ),
-      ).pipe(Effect.withSpan("HttpWorkspaceSync.load"))
-
-      const reconcileFolders = (snapshot: WorkspaceSnapshot) =>
+      const load = Semaphore.withPermit(mutex)(
         Effect.gen(function* () {
-          const state = yield* Ref.get(syncRef)
-          const targetIds = new Set(snapshot.folders.map((folder) => folder.id))
-          const removedIds = Array.from(state.folders.keys()).filter((id) => !targetIds.has(id))
+          const currentState = yield* Ref.get(syncRef)
 
-          yield* Effect.forEach(removedIds, (folderId) =>
-            client.folders.remove({ params: { id: folderId } }).pipe(
-              Effect.tap(() => markFolderRemoved(folderId)),
-              Effect.catchTag("FolderNotFoundError", () => markFolderRemoved(folderId)),
+          const localSnapshot: WorkspaceSnapshot | null = yield* localBuffer.load.pipe(
+            Effect.map(Option.getOrNull),
+            Effect.catchTag("WorkspaceStorageError", (cause) =>
+              Effect.logWarning("HttpWorkspaceSync.load failed to read local buffer", cause).pipe(
+                Effect.as(null),
+              ),
             ),
           )
 
-          const afterRemove = yield* Ref.get(syncRef)
+          const serverAttempt = yield* client.workspaces
+            .getTree({ params: { wsId: workspaceId } })
+            .pipe(
+              Effect.flatMap((tree) =>
+                fetchPagesIgnoringMissing(tree.pages.map((meta) => meta.id)).pipe(
+                  Effect.map((pageRecords) => ({ tree, pageRecords })),
+                ),
+              ),
+              Effect.result,
+            )
 
-          const targetOrders = computeMinimalSortOrders(
-            snapshot.folders.map((folder) => folder.id),
-            extractSortOrders(afterRemove.folders),
+          if (Result.isFailure(serverAttempt)) {
+            const cause = serverAttempt.failure
+
+            if (!currentState.hasHydrated) {
+              yield* Effect.logWarning(
+                "HttpWorkspaceSync.load server unreachable before hydration; falling back to local buffer",
+                cause,
+              )
+
+              return WorkspaceLoadResult.make({ snapshot: localSnapshot, versions: [] })
+            }
+
+            yield* Effect.logWarning(
+              "HttpWorkspaceSync.load server unreachable after hydration",
+              cause,
+            )
+
+            return yield* new WorkspaceStorageError({ operation: "http.loadWorkspace", cause })
+          }
+
+          const tree = serverAttempt.success.tree
+          const pageRecords = serverAttempt.success.pageRecords
+
+          const nextFolders = new Map<FolderId, SyncedFolderEntry>(
+            tree.folders.map((record) => [
+              record.id,
+              { folder: toDomainFolder(record), sortOrder: record.sortOrder },
+            ]),
           )
 
-          const orderedFolders = orderFoldersParentFirst(snapshot.folders)
+          const folders = Array.from(nextFolders.values(), (entry) => entry.folder)
+          const pages = pageRecords.map(toDomainPage)
 
-          yield* Effect.forEach(orderedFolders, (folder) =>
-            Effect.gen(function* () {
-              const prev = afterRemove.folders.get(folder.id)
-              const safeName = Schema.NonEmptyString.make(folder.name.trim() || "Untitled")
-              const targetSortOrder = targetOrders.get(folder.id) ?? 0
+          const versions = pageRecords.map((record) =>
+            PageVersionEntry.make({ pageId: record.id, version: record.draftVersion }),
+          )
 
-              if (!prev) {
-                const created = yield* client.folders.create({
+          const nextPages = new Map<PageId, SyncedPageEntry>(
+            pageRecords.map((record) => [
+              record.id,
+              {
+                title: record.title,
+                folderId: record.folderId,
+                sortOrder: record.sortOrder,
+                version: record.draftVersion,
+                doc: record.draftDoc,
+              },
+            ]),
+          )
+
+          yield* Ref.set(syncRef, {
+            hasHydrated: true,
+            folders: nextFolders,
+            pages: nextPages,
+            deletedPages: new Map(),
+          })
+
+          const preferredActive = localSnapshot?.activePageId ?? null
+
+          const activePageId =
+            preferredActive !== null && pages.some((page) => page.id === preferredActive)
+              ? preferredActive
+              : (pages[0]?.id ?? null)
+
+          const snapshot = WorkspaceSnapshot.make({
+            theme: localSnapshot?.theme ?? "light",
+            folders,
+            pages,
+            activePageId,
+            ...(localSnapshot?.activeView !== undefined && {
+              activeView: localSnapshot.activeView,
+            }),
+            ...(localSnapshot?.directoryLayout !== undefined && {
+              directoryLayout: localSnapshot.directoryLayout,
+            }),
+          })
+
+          yield* persistLocalBufferBestEffort(snapshot, "HttpWorkspaceSync.load")
+
+          return WorkspaceLoadResult.make({ snapshot, versions })
+        }),
+      ).pipe(Effect.withSpan("HttpWorkspaceSync.load"))
+
+      const reconcileFolders = Effect.fn("HttpWorkspaceSync.reconcileFolders")(function* (
+        snapshot: WorkspaceSnapshot,
+      ) {
+        const state = yield* Ref.get(syncRef)
+        const targetIds = new Set(snapshot.folders.map((folder) => folder.id))
+        const removedIds = Array.from(state.folders.keys()).filter((id) => !targetIds.has(id))
+
+        yield* Effect.forEach(removedIds, (folderId) =>
+          client.folders.remove({ params: { id: folderId } }).pipe(
+            Effect.tap(() => markFolderRemoved(folderId)),
+            Effect.catchTag("FolderNotFoundError", () => markFolderRemoved(folderId)),
+          ),
+        )
+
+        const afterRemove = yield* Ref.get(syncRef)
+
+        const targetOrders = computeMinimalSortOrders(
+          snapshot.folders.map((folder) => folder.id),
+          extractSortOrders(afterRemove.folders),
+        )
+
+        const orderedFolders = orderFoldersParentFirst(snapshot.folders)
+
+        yield* Effect.forEach(orderedFolders, (folder) =>
+          Effect.gen(function* () {
+            const current = yield* Ref.get(syncRef)
+            const prev = current.folders.get(folder.id)
+            const safeName = Schema.NonEmptyString.make(folder.name.trim() || "Untitled")
+            const targetSortOrder = targetOrders.get(folder.id) ?? 0
+
+            const updateExistingFolder = (parentId: FolderId | null) =>
+              client.folders
+                .update({
+                  params: { id: folder.id },
+                  payload: {
+                    name: safeName,
+                    parentId,
+                    isOpen: folder.isOpen,
+                    sortOrder: targetSortOrder,
+                  },
+                })
+                .pipe(
+                  Effect.tap((updated) =>
+                    markFolderSynced(toDomainFolder(updated), updated.sortOrder),
+                  ),
+                )
+
+            if (!prev) {
+              const created = yield* client.folders
+                .create({
                   payload: {
                     id: folder.id,
                     workspaceId,
@@ -334,88 +428,125 @@ export function httpWorkspaceSyncLayer(
                     sortOrder: targetSortOrder,
                   },
                 })
+                .pipe(
+                  Effect.catchTag("EntityConflictError", () =>
+                    updateExistingFolder(folder.parentId),
+                  ),
+                )
 
-                yield* markFolderSynced(folder, created.sortOrder)
+              yield* markFolderSynced(toDomainFolder(created), created.sortOrder)
 
-                return
-              }
+              return
+            }
 
-              if (
-                prev.folder.name !== folder.name ||
-                prev.folder.parentId !== folder.parentId ||
-                prev.folder.isOpen !== folder.isOpen ||
-                prev.sortOrder !== targetSortOrder
-              ) {
-                yield* client.folders.update({
-                  params: { id: folder.id },
-                  payload: {
-                    name: safeName,
-                    parentId: folder.parentId,
-                    isOpen: folder.isOpen,
-                    sortOrder: targetSortOrder,
-                  },
-                })
-                yield* markFolderSynced(folder, targetSortOrder)
-              }
-            }),
-          )
+            if (
+              prev.folder.name === folder.name &&
+              prev.folder.parentId === folder.parentId &&
+              prev.folder.isOpen === folder.isOpen &&
+              prev.sortOrder === targetSortOrder
+            ) {
+              return
+            }
+
+            yield* updateExistingFolder(folder.parentId).pipe(
+              Effect.catchTag("FolderNotFoundError", (err) =>
+                Effect.gen(function* () {
+                  yield* Effect.logWarning(
+                    "HttpWorkspaceSync.reconcileFolders missing remote folder",
+                    err,
+                  )
+
+                  if (err.folderId === folder.id) {
+                    yield* markFolderRemoved(folder.id)
+
+                    return
+                  }
+
+                  if (folder.parentId !== null) {
+                    yield* markFolderRemoved(folder.parentId)
+                  }
+
+                  yield* updateExistingFolder(null).pipe(
+                    Effect.catchTag("FolderNotFoundError", () => markFolderRemoved(folder.id)),
+                  )
+                }),
+              ),
+            )
+          }),
+        )
+      })
+
+      const reconcilePages = Effect.fn("HttpWorkspaceSync.reconcilePages")(function* (
+        snapshot: WorkspaceSnapshot,
+        activePageId: PageId,
+      ) {
+        const state = yield* Ref.get(syncRef)
+        const targetIds = new Set(snapshot.pages.map((page) => page.id))
+        const removedIds = Array.from(state.pages.keys()).filter((id) => !targetIds.has(id))
+
+        yield* Effect.forEach(removedIds, (removedId) =>
+          client.pages.remove({ params: { id: removedId } }).pipe(
+            Effect.tap(() => markPageRemoved(removedId, true)),
+            Effect.catchTag("PageNotFoundError", () => markPageRemoved(removedId, false)),
+          ),
+        )
+
+        const afterRemove = yield* Ref.get(syncRef)
+        const existingOrders = extractSortOrders(afterRemove.pages)
+
+        afterRemove.deletedPages.forEach((entry, id) => {
+          if (targetIds.has(id)) {
+            existingOrders.set(id, entry.sortOrder)
+          }
         })
 
-      const reconcilePages = (snapshot: WorkspaceSnapshot, activePageId: PageId) =>
-        Effect.gen(function* () {
-          const state = yield* Ref.get(syncRef)
-          const targetIds = new Set(snapshot.pages.map((page) => page.id))
-          const removedIds = Array.from(state.pages.keys()).filter((id) => !targetIds.has(id))
+        const targetOrders = computeMinimalSortOrders(
+          snapshot.pages.map((page) => page.id),
+          existingOrders,
+        )
 
-          yield* Effect.forEach(removedIds, (removedId) =>
-            client.pages.remove({ params: { id: removedId } }).pipe(
-              Effect.tap(() => markPageRemoved(removedId, true)),
-              Effect.catchTag("PageNotFoundError", () => markPageRemoved(removedId, false)),
-            ),
-          )
+        const newlyCreated = new Map<PageId, number>()
+        const updatedVersions: Array<PageVersionEntry> = []
 
-          const afterRemove = yield* Ref.get(syncRef)
-          const existingOrders = extractSortOrders(afterRemove.pages)
+        const resolveExistingPage = (page: Page, targetSortOrder: number) =>
+          Effect.gen(function* () {
+            const existing = afterRemove.pages.get(page.id)
 
-          afterRemove.deletedPages.forEach((entry, id) => {
-            if (targetIds.has(id)) {
-              existingOrders.set(id, entry.sortOrder)
-            }
-          })
+            if (existing !== undefined) return { entry: existing, restored: false }
 
-          const targetOrders = computeMinimalSortOrders(
-            snapshot.pages.map((page) => page.id),
-            existingOrders,
-          )
+            const previousDeleted = afterRemove.deletedPages.get(page.id)
 
-          const newlyCreated = new Set<PageId>()
-          const updatedVersions: Array<PageVersionEntry> = []
+            if (previousDeleted !== undefined) {
+              const restored = yield* client.pages
+                .restore({ params: { id: page.id } })
+                .pipe(
+                  Effect.catchTag("PageNotFoundError", (err) =>
+                    Effect.logWarning(
+                      "HttpWorkspaceSync.reconcilePages restore target missing; recreating page",
+                      err,
+                    ).pipe(Effect.as(null)),
+                  ),
+                )
 
-          const resolveExistingPage = (page: Page, targetSortOrder: number) =>
-            Effect.gen(function* () {
-              const existing = afterRemove.pages.get(page.id)
-
-              if (existing !== undefined) return existing
-
-              const previousDeleted = afterRemove.deletedPages.get(page.id)
-
-              if (previousDeleted !== undefined) {
-                const restored = yield* client.pages.restore({ params: { id: page.id } })
-
+              if (restored !== null) {
                 const restoredEntry: SyncedPageEntry = {
                   title: restored.title,
                   folderId: restored.folderId,
                   sortOrder: restored.sortOrder,
                   version: restored.draftVersion,
-                  docJson: previousDeleted.docJson,
+                  doc: previousDeleted.doc,
                 }
 
                 yield* markPageSynced(page.id, restoredEntry)
 
-                return restoredEntry
+                return { entry: restoredEntry, restored: true }
               }
 
-              const created = yield* client.pages.create({
+              yield* markPageRemoved(page.id, false)
+            }
+
+            const created = yield* client.pages
+              .create({
                 payload: {
                   id: page.id,
                   workspaceId,
@@ -426,115 +557,189 @@ export function httpWorkspaceSyncLayer(
                   draftDoc: page.doc,
                 },
               })
+              .pipe(
+                Effect.catchTag("EntityConflictError", () =>
+                  client.pages.get({ params: { id: page.id } }).pipe(
+                    Effect.flatMap((remote) =>
+                      Effect.fail(
+                        new VersionConflictError({
+                          pageId: remote.id,
+                          expectedVersion: 1,
+                          serverVersion: remote.draftVersion,
+                          serverDoc: remote.draftDoc,
+                        }),
+                      ),
+                    ),
+                  ),
+                ),
+              )
 
-              yield* markPageSynced(page.id, {
-                title: created.title,
-                folderId: created.folderId,
-                sortOrder: created.sortOrder,
-                version: created.draftVersion,
-                docJson: JSON.stringify(created.draftDoc),
-              })
-              newlyCreated.add(page.id)
-
-              return null
+            yield* markPageSynced(page.id, {
+              title: created.title,
+              folderId: created.folderId,
+              sortOrder: created.sortOrder,
+              version: created.draftVersion,
+              doc: created.draftDoc,
             })
 
-          yield* Effect.forEach(snapshot.pages, (page) =>
-            Effect.gen(function* () {
-              const targetSortOrder = targetOrders.get(page.id) ?? 0
-              const prev = yield* resolveExistingPage(page, targetSortOrder)
+            newlyCreated.set(page.id, created.draftVersion)
 
-              if (prev === null || page.id === activePageId) return
+            if (page.id !== activePageId) {
+              updatedVersions.push(
+                PageVersionEntry.make({ pageId: created.id, version: created.draftVersion }),
+              )
+            }
 
-              const pageDocJson = JSON.stringify(page.doc)
-              const docChanged = prev.docJson !== pageDocJson
+            return { entry: null, restored: false }
+          })
 
-              if (
-                !docChanged &&
-                prev.title === page.title &&
-                prev.folderId === page.folderId &&
-                prev.sortOrder === targetSortOrder
-              ) {
-                return
+        yield* Effect.forEach(snapshot.pages, (page) =>
+          Effect.gen(function* () {
+            const targetSortOrder = targetOrders.get(page.id) ?? 0
+            const resolved = yield* resolveExistingPage(page, targetSortOrder)
+            const prev = resolved.entry
+
+            if (prev === null || page.id === activePageId) return
+
+            const docChanged = hasPageDocChanged(prev.doc, page.doc)
+            const titleChanged = prev.title !== page.title
+            const folderChanged = prev.folderId !== page.folderId
+            const sortOrderChanged = prev.sortOrder !== targetSortOrder
+
+            if (!docChanged && !titleChanged && !folderChanged && !sortOrderChanged) {
+              if (resolved.restored) {
+                updatedVersions.push(
+                  PageVersionEntry.make({ pageId: page.id, version: prev.version }),
+                )
               }
 
-              const saved = yield* persistPage({
-                page,
-                expectedVersion: prev.version,
-                sortOrder: targetSortOrder,
-                includeDoc: docChanged,
-                docJson: pageDocJson,
-              })
+              return
+            }
 
+            const saved = yield* persistPage({
+              page,
+              expectedVersion: prev.version,
+              sortOrder: targetSortOrder,
+              includeDoc: docChanged,
+              includeFolderId: folderChanged,
+              includeTitle: titleChanged,
+              includeSortOrder: sortOrderChanged,
+              fallbackFolderId: prev.folderId,
+            }).pipe(
+              Effect.catchTag("PageNotFoundError", (err) =>
+                Effect.logWarning(
+                  "HttpWorkspaceSync.reconcilePages skipped remotely deleted non-active page",
+                  err,
+                ).pipe(Effect.as(null)),
+              ),
+            )
+
+            if (saved !== null) {
               updatedVersions.push(
                 PageVersionEntry.make({ pageId: saved.id, version: saved.draftVersion }),
               )
-            }),
-          )
+            }
+          }),
+        )
 
-          return { newlyCreated, targetOrders, updatedVersions }
-        })
+        return { newlyCreated, targetOrders, updatedVersions }
+      })
 
       const save = Effect.fn("HttpWorkspaceSync.save")(function* (args: {
         readonly snapshot: WorkspaceSnapshot
         readonly pageId: PageId
         readonly expectedVersion: number
       }) {
-        yield* localBuffer
-          .save(args.snapshot)
-          .pipe(Effect.catchTag("WorkspaceStorageError", () => Effect.void))
+        yield* persistLocalBufferBestEffort(args.snapshot, "HttpWorkspaceSync.save")
 
-        // `uninterruptible` prevents `SaveWorkspace` (`mode: "switch"`) from aborting mid-reconcile
-        // after the debounce has flushed, keeping `syncRef` and server state consistent.
-        return yield* Effect.uninterruptible(
-          Semaphore.withPermit(mutex)(
-            Effect.gen(function* () {
-              yield* reconcileFolders(args.snapshot)
-              const reconciled = yield* reconcilePages(args.snapshot, args.pageId)
-              const activePage = args.snapshot.pages.find((page) => page.id === args.pageId)
+        return yield* Semaphore.withPermit(mutex)(
+          Effect.gen(function* () {
+            const stateBeforeSave = yield* Ref.get(syncRef)
 
-              if (!activePage) {
-                return WorkspaceSaveOutcome.cases.LocalSaved.make({})
+            if (!stateBeforeSave.hasHydrated) {
+              yield* hydrateMatchingEntities(args.snapshot)
+            }
+
+            yield* reconcileFolders(args.snapshot)
+            const reconciled = yield* reconcilePages(args.snapshot, args.pageId)
+            const activePage = args.snapshot.pages.find((page) => page.id === args.pageId)
+
+            if (!activePage) {
+              return WorkspaceSaveOutcome.cases.LocalSaved.make({})
+            }
+
+            const createdVersion = reconciled.newlyCreated.get(activePage.id)
+
+            if (createdVersion !== undefined) {
+              return makeSyncedOutcome(activePage.id, createdVersion, reconciled.updatedVersions)
+            }
+
+            const stateAfterReconcile = yield* Ref.get(syncRef)
+            const syncedActive = stateAfterReconcile.pages.get(activePage.id)
+            const activeSortOrder = reconciled.targetOrders.get(activePage.id) ?? 0
+
+            if (syncedActive !== undefined) {
+              const docChanged = hasPageDocChanged(syncedActive.doc, activePage.doc)
+              const titleChanged = syncedActive.title !== activePage.title
+              const folderChanged = syncedActive.folderId !== activePage.folderId
+              const sortOrderChanged = syncedActive.sortOrder !== activeSortOrder
+              const forceOverwrite = args.expectedVersion > syncedActive.version
+
+              if (
+                !docChanged &&
+                !titleChanged &&
+                !folderChanged &&
+                !sortOrderChanged &&
+                !forceOverwrite
+              ) {
+                return makeSyncedOutcome(
+                  activePage.id,
+                  syncedActive.version,
+                  reconciled.updatedVersions,
+                )
               }
 
-              const expectedVersion = reconciled.newlyCreated.has(activePage.id)
-                ? 1
-                : args.expectedVersion
-
-              const activeSortOrder = reconciled.targetOrders.get(activePage.id) ?? 0
-
-              return yield* persistPage({
+              const saved = yield* persistPage({
                 page: activePage,
-                expectedVersion,
+                expectedVersion: args.expectedVersion,
                 sortOrder: activeSortOrder,
-                includeDoc: true,
-              }).pipe(
-                Effect.map((saved) =>
-                  WorkspaceSaveOutcome.cases.Synced.make({
-                    pageId: saved.id,
-                    draftVersion: saved.draftVersion,
-                    ...(reconciled.updatedVersions.length > 0 && {
-                      updatedVersions: reconciled.updatedVersions,
-                    }),
+                includeDoc: docChanged || forceOverwrite,
+                includeFolderId: folderChanged,
+                includeTitle: titleChanged || forceOverwrite,
+                includeSortOrder: sortOrderChanged,
+                fallbackFolderId: syncedActive.folderId,
+              })
+
+              return makeSyncedOutcome(saved.id, saved.draftVersion, reconciled.updatedVersions)
+            }
+
+            const saved = yield* persistPage({
+              page: activePage,
+              expectedVersion: args.expectedVersion,
+              sortOrder: activeSortOrder,
+              includeDoc: true,
+              includeFolderId: true,
+              includeTitle: true,
+              includeSortOrder: true,
+              fallbackFolderId: activePage.folderId,
+            })
+
+            return makeSyncedOutcome(saved.id, saved.draftVersion, reconciled.updatedVersions)
+          }).pipe(
+            Effect.catchTag("VersionConflictError", (conflict) =>
+              Effect.succeed(
+                WorkspaceSaveOutcome.cases.Conflict.make({
+                  conflict: VersionConflictInfo.make({
+                    pageId: conflict.pageId,
+                    expectedVersion: conflict.expectedVersion,
+                    serverVersion: conflict.serverVersion,
+                    serverDoc: conflict.serverDoc,
                   }),
-                ),
-                Effect.catchTag("VersionConflictError", (conflict) =>
-                  Effect.succeed(
-                    WorkspaceSaveOutcome.cases.Conflict.make({
-                      conflict: VersionConflictInfo.make({
-                        pageId: conflict.pageId,
-                        expectedVersion: conflict.expectedVersion,
-                        serverVersion: conflict.serverVersion,
-                        serverDoc: conflict.serverDoc,
-                      }),
-                    }),
-                  ),
-                ),
-              )
-            }).pipe(
-              Effect.mapError(
-                (cause) => new WorkspaceStorageError({ operation: "http.saveWorkspace", cause }),
+                }),
               ),
+            ),
+            Effect.mapError(
+              (cause) => new WorkspaceStorageError({ operation: "http.saveWorkspace", cause }),
             ),
           ),
         )
@@ -543,6 +748,110 @@ export function httpWorkspaceSyncLayer(
       return WorkspaceSyncService.of({ load, save })
     }),
   )
+}
+
+function makeSyncedOutcome(
+  pageId: PageId,
+  draftVersion: number,
+  updatedVersions: ReadonlyArray<PageVersionEntry>,
+): WorkspaceSaveOutcome {
+  return WorkspaceSaveOutcome.cases.Synced.make({
+    pageId,
+    draftVersion,
+    ...(updatedVersions.length > 0 && { updatedVersions: [...updatedVersions] }),
+  })
+}
+
+function hasPageDocChanged(previousDoc: TypespaceDoc, nextDoc: TypespaceDoc): boolean {
+  return previousDoc !== nextDoc && !isSameDoc(previousDoc, nextDoc)
+}
+
+function toDomainFolder(record: FolderRecord): Folder {
+  return Folder.make({
+    id: record.id,
+    parentId: record.parentId,
+    name: record.name,
+    isOpen: record.isOpen,
+  })
+}
+
+function toDomainPage(record: PageRecord): Page {
+  return Page.make({
+    id: record.id,
+    folderId: record.folderId,
+    kind: record.kind,
+    title: record.title,
+    doc: record.draftDoc,
+  })
+}
+
+function removeFolderFromSyncState(current: SyncState, folderId: FolderId): SyncState {
+  const folders = new Map(current.folders)
+  const pages = new Map(current.pages)
+  const removed = folders.get(folderId)
+
+  const nextParentId =
+    removed !== undefined && removed.folder.parentId !== folderId ? removed.folder.parentId : null
+
+  folders.delete(folderId)
+
+  folders.forEach((entry, id) => {
+    if (entry.folder.parentId === folderId) {
+      folders.set(id, {
+        ...entry,
+        folder: Folder.make({ ...entry.folder, parentId: nextParentId }),
+      })
+    }
+  })
+
+  pages.forEach((entry, pageId) => {
+    if (entry.folderId === folderId) {
+      pages.set(pageId, { ...entry, folderId: nextParentId })
+    }
+  })
+
+  return { ...current, folders, pages }
+}
+
+function upsertFolderInSyncState(
+  current: SyncState,
+  folder: Folder,
+  sortOrder: number,
+): SyncState {
+  const folders = new Map(current.folders)
+  folders.set(folder.id, { folder, sortOrder })
+
+  return { ...current, folders }
+}
+
+function removePageFromSyncState(
+  current: SyncState,
+  pageId: PageId,
+  softDeleted: boolean,
+): SyncState {
+  const pages = new Map(current.pages)
+  const deletedPages = new Map(current.deletedPages)
+  const previous = pages.get(pageId)
+  pages.delete(pageId)
+
+  if (softDeleted && previous !== undefined) {
+    deletedPages.set(pageId, previous)
+  }
+
+  return { ...current, pages, deletedPages }
+}
+
+function upsertPageInSyncState(
+  current: SyncState,
+  pageId: PageId,
+  entry: SyncedPageEntry,
+): SyncState {
+  const pages = new Map(current.pages)
+  const deletedPages = new Map(current.deletedPages)
+  pages.set(pageId, entry)
+  deletedPages.delete(pageId)
+
+  return { ...current, pages, deletedPages }
 }
 
 function extractSortOrders<Id extends string>(
@@ -589,12 +898,13 @@ function computeMinimalSortOrders<Id extends string>(
   orderedIds: ReadonlyArray<Id>,
   existingOrders: ReadonlyMap<Id, number>,
 ): Map<Id, number> {
-  const presentIds = orderedIds.filter((id) => existingOrders.has(id))
+  const present = orderedIds.flatMap((id) => {
+    const order = existingOrders.get(id)
 
-  const firstInversionIndex = presentIds.findIndex(
-    (id, index) =>
-      index > 0 && existingOrders.get(presentIds[index - 1]!)! >= existingOrders.get(id)!,
-  )
+    return order !== undefined ? [{ id, order }] : []
+  })
+
+  const firstInversionIndex = findFirstInversionIndex(present)
 
   if (firstInversionIndex === -1) {
     const placed = assignMissingOrders(orderedIds, existingOrders)
@@ -603,19 +913,20 @@ function computeMinimalSortOrders<Id extends string>(
   }
 
   if (firstInversionIndex !== -1) {
-    const candidates = [presentIds[firstInversionIndex - 1]!, presentIds[firstInversionIndex]!]
+    const prevEntry = present[firstInversionIndex - 1]
+    const currEntry = present[firstInversionIndex]
+
+    const candidates = [
+      ...(prevEntry !== undefined ? [prevEntry.id] : []),
+      ...(currEntry !== undefined ? [currEntry.id] : []),
+    ]
 
     const placed = candidates.reduce<Map<Id, number> | null>((found, candidate) => {
       if (found !== null) return found
 
-      const remaining = presentIds.filter((id) => id !== candidate)
+      const remaining = present.filter((entry) => entry.id !== candidate)
 
-      const isIncreasing = remaining.every(
-        (id, index) =>
-          index === 0 || existingOrders.get(remaining[index - 1]!)! < existingOrders.get(id)!,
-      )
-
-      if (!isIncreasing) return null
+      if (findFirstInversionIndex(remaining) !== -1) return null
 
       const withoutMoved = new Map(existingOrders)
       withoutMoved.delete(candidate)
@@ -627,6 +938,14 @@ function computeMinimalSortOrders<Id extends string>(
   }
 
   return new Map(orderedIds.map((id, index) => [id, index * SORT_ORDER_STEP]))
+}
+
+function findFirstInversionIndex(entries: ReadonlyArray<{ readonly order: number }>): number {
+  return entries.findIndex((entry, index) => {
+    const prev = entries[index - 1]
+
+    return prev !== undefined && prev.order >= entry.order
+  })
 }
 
 function assignMissingOrders<Id extends string>(
@@ -654,7 +973,8 @@ function assignMissingOrders<Id extends string>(
       return true
     }
 
-    const prev = index === 0 ? null : (result.get(orderedIds[index - 1]!) ?? null)
+    const prevId = index > 0 ? orderedIds[index - 1] : undefined
+    const prev = prevId !== undefined ? (result.get(prevId) ?? null) : null
     const next = nextAnchored.get(index) ?? null
 
     const computed =

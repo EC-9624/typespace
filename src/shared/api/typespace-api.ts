@@ -3,6 +3,7 @@ import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "
 import { FolderId, PageId, WorkspaceId } from "../domain/document.ts"
 import {
   ApiStorageError,
+  EntityConflictError,
   FolderNotFoundError,
   InvalidMediaError,
   MediaNotFoundError,
@@ -29,6 +30,7 @@ const InvalidMedia400 = InvalidMediaError.pipe(HttpApiSchema.status(400))
 const PageNotFound404 = PageNotFoundError.pipe(HttpApiSchema.status(404))
 const FolderNotFound404 = FolderNotFoundError.pipe(HttpApiSchema.status(404))
 const MediaNotFound404 = MediaNotFoundError.pipe(HttpApiSchema.status(404))
+const EntityConflict409 = EntityConflictError.pipe(HttpApiSchema.status(409))
 const VersionConflict409 = VersionConflictError.pipe(HttpApiSchema.status(409))
 const WorkspaceStorage500 = ApiStorageError.pipe(HttpApiSchema.status(500))
 
@@ -52,7 +54,7 @@ const PagesGroup = HttpApiGroup.make("pages")
     HttpApiEndpoint.post("create", "/api/pages", {
       payload: CreatePageInput,
       success: PageRecord.pipe(HttpApiSchema.status(201)),
-      error: WorkspaceStorage500,
+      error: [EntityConflict409, WorkspaceStorage500],
     }),
   )
   .add(
@@ -60,7 +62,7 @@ const PagesGroup = HttpApiGroup.make("pages")
       params: { id: PageId },
       payload: SavePageInput,
       success: SavePageResult,
-      error: [PageNotFound404, VersionConflict409, WorkspaceStorage500],
+      error: [PageNotFound404, FolderNotFound404, VersionConflict409, WorkspaceStorage500],
     }),
   )
   .add(
@@ -83,7 +85,7 @@ const FoldersGroup = HttpApiGroup.make("folders")
     HttpApiEndpoint.post("create", "/api/folders", {
       payload: CreateFolderInput,
       success: FolderRecord.pipe(HttpApiSchema.status(201)),
-      error: WorkspaceStorage500,
+      error: [EntityConflict409, WorkspaceStorage500],
     }),
   )
   .add(

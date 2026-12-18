@@ -45,6 +45,7 @@ const LINK_PILL_HALF_WIDTH_PX = 128
 const LINK_PILL_HEIGHT_PX = 52
 const SLASH_MENU_WIDTH_PX = 256
 const SLASH_MENU_HEIGHT_PX = 328
+const BLOCK_HOVER_EDGE_MARGIN_PX = 12
 
 export interface BrowserEditorView {
   readonly state: EditorState
@@ -481,14 +482,7 @@ function attachBrowserDomListeners(args: {
   }
 
   const onPointerMove = (event: PointerEvent) => {
-    const target = event.target
-
-    const index =
-      target instanceof globalThis.Node
-        ? Array.from(args.view.dom.children).findIndex((child) => child.contains(target))
-        : -1
-
-    const blockIndex = index >= 0 ? index : null
+    const blockIndex = resolveHoveredBlockIndex(args.view, event)
 
     if (blockIndex === args.overlayState.hoveredBlockIndex) return
 
@@ -555,6 +549,8 @@ function attachBrowserDomListeners(args: {
       return
     }
 
+    if (isFocusInsideBlockGutter(args.hoverRoot)) return
+
     if (args.overlayState.hoveredBlockIndex === null) return
 
     args.overlayState.hoveredBlockIndex = null
@@ -601,6 +597,94 @@ function attachBrowserDomListeners(args: {
       rafState.id = null
     }
   }
+}
+
+function collectTopLevelBlockElements(view: BrowserEditorView): ReadonlyArray<HTMLElement> {
+  const fromDoc: Array<HTMLElement> = []
+
+  view.state.doc.forEach((_node, offset) => {
+    const domNode = view.nodeDOM(offset)
+
+    if (domNode instanceof HTMLElement) {
+      fromDoc.push(domNode)
+    }
+  })
+
+  if (fromDoc.length === view.state.doc.childCount && fromDoc.length > 0) {
+    return fromDoc
+  }
+
+  return Array.from(view.dom.children).filter(
+    (child): child is HTMLElement => child instanceof HTMLElement,
+  )
+}
+
+function verticalDistanceToRect(clientY: number, rect: DOMRect): number {
+  if (clientY < rect.top) return rect.top - clientY
+
+  if (clientY > rect.bottom) return clientY - rect.bottom
+
+  return 0
+}
+
+function resolveHoveredBlockIndex(view: BrowserEditorView, event: PointerEvent): number | null {
+  const blocks = collectTopLevelBlockElements(view)
+
+  if (blocks.length === 0) return null
+
+  const target = event.target
+
+  if (target instanceof globalThis.Node) {
+    const directIndex = blocks.findIndex((block) => block.contains(target))
+
+    if (directIndex >= 0) return directIndex
+  }
+
+  // When the pointer crosses CSS margin gaps between blocks inside `view.dom`, `event.target`
+  // is `view.dom` itself. Snap vertically to the nearest block within the document bounds instead
+  // of clearing `hoveredBlockIndex` (which would flicker the gutter handle back to block 0).
+  const clientY = event.clientY
+
+  if (!Number.isFinite(clientY)) return null
+
+  const rects = blocks.flatMap((block, index) => {
+    const rect = block.getBoundingClientRect()
+
+    if (rect.height <= 0 && rect.bottom <= rect.top) return []
+
+    return [{ index, rect }]
+  })
+
+  const first = rects[0]
+  const last = rects[rects.length - 1]
+
+  if (first === undefined || last === undefined) return null
+
+  if (
+    clientY < first.rect.top - BLOCK_HOVER_EDGE_MARGIN_PX ||
+    clientY > last.rect.bottom + BLOCK_HOVER_EDGE_MARGIN_PX
+  ) {
+    return null
+  }
+
+  const nearest = rects.reduce((best, entry) => {
+    const bestDist = verticalDistanceToRect(clientY, best.rect)
+    const entryDist = verticalDistanceToRect(clientY, entry.rect)
+
+    return entryDist < bestDist ? entry : best
+  }, first)
+
+  return nearest.index
+}
+
+function isFocusInsideBlockGutter(hoverRoot: HTMLElement): boolean {
+  if (typeof document === "undefined") return false
+
+  const active = document.activeElement
+
+  if (!(active instanceof HTMLElement)) return false
+
+  return hoverRoot.contains(active) && active.closest("[data-block-gutter='true']") !== null
 }
 
 function shouldFocusAfterAction(action: EditorAction, next: EditorState): boolean {
@@ -747,6 +831,7 @@ function buildBrowserSelectionEvent(
     {
       canShowSelectionOverlays: flags.editorFocused && !flags.pointerSelecting,
       canShowSlash: flags.editorFocused,
+      canShowActiveBlock: flags.editorFocused || flags.hoveredBlockIndex !== null,
       hoveredBlockIndex: flags.hoveredBlockIndex,
       measureBubble: (range) =>
         measureCenteredRangeAnchor(

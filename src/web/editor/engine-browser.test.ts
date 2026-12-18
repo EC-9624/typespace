@@ -595,4 +595,71 @@ describe("createEditorEngineBrowserLayer", () => {
       expect(harness.latest().isDestroyed()).toBe(true)
     }).pipe(Effect.scoped, Effect.provide(layer))
   })
+
+  it.effect("snaps hover across inter-block margin gaps and hides gutter below blocks when unfocused", () => {
+    const env = installFakeDom()
+    restoreHooks.push(env.restore)
+    const harness = createFakeBrowserViewHarness()
+
+    const layer = createEditorEngineBrowserLayer(harness.createView).pipe(
+      Layer.provide(localMediaClientLayer),
+    )
+
+    return Effect.gen(function* () {
+      const engine = yield* EditorEngineService
+      const hoverRoot = document.createElement("div")
+      const container = document.createElement("div")
+      hoverRoot.appendChild(container)
+      setFakeBounds(container, 100, 420)
+
+      const doc = TypespaceDoc.make({
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", text: "Top" }] },
+          { type: "paragraph", content: [{ type: "text", text: "Middle" }] },
+          { type: "callout", content: [{ type: "text", text: "Bottom" }] },
+        ],
+      })
+
+      yield* engine.attach(container, doc, "page-hover")
+      const record = harness.latest()
+
+      const child0 = document.createElement("p")
+      setFakeBounds(child0, 100, 130)
+      const child1 = document.createElement("p")
+      setFakeBounds(child1, 146, 176)
+      const child2 = document.createElement("div")
+      setFakeBounds(child2, 200, 250)
+      record.dom.appendChild(child0)
+      record.dom.appendChild(child1)
+      record.dom.appendChild(child2)
+
+      const fiber = yield* engine.events.pipe(
+        Stream.filter(EditorEvent.guards.SelectionChanged),
+        Stream.take(3),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      )
+
+      // 1. Direct hover on block 1
+      const hoverBlock1 = Object.assign(new Event("pointermove"), { clientY: 160 })
+      Object.defineProperty(hoverBlock1, "target", { value: child1 })
+      record.dom.dispatchEvent(hoverBlock1)
+
+      // 2. Pointer crosses the 24px margin gap (176..200) between block 1 and block 2:
+      // target is view.dom, closer to block 2 (y=194 -> dist 6 to block 2 vs dist 18 to block 1)
+      const gapToBlock2 = Object.assign(new Event("pointermove"), { clientY: 194 })
+      Object.defineProperty(gapToBlock2, "target", { value: record.dom })
+      record.dom.dispatchEvent(gapToBlock2)
+
+      // 3. Pointer moves well below the last block into empty 28vh canvas space while unfocused
+      const belowDoc = Object.assign(new Event("pointermove"), { clientY: 320 })
+      Object.defineProperty(belowDoc, "target", { value: record.dom })
+      record.dom.dispatchEvent(belowDoc)
+
+      const events = yield* Fiber.join(fiber)
+
+      expect(events.map((ev) => ev.activeBlock?.index ?? null)).toEqual([1, 2, null])
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  })
 })

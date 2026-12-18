@@ -195,6 +195,24 @@ describe("buildSelectionEvent", () => {
       activeBlock: { index: 0, kind: "paragraph", blockCount: 1, top: 8, left: 4 },
     })
   })
+
+  it("omits activeBlock when canShowActiveBlock is false", () => {
+    const state = makeState([{ type: "paragraph", content: [{ type: "text", text: "Idle" }] }])
+
+    const event = buildSelectionEvent(state, {
+      canShowActiveBlock: false,
+      measureBubble: () => ({ x: 0, y: 0 }),
+      measureLink: () => ({ x: 0, y: 0 }),
+      measureSlash: () => ({ x: 0, y: 0 }),
+      measureBlock: () => ({ top: 8, left: 4 }),
+    })
+
+    if (!EditorEvent.guards.SelectionChanged(event)) {
+      throw new Error("Expected SelectionChanged event")
+    }
+
+    expect(event.activeBlock).toBeNull()
+  })
 })
 
 describe("createEditorEngine", () => {

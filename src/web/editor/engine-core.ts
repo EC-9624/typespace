@@ -56,6 +56,7 @@ export interface BlockPoint {
 export interface SelectionGeometry {
   readonly canShowSelectionOverlays?: boolean
   readonly canShowSlash?: boolean
+  readonly canShowActiveBlock?: boolean
   readonly hoveredBlockIndex?: number | null
   readonly measureBubble: (range: SelectionMarksInfo) => OverlayPoint
   readonly measureLink: (range: ActiveLinkRange) => OverlayPoint
@@ -151,13 +152,16 @@ export function buildSelectionEvent(
 ): EditorEvent {
   const canShowSelection = geometry.canShowSelectionOverlays ?? true
   const canShowSlash = geometry.canShowSlash ?? true
+  const canShowActiveBlock = geometry.canShowActiveBlock ?? true
   const marksInfo = canShowSelection ? inspectSelectionMarks(state) : null
   const slashInfo = canShowSlash ? detectSlashQueryRange(state) : null
 
   const activeLinkInfo =
     canShowSelection && marksInfo === null && slashInfo === null ? inspectActiveLink(state) : null
 
-  const activeBlockInfo = findActiveTopLevelBlock(state, geometry.hoveredBlockIndex)
+  const activeBlockInfo = canShowActiveBlock
+    ? findActiveTopLevelBlock(state, geometry.hoveredBlockIndex)
+    : null
 
   return EditorEvent.cases.SelectionChanged.make({
     bubble:

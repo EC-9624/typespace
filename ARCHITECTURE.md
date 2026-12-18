@@ -192,13 +192,13 @@ Because web UI `Command`s and `Subscription`s depend only on Effect `Context.Ser
 
 ```text
 Day 1 (Local-First / Zero Infra):
-  AppLayer = localWorkspaceSyncLayer(LocalStorageWorkspaceLayer) + noopWorkspaceEventsLayer + localMediaClientLayer + editorEngineBrowserLayer
+  AppLayer = localWorkspaceSyncLayer.pipe(Layer.provide(LocalStorageWorkspaceLayer)) + noopWorkspaceEventsLayer + localMediaClientLayer + editorLayer(editorEngineBrowserLayer)
 
 Day 2 (Full-Stack SQLite Server + Live SSE):
-  AppLayer = httpWorkspaceSyncLayer + httpWorkspaceEventsLayer + httpMediaClientLayer + editorEngineBrowserLayer
+  AppLayer = httpWorkspaceSyncLayer + httpWorkspaceEventsLayer + httpMediaClientLayer + editorLayer(editorEngineBrowserLayer)
 
 CI / Automated Tests (Browser-Free):
-  TestLayer = localWorkspaceSyncLayer(inMemoryWorkspaceStorageLayer()) + testWorkspaceEventsLayer + localMediaClientLayer + editorEngineHeadlessLayer
+  TestLayer = localWorkspaceSyncLayer.pipe(Layer.provide(inMemoryWorkspaceStorageLayer())) + noopWorkspaceEventsLayer + localMediaClientLayer + editorLayer(editorEngineHeadlessLayer)
 ```
 
 ---
@@ -237,17 +237,19 @@ typespace/
     │   │   ├── local-storage-workspace.ts # Day 1 zero-infra localStorage persistence
     │   │   ├── workspace-sync.ts     # HttpApi sync layer + localStorage buffer + conflict handling
     │   │   ├── workspace-events.ts   # WorkspaceEventsClient (SSE stream, echo filter, backoff)
-    │   │   └── media-client.ts       # ClientMediaService (presign + binary upload)
+    │   │   ├── media-client.ts       # ClientMediaService (presign + binary upload)
+    │   │   └── test-workspace-storage.ts # Test-only in-memory WorkspaceStorageService layer (excluded from coverage)
     │   ├── editor/                   # Isolated Vanilla ProseMirror Island (zero ui/ imports)
     │   │   ├── schema.ts             # Self-contained ProseMirror Schema matching TypespaceDoc
     │   │   ├── contract.ts           # Pure Schema EditorEngineService tag, EditorAction & EditorEvent unions (zero ProseMirror imports)
-    │   │   ├── engine-core.ts        # Shared ProseMirror state, dispatch & selection engine core
+    │   │   ├── engine-core.ts        # Pure ProseMirror state, action & selection helpers
+    │   │   ├── browser-geometry.ts   # Pure DOM overlay measurement & block-hover hit-testing
     │   │   ├── commands/             # mark-commands, block-commands (including slash trigger & active block helpers)
     │   │   ├── plugins.ts            # Input rules (#, >, [], ---, ```), keymap, selection/link inspectors
     │   │   ├── drag-drop.ts          # Block drag/drop reordering plugin
     │   │   ├── node-views/           # shared (DOM/icon/upload helpers), checklist-view, image-view
-    │   │   ├── engine-browser.ts     # Scoped editorEngineBrowserLayer EditorView engine
-    │   │   ├── engine-headless.ts    # Thin editorEngineHeadlessLayer test wrapper
+    │   │   ├── engine-browser.ts     # Scoped browser EditorEngineService (createEditorEngineBrowserLayer + editorEngineBrowserLayer)
+    │   │   ├── test-engine.ts        # Test-only DOM-free editorEngineHeadlessLayer (excluded from coverage)
     │   │   └── test-helpers.ts       # Test-only DOM/editor fixtures (excluded from coverage)
     │   └── ui/                       # Pure effect/ui + effect/ui/html Features
     │       ├── drag-drop.ts          # Shared sidebar & directory drag-MIME decoding
@@ -273,7 +275,8 @@ typespace/
         │   └── media/                # media-service.ts (SQLite metadata + memory/disk blobs), routes.ts (binary upload/serve)
         ├── http/
         │   ├── api-handlers.ts       # Consolidated HttpApiBuilder group handlers + SSE mutation publishing
-        │   └── router.ts             # Combined HttpApi + raw media binary + SSE router + createTypespaceAppLayer
+        │   ├── router.ts             # Combined HttpApi + raw media binary + SSE router
+        │   └── test-app.ts           # Test-only createTypespaceAppLayer wiring helper (excluded from coverage)
         └── repos/                    # drizzle-server-repo.ts (unified SQLite page & folder repository)
 ```
 

@@ -47,6 +47,8 @@ export class FakeDomElement extends EventTarget {
   removed = false
   private rectTop = 0
   private rectBottom = 40
+  private rectLeft = 0
+  private rectRight = 600
 
   constructor(tagName: string, namespaceURI: string | null = null) {
     super()
@@ -58,18 +60,20 @@ export class FakeDomElement extends EventTarget {
     return this.childNodes
   }
 
-  setBounds(top: number, bottom: number) {
+  setBounds(top: number, bottom: number, left = 0, right = 600) {
     this.rectTop = top
     this.rectBottom = bottom
+    this.rectLeft = left
+    this.rectRight = right
   }
 
   getBoundingClientRect() {
     return {
       top: this.rectTop,
       bottom: this.rectBottom,
-      left: 0,
-      right: 600,
-      width: 600,
+      left: this.rectLeft,
+      right: this.rectRight,
+      width: this.rectRight - this.rectLeft,
       height: this.rectBottom - this.rectTop,
     }
   }
@@ -108,6 +112,17 @@ export class FakeDomElement extends EventTarget {
       return this
     }
 
+    const attrMatch = /^\[([^=\]]+)=['"]([^'"]*)['"]\]$/.exec(selector)
+
+    if (attrMatch !== null) {
+      const attrName = attrMatch[1]
+      const attrValue = attrMatch[2]
+
+      if (attrName !== undefined && this.getAttribute(attrName) === attrValue) {
+        return this
+      }
+    }
+
     return this.parentElement ? this.parentElement.closest(selector) : null
   }
 
@@ -139,6 +154,12 @@ export function findDescendant(
   return found ?? null
 }
 
+interface FakeDocument {
+  activeElement: FakeDomElement | null
+  readonly createElement: (tag: string) => FakeDomElement
+  readonly createElementNS: (ns: string, tag: string) => FakeDomElement
+}
+
 export function installFakeDom() {
   const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document")
   const prevWin = Object.getOwnPropertyDescriptor(globalThis, "window")
@@ -147,7 +168,7 @@ export function installFakeDom() {
   const viewDom = new FakeDomElement("div")
   const created: Array<FakeDomElement> = []
 
-  const fakeDoc = {
+  const fakeDoc: FakeDocument = {
     activeElement: null,
     createElement: (tag: string) => {
       const node = new FakeDomElement(tag)
@@ -171,6 +192,9 @@ export function installFakeDom() {
   return {
     viewDom,
     created,
+    setActiveElement: (el: HTMLElement | null) => {
+      fakeDoc.activeElement = el instanceof FakeDomElement ? el : null
+    },
     rootElement: () => {
       const first = created[0]
 

@@ -130,6 +130,7 @@ function renderNoteFileView(
             model.conflict.pageId === page.id &&
             renderConflictBanner(h),
           h.div
+            .key("title-section")
             .class("mb-7 md:mb-8")
             .children(
               h.textarea
@@ -188,20 +189,24 @@ function renderNoteFileView(
                 ),
             ),
           h.div
+            .key("editor-section")
             .class("relative")
             .children(
               h.div
+                .key(`prosemirror-${page.id}`)
                 .attr("data-testid", "prosemirror-host")
                 .class("relative")
                 .onMount(
                   MountProseMirror({
                     pageId: page.id,
                     initialDoc: page.doc,
+                    autoFocus: model.autoFocusEditorPageId === page.id,
                   }).pipe(Mount.map((event) => AppMessage.ReceivedEditorEvent({ event }))),
                 ),
               editorOverlays(),
             ),
           h.div
+            .key("editor-spacer")
             .attr("aria-hidden", "true")
             .class("h-[42vh] w-full cursor-text")
             .on("click", () =>
@@ -213,6 +218,7 @@ function renderNoteFileView(
 
 function renderConflictBanner(h: Html.H<AppMessage>) {
   return h.div
+    .key("conflict-banner")
     .attr("role", "alert")
     .class(
       "mb-6 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--ed-border)] bg-[var(--ed-elevated)] px-3.5 py-2 text-xs text-[var(--ed-ink)]",

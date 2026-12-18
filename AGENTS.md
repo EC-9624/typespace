@@ -38,6 +38,7 @@ This runs:
 Follow the 4-tier test layout and rules in `STYLE_GUIDE.md` ("Testing") and `.agents/skills/effect/references/TESTING.md`:
 
 - **1:1 co-location & layer boundaries**: `foo.test.ts` tests `foo.ts` only. Never import `src/web/editor/` or `src/web/ui/` inside `src/shared/**/*.test.ts`, and never put unrelated domain/UI tests inside `src/web/services/*.test.ts`.
+- **Reserved `test-*.ts` naming**: Reserve `test-*.ts` (and `test-*/**`) strictly for test-only doubles, fixtures, and harnesses — excluded from V8 coverage in `vitest.config.ts` and banned from production imports by `oxlint.config.ts`. Never name a production module `test-*.ts`.
 - **Minimal exports & per-export `describe` coverage**: Keep internal helpers and component props schemas unexported; in every behavioral `*.test.ts`, include a `describe("<exportedSymbol>", ...)` block for each exported runtime function, layer, mount, or component.
 - **One behavior per test**: Group by exported symbol with `describe(...)`; split any `it` / `it.effect` that tests multiple unrelated behaviors or grows past ~35 lines.
 - **Right harness for each tier**:

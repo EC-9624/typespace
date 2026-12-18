@@ -1,5 +1,33 @@
 import { defineConfig } from "oxlint"
 
+const TEST_ONLY_IMPORTS = ["**/test-*", "**/test-*/**", "**/*.test", "**/*.test.*"]
+
+const SERVER_AND_RUNTIME_IMPORTS = [
+  "drizzle-orm",
+  "drizzle-orm/**",
+  "bun:*",
+  "bun:*/**",
+  "node:*",
+  "node:*/**",
+  "**/server/**",
+]
+
+const SHARED_FORBIDDEN_IMPORTS = [
+  "prosemirror-*",
+  "prosemirror-*/**",
+  "**/web/**",
+  ...SERVER_AND_RUNTIME_IMPORTS,
+]
+
+const EDITOR_UI_IMPORTS = ["**/ui/**"]
+
+function restrictImports(
+  group: ReadonlyArray<string>,
+  message: string,
+): ["error", { patterns: [{ group: Array<string>; message: string }] }] {
+  return ["error", { patterns: [{ group: [...group], message }] }]
+}
+
 export default defineConfig({
   ignorePatterns: [
     ".agent/**",
@@ -77,19 +105,27 @@ export default defineConfig({
   },
   overrides: [
     {
+      files: ["src/**/*.ts"],
+      rules: {
+        "no-restricted-imports": restrictImports(
+          TEST_ONLY_IMPORTS,
+          "Production code must not import test-only `test-*.ts` helpers or `*.test.*` modules.",
+        ),
+      },
+    },
+    {
+      files: ["src/**/*.test.ts", "src/**/test-*.ts"],
+      rules: {
+        "no-restricted-imports": "off",
+      },
+    },
+    {
       files: ["src/shared/**/*.ts"],
       rules: {
-        "no-restricted-imports": [
-          "error",
-          {
-            patterns: [
-              {
-                group: ["prosemirror-*", "drizzle-orm*", "bun:*", "node:*", "**/web/*", "**/server/*"],
-                message: "src/shared/ must stay 100% pure effect + Schema (zero DOM, ProseMirror, SQL, or runtime imports).",
-              },
-            ],
-          },
-        ],
+        "no-restricted-imports": restrictImports(
+          [...SHARED_FORBIDDEN_IMPORTS, ...TEST_ONLY_IMPORTS],
+          "src/shared/ must stay 100% pure effect + Schema (zero DOM, ProseMirror, SQL, runtime, or test-only imports).",
+        ),
         "no-restricted-globals": [
           "error",
           "window",
@@ -102,41 +138,57 @@ export default defineConfig({
       },
     },
     {
+      files: ["src/shared/**/*.test.ts", "src/shared/**/test-*.ts"],
+      rules: {
+        "no-restricted-imports": restrictImports(
+          SHARED_FORBIDDEN_IMPORTS,
+          "src/shared/ tests must stay 100% pure effect + Schema (zero DOM, ProseMirror, web, server, SQL, or runtime imports).",
+        ),
+      },
+    },
+    {
       files: ["src/web/**/*.ts"],
       rules: {
-        "no-restricted-imports": [
-          "error",
-          {
-            patterns: [
-              {
-                group: ["drizzle-orm*", "bun:*", "**/server/*"],
-                message: "Production src/web/ code must not import server or SQLite modules.",
-              },
-            ],
-          },
-        ],
+        "no-restricted-imports": restrictImports(
+          [...SERVER_AND_RUNTIME_IMPORTS, ...TEST_ONLY_IMPORTS],
+          "Production src/web/ code must not import server, runtime, SQLite, or test-only modules.",
+        ),
+      },
+    },
+    {
+      files: ["src/web/**/*.test.ts", "src/web/**/test-*.ts"],
+      rules: {
+        "no-restricted-imports": restrictImports(
+          SERVER_AND_RUNTIME_IMPORTS,
+          "Web tests must not import server, runtime, or SQLite modules (except src/web/services/*.test.ts integration tests).",
+        ),
       },
     },
     {
       files: ["src/web/services/*.test.ts"],
       rules: {
-        "no-restricted-imports": "off",
+        "no-restricted-imports": restrictImports(
+          EDITOR_UI_IMPORTS,
+          "src/web/services/*.test.ts must not import src/web/ui/ modules.",
+        ),
       },
     },
     {
       files: ["src/web/editor/**/*.ts"],
       rules: {
-        "no-restricted-imports": [
-          "error",
-          {
-            patterns: [
-              {
-                group: ["**/ui/*", "../ui/*", "../../ui/*", "drizzle-orm*", "bun:*", "**/server/*"],
-                message: "src/web/editor/ must remain strictly isolated from src/web/ui/ and server modules.",
-              },
-            ],
-          },
-        ],
+        "no-restricted-imports": restrictImports(
+          [...EDITOR_UI_IMPORTS, ...SERVER_AND_RUNTIME_IMPORTS, ...TEST_ONLY_IMPORTS],
+          "src/web/editor/ must remain strictly isolated from src/web/ui/, server, runtime, and test-only modules.",
+        ),
+      },
+    },
+    {
+      files: ["src/web/editor/**/*.test.ts", "src/web/editor/**/test-*.ts"],
+      rules: {
+        "no-restricted-imports": restrictImports(
+          [...EDITOR_UI_IMPORTS, ...SERVER_AND_RUNTIME_IMPORTS],
+          "src/web/editor/ tests must remain strictly isolated from src/web/ui/, server, and runtime modules.",
+        ),
       },
     },
   ],

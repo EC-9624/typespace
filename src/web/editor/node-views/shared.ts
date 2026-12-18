@@ -14,7 +14,7 @@ export interface InteractiveNodeViewHost {
 }
 
 export interface NodeViewClients {
-  readonly uploadImage: (file: File) => Promise<string | null>
+  readonly uploadImage: (file: File, signal?: AbortSignal) => Promise<string | null>
 }
 
 export interface ImageUploadHandlers {
@@ -186,7 +186,7 @@ export async function uploadImageWithPreview(
     return
   }
 
-  const publicUrl = await clients.uploadImage(file).catch(() => null)
+  const publicUrl = await clients.uploadImage(file, handlers.signal).catch(() => null)
 
   if (publicUrl === null || publicUrl.length === 0 || !isSafeImageUrl(publicUrl)) return
 

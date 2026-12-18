@@ -8,7 +8,8 @@ export default defineConfig({
       include: ["src/**/*.ts"],
       exclude: [
         "**/*.test.ts",
-        "src/web/editor/test-helpers.ts",
+        "**/test-*.ts",
+        "**/test-*/**",
         "src/web/main.ts",
         "src/server/index.ts",
       ],

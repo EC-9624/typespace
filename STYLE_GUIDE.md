@@ -39,7 +39,9 @@ const { a, b } = obj
 
 ### Filenames
 
-Use `kebab-case` for all source, test, style, and config filenames (for example `editor-engine.ts`, `editor-engine.test.ts`, `app-shell.ts`, `drizzle-server-repo.ts`). Enforced via `unicorn/filename-case` in `oxlint.config.ts`.
+Use `kebab-case` for all source, test, style, and config filenames (for example `engine-core.ts`, `engine-core.test.ts`, `app-shell.ts`, `drizzle-server-repo.ts`). Enforced via `unicorn/filename-case` in `oxlint.config.ts`.
+
+Reserve `test-*.ts` filenames (and `test-*/**` directories) strictly for test-only doubles, fixtures, and harnesses — never for production modules. Both `vitest.config.ts` (V8 coverage exclusions) and `oxlint.config.ts` (production import bans) treat `test-*` paths as test-only.
 
 ### Imports
 
@@ -137,6 +139,7 @@ const table = sqliteTable("session", {
 ### Testing
 
 - **Co-locate 1:1 with the module under test** (`export.ts` → `export.test.ts`, `block-commands.ts` → `block-commands.test.ts`, `sidebar.ts` → `sidebar.test.ts`). Test files must respect the same layer boundaries as production code (e.g., `src/shared/**/*.test.ts` never imports from `src/web/editor/` or `src/web/ui/`).
+- **Name test-only doubles & harnesses `test-*.ts`**: Put reusable test layers, fixtures, and harnesses in `test-*.ts` (or `test-*/**`) so `vitest.config.ts` excludes them from V8 coverage and `oxlint.config.ts` bans production code from importing them. Never name a production module `test-*.ts`.
 - **Cover every exported runtime symbol**: Each behavioral module's `*.test.ts` file should contain a `describe("<exportedSymbol>", ...)` block for every exported runtime function, `Layer`, `Mount`, or `Html.component` (thin declaration/wiring files and HTTP route handlers are covered via `tsc`, repository tests, and `src/server/http/router.test.ts`).
 - **One behavior per test, grouped by `describe`**: Keep each test focused on a single capability (Arrange → Act → Assert). Avoid kitchen-sink tests that chain unrelated scenarios in a single `it` block.
 - **Prefer small fixture builders over copy-paste setup**: Extract lightweight local builders (`makeStory`, `makeDoc`, `makeState`) so splitting tests stays concise.

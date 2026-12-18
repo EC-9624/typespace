@@ -1,8 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Layer, Option, Schema } from "effect"
-import { FetchHttpClient, HttpRouter } from "effect/http"
-import { sqliteDbLayer } from "../../server/db/client.ts"
-import { createTypespaceAppLayer } from "../../server/http/router.ts"
+import { makeTestFetchLayer, withTestWebApp } from "../../server/http/test-app.ts"
 import {
   Folder,
   FolderId,
@@ -28,7 +26,7 @@ import {
   TypespaceApiClientLayer,
   typespaceHttpClientLayer,
 } from "./api-client.ts"
-import { inMemoryWorkspaceStorageLayer } from "./local-storage-workspace.ts"
+import { inMemoryWorkspaceStorageLayer } from "./test-workspace-storage.ts"
 import { httpWorkspaceSyncLayer, localWorkspaceSyncLayer } from "./workspace-sync.ts"
 
 interface RecordedRequest {
@@ -120,54 +118,40 @@ function withHttpSyncEnv<A, E, R>(
   >,
   options: HttpSyncEnvOptions = {},
 ) {
-  return Effect.acquireUseRelease(
-    Effect.sync(() =>
-      HttpRouter.toWebHandler(
-        createTypespaceAppLayer().pipe(Layer.provide(sqliteDbLayer(":memory:"))),
-        { disableLogger: true },
-      ),
-    ),
-    (app) => {
-      const mockFetch: typeof globalThis.fetch = Object.assign(
-        async (input: string | URL | globalThis.Request, init?: RequestInit) => {
-          const req = new Request(input, init)
+  return withTestWebApp({}, (app) => {
+    const fetchLayer = makeTestFetchLayer(async (req) => {
+      if (options.capturedRequests !== undefined) {
+        const cloned = req.clone()
+        const body = await cloned.text()
+        options.capturedRequests.push({
+          method: req.method,
+          pathname: new URL(req.url).pathname,
+          body,
+        })
+      }
 
-          if (options.capturedRequests !== undefined) {
-            const cloned = req.clone()
-            const body = await cloned.text()
-            options.capturedRequests.push({
-              method: req.method,
-              pathname: new URL(req.url).pathname,
-              body,
-            })
-          }
+      const override = options.onRequest?.(req)
 
-          const override = options.onRequest?.(req)
+      if (override !== undefined && override !== null) {
+        return override
+      }
 
-          if (override !== undefined && override !== null) {
-            return override
-          }
+      return app.handler(req)
+    })
 
-          return app.handler(req)
-        },
-        { preconnect: globalThis.fetch.preconnect },
-      )
+    const httpClientLayer = typespaceHttpClientLayer("http://localhost").pipe(
+      Layer.provide(fetchLayer),
+    )
 
-      const httpClientLayer = typespaceHttpClientLayer("http://localhost").pipe(
-        Layer.provide(Layer.succeed(FetchHttpClient.Fetch, mockFetch)),
-      )
+    const clientLayer = TypespaceApiClientLayer.pipe(Layer.provide(httpClientLayer))
+    const storageLayer = inMemoryWorkspaceStorageLayer(options.initialLocalSnapshot)
 
-      const clientLayer = TypespaceApiClientLayer.pipe(Layer.provide(httpClientLayer))
-      const storageLayer = inMemoryWorkspaceStorageLayer(options.initialLocalSnapshot)
+    const syncLayer = httpWorkspaceSyncLayer(defaultWorkspaceId).pipe(
+      Layer.provideMerge(Layer.mergeAll(clientLayer, storageLayer)),
+    )
 
-      const syncLayer = httpWorkspaceSyncLayer(defaultWorkspaceId).pipe(
-        Layer.provideMerge(Layer.mergeAll(clientLayer, storageLayer)),
-      )
-
-      return use.pipe(Effect.provide(syncLayer))
-    },
-    (app) => Effect.promise(() => app.dispose()),
-  )
+    return use.pipe(Effect.provide(syncLayer))
+  })
 }
 
 describe("localWorkspaceSyncLayer", () => {

@@ -1,8 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Layer, Option } from "effect"
-import { FetchHttpClient, HttpRouter } from "effect/http"
-import { sqliteDbLayer } from "../../server/db/client.ts"
-import { createTypespaceAppLayer } from "../../server/http/router.ts"
+import { makeTestFetchLayer, withTestWebApp } from "../../server/http/test-app.ts"
 import { MAX_MEDIA_BYTE_SIZE } from "../../shared/api/contracts.ts"
 import { defaultWorkspaceId } from "../../shared/domain/document.ts"
 import { TypespaceApiClientLayer, typespaceHttpClientLayer } from "./api-client.ts"
@@ -21,36 +19,25 @@ function withHttpMediaEnv<A, E, R>(
   use: Effect.Effect<A, E, R | ClientMediaService>,
   options: HttpMediaEnvOptions = {},
 ) {
-  return Effect.acquireUseRelease(
-    Effect.sync(() =>
-      HttpRouter.toWebHandler(
-        createTypespaceAppLayer(
-          options.serverApiToken !== undefined ? { apiToken: options.serverApiToken } : undefined,
-        ).pipe(Layer.provide(sqliteDbLayer(":memory:"))),
-        { disableLogger: true },
-      ),
-    ),
+  return withTestWebApp(
+    options.serverApiToken !== undefined ? { apiToken: options.serverApiToken } : {},
     (app) => {
-      const mockFetch: typeof globalThis.fetch = Object.assign(
-        (input: string | URL | globalThis.Request, init?: RequestInit) => {
-          const req = new Request(input, init)
-          options.capturedRequests?.push(req)
+      const fetchLayer = makeTestFetchLayer((req) => {
+        options.capturedRequests?.push(req)
 
-          const override = options.onRequest?.(req)
+        const override = options.onRequest?.(req)
 
-          if (override !== undefined && override !== null) {
-            return Promise.resolve(override)
-          }
+        if (override !== undefined && override !== null) {
+          return Promise.resolve(override)
+        }
 
-          return app.handler(req)
-        },
-        { preconnect: globalThis.fetch.preconnect },
-      )
+        return app.handler(req)
+      })
 
       const httpClientLayer = typespaceHttpClientLayer(
         "http://localhost",
         options.clientApiToken !== undefined ? { apiToken: options.clientApiToken } : undefined,
-      ).pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, mockFetch)))
+      ).pipe(Layer.provide(fetchLayer))
 
       const apiLayer = TypespaceApiClientLayer.pipe(Layer.provideMerge(httpClientLayer))
 
@@ -58,7 +45,6 @@ function withHttpMediaEnv<A, E, R>(
 
       return use.pipe(Effect.provide(mediaLayer))
     },
-    (app) => Effect.promise(() => app.dispose()),
   )
 }
 

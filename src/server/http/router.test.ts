@@ -7,7 +7,6 @@ import { TestClock } from "effect/testing"
 import {
   FetchHttpClient,
   FindMyWay,
-  HttpClient,
   HttpRouter,
   HttpServer,
   HttpServerRequest,
@@ -26,12 +25,13 @@ import {
   VersionConflictError,
 } from "../../shared/domain/workspace.ts"
 import { TypespaceApi } from "../../shared/api/typespace-api.ts"
-import { sqliteDbLayer } from "../db/client.ts"
-import { sqliteMediaServiceLayer } from "../features/media/media-service.ts"
-import { WorkspaceEventsLayer } from "../features/workspaces/events-service.ts"
-import { DrizzleServerRepoLayer } from "../repos/drizzle-server-repo.ts"
 import { TypespaceApiHandlersLayer } from "./api-handlers.ts"
-import { createTypespaceAppLayer } from "./router.ts"
+import {
+  type TestWebApp,
+  createTypespaceAppLayer,
+  testServerServicesLayer,
+  withTestWebApp,
+} from "./test-app.ts"
 
 const PNG_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
 
@@ -55,57 +55,10 @@ const OpenApiSummary = Schema.Struct({
   }),
 })
 
-type TestWebAppOptions = Parameters<typeof createTypespaceAppLayer>[0]
-
-type TestWebApp = ReturnType<typeof makeTestApp>
-
 const TestGroupLayer = TypespaceApiHandlersLayer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      DrizzleServerRepoLayer,
-      sqliteMediaServiceLayer(),
-      WorkspaceEventsLayer,
-    ).pipe(Layer.provide(sqliteDbLayer(":memory:"))),
-  ),
+  Layer.provide(testServerServicesLayer),
   Layer.merge(HttpServer.layerServices),
 )
-
-function makeTestApp(
-  options?: TestWebAppOptions,
-  routerConfig?: Partial<FindMyWay.RouterConfig>,
-) {
-  return HttpRouter.toWebHandler(
-    createTypespaceAppLayer(options).pipe(Layer.provide(sqliteDbLayer(":memory:"))),
-    { disableLogger: true, routerConfig },
-  )
-}
-
-function withTestWebApp<A, E, R>(
-  options: TestWebAppOptions,
-  use: (
-    app: TestWebApp,
-    httpClientLayer: Layer.Layer<HttpClient.HttpClient>,
-  ) => Effect.Effect<A, E, R>,
-  routerConfig?: Partial<FindMyWay.RouterConfig>,
-) {
-  return Effect.acquireUseRelease(
-    Effect.sync(() => makeTestApp(options, routerConfig)),
-    (app) => {
-      const mockFetch: typeof globalThis.fetch = Object.assign(
-        (input: string | URL | globalThis.Request, init?: RequestInit) =>
-          app.handler(new Request(input, init)),
-        { preconnect: globalThis.fetch.preconnect },
-      )
-
-      const httpClientLayer = FetchHttpClient.layer.pipe(
-        Layer.provide(Layer.succeed(FetchHttpClient.Fetch, mockFetch)),
-      )
-
-      return use(app, httpClientLayer)
-    },
-    (app) => Effect.promise(() => app.dispose()),
-  )
-}
 
 function withStaticDir<A, E, R>(
   use: (app: TestWebApp) => Effect.Effect<A, E, R>,
@@ -119,6 +72,9 @@ function withStaticDir<A, E, R>(
         )
         yield* Effect.promise(() =>
           Bun.write(path.join(dir, "assets/app.js"), "console.log('typespace')"),
+        )
+        yield* Effect.promise(() =>
+          Bun.write(path.join(dir, "assets/app-abc.js"), "console.log('typespace-hashed')"),
         )
 
         return yield* withTestWebApp({ staticDir: dir }, (app) => use(app))
@@ -350,9 +306,9 @@ describe("TypespaceApi HTTP transport", () => {
   )
 })
 
-describe("createTypespaceAppLayer", () => {
+describe("createTypespaceHttpRoutes", () => {
   it.effect("uploads binary media via PUT /api/media/upload/:id and serves it from GET /media/:wsId/:filename", () =>
-    withTestWebApp({}, (app, httpClientLayer) =>
+    withTestWebApp({}, (app) =>
       Effect.gen(function* () {
         const client = yield* HttpApiClient.make(TypespaceApi, { baseUrl: "http://localhost" })
 
@@ -373,7 +329,7 @@ describe("createTypespaceAppLayer", () => {
         expect([uploadRes.status, getRes.status]).toEqual([204, 200])
         expect(getRes.headers.get("content-type")).toBe("image/png")
         expect(Array.from(new Uint8Array(body))).toEqual(Array.from(PNG_BYTES))
-      }).pipe(Effect.provide(httpClientLayer)),
+      }).pipe(Effect.provide(FetchHttpClient.layer.pipe(Layer.provide(app.fetchLayer)))),
     ),
   )
 
@@ -559,9 +515,7 @@ describe("createTypespaceAppLayer", () => {
       }),
     ),
   )
-})
 
-describe("createTypespaceHttpRoutes", () => {
   it.effect("enforces Bearer auth with case-insensitive scheme and omits wildcard CORS by default", () =>
     withTestWebApp({ apiToken: "secret-token" }, (app) =>
       Effect.gen(function* () {
@@ -618,28 +572,25 @@ describe("createTypespaceHttpRoutes", () => {
   )
 
   it.effect("blocks auth bypass variants under FindMyWay.strictConfig with 401 or 404 (never 200)", () =>
-    withTestWebApp(
-      { apiToken: "secret-token" },
-      (app) =>
-        Effect.gen(function* () {
-          const requests = [
-            new Request("http://localhost/API/openapi.json"),
-            new Request("http://localhost//api/openapi.json"),
-            new Request("http://localhost/%61pi/openapi.json"),
-            new Request(`http://localhost/API/workspaces/${defaultWorkspaceId}/tree`),
-            new Request("http://localhost/api/media/upload/some-id", { method: "PUT", body: PNG_BYTES }),
-            new Request("http://localhost/API/media/upload/some-id", { method: "PUT", body: PNG_BYTES }),
-            new Request("http://localhost/api/pages", { method: "POST" }),
-            new Request(`http://localhost/api/workspaces/${defaultWorkspaceId}/events`),
-          ]
+    withTestWebApp({ apiToken: "secret-token", routerConfig: FindMyWay.strictConfig }, (app) =>
+      Effect.gen(function* () {
+        const requests = [
+          new Request("http://localhost/API/openapi.json"),
+          new Request("http://localhost//api/openapi.json"),
+          new Request("http://localhost/%61pi/openapi.json"),
+          new Request(`http://localhost/API/workspaces/${defaultWorkspaceId}/tree`),
+          new Request("http://localhost/api/media/upload/some-id", { method: "PUT", body: PNG_BYTES }),
+          new Request("http://localhost/API/media/upload/some-id", { method: "PUT", body: PNG_BYTES }),
+          new Request("http://localhost/api/pages", { method: "POST" }),
+          new Request(`http://localhost/api/workspaces/${defaultWorkspaceId}/events`),
+        ]
 
-          const statuses = yield* Effect.forEach(requests, (req) =>
-            Effect.promise(() => app.handler(req)).pipe(Effect.map((res) => res.status)),
-          )
+        const statuses = yield* Effect.forEach(requests, (req) =>
+          Effect.promise(() => app.handler(req)).pipe(Effect.map((res) => res.status)),
+        )
 
-          expect(statuses).toEqual([404, 404, 404, 404, 401, 404, 401, 401])
-        }),
-      FindMyWay.strictConfig,
+        expect(statuses).toEqual([404, 404, 404, 404, 401, 404, 401, 401])
+      }),
     ),
   )
 
@@ -727,6 +678,27 @@ describe("createTypespaceHttpRoutes", () => {
     ),
   )
 
+  it.effect("sets no-cache on /assets traversal paths resolving to index.html and immutable on real assets", () =>
+    withStaticDir((app) =>
+      Effect.gen(function* () {
+        const traversalRes = yield* fetchApp(app, "/assets/..%2Findex.html")
+        const assetRes = yield* fetchApp(app, "/assets/app-abc.js")
+
+        expect({
+          traversalStatus: traversalRes.status,
+          traversalCache: traversalRes.headers.get("cache-control"),
+          assetStatus: assetRes.status,
+          assetCache: assetRes.headers.get("cache-control"),
+        }).toEqual({
+          traversalStatus: 200,
+          traversalCache: "no-cache",
+          assetStatus: 200,
+          assetCache: "public, max-age=31536000, immutable",
+        })
+      }),
+    ),
+  )
+
   it.effect("hardens staticSpaRoutes against malformed URLs, backend prefixes, and 4096-char paths", () =>
     withStaticDir((app) =>
       Effect.gen(function* () {
@@ -766,14 +738,10 @@ describe("createTypespaceHttpRoutes", () => {
     ),
   )
 
-  it.effect("emits deterministic SSE keepalive comments on the configured interval", () =>
+  it.effect("emits deterministic SSE keepalive comments every 25 seconds", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const routesLayer = createTypespaceAppLayer({ sseKeepaliveInterval: "10 seconds" }).pipe(
-          Layer.provide(sqliteDbLayer(":memory:")),
-        )
-
-        const handler = yield* HttpRouter.toHttpEffect(routesLayer)
+        const handler = yield* HttpRouter.toHttpEffect(createTypespaceAppLayer())
         const request = HttpServerRequest.fromWeb(new Request(`http://localhost/api/workspaces/${defaultWorkspaceId}/events`))
         const response = yield* handler.pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request))
 
@@ -790,7 +758,7 @@ describe("createTypespaceHttpRoutes", () => {
           Effect.forkScoped,
         )
 
-        yield* TestClock.adjust("10 seconds")
+        yield* TestClock.adjust("25 seconds")
         const frames = yield* Fiber.join(collector)
 
         expect(frames).toEqual([`event: connected\ndata: {"workspaceId":"${defaultWorkspaceId}"}\n\n`, ": keepalive\n\n"])

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Layer, Option } from "effect"
+import { Effect, Option } from "effect"
 import { PageId, seedFolders, seedPages } from "../../shared/domain/document.ts"
 import { WorkspaceSnapshot, WorkspaceStorageError, WorkspaceStorageService } from "../../shared/domain/workspace.ts"
-import { LocalStorageWorkspaceLayer, inMemoryWorkspaceStorageLayer } from "./local-storage-workspace.ts"
+import { LocalStorageWorkspaceLayer } from "./local-storage-workspace.ts"
 
 const sampleSnapshot = WorkspaceSnapshot.make({
   theme: "dark",
@@ -10,6 +10,13 @@ const sampleSnapshot = WorkspaceSnapshot.make({
   pages: [...seedPages],
   activePageId: PageId.make("page-1"),
 })
+
+const SECURITY_ERROR_DESCRIPTOR: PropertyDescriptor = {
+  get() {
+    throw new DOMException("The operation is insecure.", "SecurityError")
+  },
+  configurable: true,
+}
 
 function createMockStorage(
   backing: Map<string, string>,
@@ -91,37 +98,6 @@ function withMockLocalStorage<A, E, R>(
   )
 }
 
-describe("inMemoryWorkspaceStorageLayer", () => {
-  it.effect("starts empty when unseeded and persists saved snapshots", () =>
-    Effect.gen(function* () {
-      const store = yield* WorkspaceStorageService
-      const initial = yield* store.load
-
-      expect(Option.isNone(initial)).toBe(true)
-
-      yield* store.save(sampleSnapshot)
-      const loaded = yield* store.load
-
-      expect(Option.isSome(loaded)).toBe(true)
-      expect(Option.getOrThrow(loaded)).toEqual(sampleSnapshot)
-    }).pipe(Effect.provide(inMemoryWorkspaceStorageLayer())),
-  )
-
-  it.effect("returns the initial snapshot when seeded", () =>
-    Effect.gen(function* () {
-      const store = yield* WorkspaceStorageService
-      const loaded = yield* store.load
-
-      expect(Option.isSome(loaded)).toBe(true)
-
-      const snapshot = Option.getOrThrow(loaded)
-
-      expect(snapshot.theme).toBe("dark")
-      expect(snapshot.pages).toHaveLength(seedPages.length)
-    }).pipe(Effect.provide(inMemoryWorkspaceStorageLayer(sampleSnapshot))),
-  )
-})
-
 describe("LocalStorageWorkspaceLayer", () => {
   it.effect("no-ops cleanly when globalThis.localStorage is unavailable", () =>
     withLocalStorageDescriptor(
@@ -133,7 +109,21 @@ describe("LocalStorageWorkspaceLayer", () => {
         const loaded = yield* store.load
 
         expect(Option.isNone(loaded)).toBe(true)
-      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+      }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
+    ),
+  )
+
+  it.effect("no-ops cleanly when globalThis.localStorage is null", () =>
+    withLocalStorageDescriptor(
+      { value: null, configurable: true, writable: true },
+      Effect.gen(function* () {
+        const store = yield* WorkspaceStorageService
+
+        yield* store.save(sampleSnapshot)
+        const loaded = yield* store.load
+
+        expect(Option.isNone(loaded)).toBe(true)
+      }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
     ),
   )
 
@@ -162,7 +152,7 @@ describe("LocalStorageWorkspaceLayer", () => {
           folderCount: seedFolders.length,
           pageCount: seedPages.length,
         })
-      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+      }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
     )
   })
 
@@ -199,7 +189,7 @@ describe("LocalStorageWorkspaceLayer", () => {
           pageKind: "note",
           activePageId: "page-legacy",
         })
-      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+      }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
     )
   })
 
@@ -215,7 +205,7 @@ describe("LocalStorageWorkspaceLayer", () => {
 
         backing.set("typespace_studio_v2", JSON.stringify({ theme: "neon", pages: [] }))
         expect(Option.isNone(yield* store.load)).toBe(true)
-      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+      }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
     )
   })
 
@@ -230,7 +220,7 @@ describe("LocalStorageWorkspaceLayer", () => {
 
         expect(err).toBeInstanceOf(WorkspaceStorageError)
         expect(err.operation).toBe("localStorage.setItem")
-      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+      }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
       { failSetItem: true },
     )
   })
@@ -246,44 +236,34 @@ describe("LocalStorageWorkspaceLayer", () => {
 
         expect(err).toBeInstanceOf(WorkspaceStorageError)
         expect(err.operation).toBe("localStorage.getItem")
-      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+      }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
       { failGetItem: true },
     )
   })
 
   it.effect("fails with WorkspaceStorageError when accessing globalThis.localStorage throws SecurityError on load", () =>
     withLocalStorageDescriptor(
-      {
-        get() {
-          throw new DOMException("The operation is insecure.", "SecurityError")
-        },
-        configurable: true,
-      },
+      SECURITY_ERROR_DESCRIPTOR,
       Effect.gen(function* () {
         const store = yield* WorkspaceStorageService
         const err = yield* Effect.flip(store.load)
 
         expect(err).toBeInstanceOf(WorkspaceStorageError)
         expect(err.operation).toBe("localStorage.access")
-      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+      }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
     ),
   )
 
   it.effect("fails with WorkspaceStorageError when accessing globalThis.localStorage throws SecurityError on save", () =>
     withLocalStorageDescriptor(
-      {
-        get() {
-          throw new DOMException("The operation is insecure.", "SecurityError")
-        },
-        configurable: true,
-      },
+      SECURITY_ERROR_DESCRIPTOR,
       Effect.gen(function* () {
         const store = yield* WorkspaceStorageService
         const err = yield* Effect.flip(store.save(sampleSnapshot))
 
         expect(err).toBeInstanceOf(WorkspaceStorageError)
         expect(err.operation).toBe("localStorage.access")
-      }).pipe(Effect.provide(Layer.fresh(LocalStorageWorkspaceLayer))),
+      }).pipe(Effect.provide(LocalStorageWorkspaceLayer)),
     ),
   )
 })

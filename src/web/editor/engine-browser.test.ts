@@ -37,9 +37,8 @@ interface FakeBrowserViewRecord {
   readonly props: BrowserEditorViewProps
   readonly dom: HTMLElement
   readonly coordsCalls: Array<CoordsCall>
-  readonly getFocusCount: () => number
   readonly isDestroyed: () => boolean
-  readonly setEndOfTextblock: (value: boolean) => void
+  readonly setNextStateReadHook: (hook: () => void) => void
 }
 
 function createFakeBrowserViewHarness() {
@@ -47,11 +46,23 @@ function createFakeBrowserViewHarness() {
 
   const createView = (_container: HTMLElement, props: BrowserEditorViewProps): BrowserEditorView => {
     const dom = document.createElement("div")
-    const stateBox = { state: props.state, destroyed: false, focusCount: 0, endOfTextblock: true }
+
+    const stateBox = {
+      state: props.state,
+      destroyed: false,
+      nextStateReadHook: Option.none<() => void>(),
+    }
+
     const coordsCalls: Array<CoordsCall> = []
 
     const view: BrowserEditorView = {
       get state() {
+        if (Option.isSome(stateBox.nextStateReadHook)) {
+          const hook = stateBox.nextStateReadHook.value
+          stateBox.nextStateReadHook = Option.none()
+          hook()
+        }
+
         return stateBox.state
       },
       dom,
@@ -61,14 +72,12 @@ function createFakeBrowserViewHarness() {
       updateState(next: EditorState) {
         stateBox.state = next
       },
-      focus() {
-        stateBox.focusCount += 1
-      },
+      focus() {},
       destroy() {
         stateBox.destroyed = true
       },
       endOfTextblock() {
-        return stateBox.endOfTextblock
+        return true
       },
       coordsAtPos(pos: number, side?: number) {
         coordsCalls.push({ pos, side })
@@ -93,10 +102,9 @@ function createFakeBrowserViewHarness() {
       props,
       dom,
       coordsCalls,
-      getFocusCount: () => stateBox.focusCount,
       isDestroyed: () => stateBox.destroyed,
-      setEndOfTextblock: (value) => {
-        stateBox.endOfTextblock = value
+      setNextStateReadHook: (hook) => {
+        stateBox.nextStateReadHook = Option.some(hook)
       },
     })
 
@@ -112,28 +120,31 @@ function createFakeBrowserViewHarness() {
 
       return last
     },
-    created,
   }
+}
+
+function setupBrowserHarness(mediaLayer: Layer.Layer<ClientMediaService> = localMediaClientLayer) {
+  const env = installFakeDom()
+  restoreHooks.push(env.restore)
+  const harness = createFakeBrowserViewHarness()
+
+  const layer = createEditorEngineBrowserLayer(harness.createView).pipe(Layer.provide(mediaLayer))
+
+  return { env, harness, layer }
 }
 
 function makeFakeResizeObserver() {
   const prev = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver")
   const callbacks: Array<() => void> = []
-  const state = { disconnected: 0 }
 
   class MockResizeObserver {
-    private readonly cb: () => void
-
     constructor(cb: () => void) {
-      this.cb = cb
       callbacks.push(cb)
     }
 
     observe() {}
 
-    disconnect() {
-      state.disconnected += 1
-    }
+    disconnect() {}
   }
 
   Object.defineProperty(globalThis, "ResizeObserver", {
@@ -146,7 +157,6 @@ function makeFakeResizeObserver() {
     trigger: () => {
       callbacks.forEach((cb) => cb())
     },
-    disconnectedCount: () => state.disconnected,
     restore: () => {
       if (prev) {
         Object.defineProperty(globalThis, "ResizeObserver", prev)
@@ -213,6 +223,43 @@ function makeContainer(): HTMLElement {
   return document.createElement("div")
 }
 
+function makeTextDoc(text: string): TypespaceDoc {
+  return TypespaceDoc.make({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  })
+}
+
+function collectUntilSentinel<E>(
+  engine: EditorEngineService["Service"],
+  run: () => Effect.Effect<void, E>,
+) {
+  return Effect.gen(function* () {
+    const sentinelDocId = "__sentinel__"
+
+    const fiber = yield* engine.events.pipe(
+      Stream.takeUntil(
+        (ev) => EditorEvent.guards.SelectionChanged(ev) && ev.docId === sentinelDocId,
+      ),
+      Stream.runCollect,
+      Effect.forkChild({ startImmediately: true }),
+    )
+
+    yield* run()
+
+    yield* engine.dispatch(
+      EditorAction.cases.LoadDoc.make({
+        doc: TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] }),
+        docId: sentinelDocId,
+      }),
+    )
+
+    const allEvents = yield* Fiber.join(fiber)
+
+    return allEvents.slice(0, -1)
+  })
+}
+
 describe("editorEngineBrowserLayer", () => {
   it.effect("handles headless dispatch actions before attach", () =>
     Effect.gen(function* () {
@@ -228,13 +275,7 @@ describe("editorEngineBrowserLayer", () => {
 
 describe("createEditorEngineBrowserLayer", () => {
   it.effect("mounts, cleans up on scope close, and guards release against newer attach", () => {
-    const env = installFakeDom()
-    restoreHooks.push(env.restore)
-    const harness = createFakeBrowserViewHarness()
-
-    const layer = createEditorEngineBrowserLayer(harness.createView).pipe(
-      Layer.provide(localMediaClientLayer),
-    )
+    const ctx = setupBrowserHarness()
 
     return Effect.gen(function* () {
       const engine = yield* EditorEngineService
@@ -243,17 +284,14 @@ describe("createEditorEngineBrowserLayer", () => {
 
       const emptyDoc = TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] })
 
-      const secondDoc = TypespaceDoc.make({
-        type: "doc",
-        content: [{ type: "paragraph", content: [{ type: "text", text: "Second mount" }] }],
-      })
-
       yield* engine.attach(makeContainer(), emptyDoc, "doc-a").pipe(Scope.provide(scopeA))
-      const firstView = harness.latest()
+      const firstView = ctx.harness.latest()
       const emptyAttrOnFirst = firstView.dom.getAttribute("data-empty")
 
-      yield* engine.attach(makeContainer(), secondDoc, "doc-b").pipe(Scope.provide(scopeB))
-      const secondView = harness.latest()
+      yield* engine
+        .attach(makeContainer(), makeTextDoc("Second mount"), "doc-b")
+        .pipe(Scope.provide(scopeB))
+      const secondView = ctx.harness.latest()
 
       yield* Scope.close(scopeA, Exit.void)
       yield* engine.dispatch(EditorAction.cases.SetBlockType.make({ kind: "callout", blockIndex: 0 }))
@@ -271,33 +309,71 @@ describe("createEditorEngineBrowserLayer", () => {
         secondDestroyed: true,
       })
       expect(docAfterClosingA.content[0]?.type).toBe("callout")
-    }).pipe(Effect.provide(layer))
+    }).pipe(Effect.provide(ctx.layer))
   })
 
-  it.effect("handles ArrowUp via EditorProps.handleKeyDown and respects event.defaultPrevented", () => {
-    const env = installFakeDom()
-    restoreHooks.push(env.restore)
-    const harness = createFakeBrowserViewHarness()
+  it.effect("preserves the last edited document in currentDoc after detaching the active session", () => {
+    const ctx = setupBrowserHarness()
 
-    const layer = createEditorEngineBrowserLayer(harness.createView).pipe(
-      Layer.provide(localMediaClientLayer),
-    )
+    return Effect.gen(function* () {
+      const engine = yield* EditorEngineService
+      const mountScope = yield* Scope.make()
+
+      yield* engine
+        .attach(makeContainer(), makeTextDoc("Persisted"), "doc-persist")
+        .pipe(Scope.provide(mountScope))
+
+      yield* engine.dispatch(EditorAction.cases.SetBlockType.make({ kind: "callout", blockIndex: 0 }))
+      yield* Scope.close(mountScope, Exit.void)
+
+      const afterDetach = yield* engine.currentDoc
+
+      expect(afterDetach).toEqual(
+        TypespaceDoc.make({
+          type: "doc",
+          content: [{ type: "callout", content: [{ type: "text", text: "Persisted" }] }],
+        }),
+      )
+    }).pipe(Effect.provide(ctx.layer))
+  })
+
+  it.effect("destroys the ProseMirror view if drag-drop setup fails during attach", () => {
+    const ctx = setupBrowserHarness()
+
+    return Effect.gen(function* () {
+      const engine = yield* EditorEngineService
+      const brokenContainer = document.createElement("div")
+
+      brokenContainer.appendChild = () => {
+        throw new Error("DOM append failure")
+      }
+
+      const doc = TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] })
+      const exit = yield* Effect.exit(engine.attach(brokenContainer, doc))
+
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(ctx.harness.latest().isDestroyed()).toBe(true)
+    }).pipe(Effect.scoped, Effect.provide(ctx.layer))
+  })
+
+  it.effect("handles ArrowUp via handleKeyDown and ignores defaultPrevented or IME composing events", () => {
+    const ctx = setupBrowserHarness()
 
     return Effect.gen(function* () {
       const engine = yield* EditorEngineService
 
-      const doc = TypespaceDoc.make({
-        type: "doc",
-        content: [{ type: "paragraph", content: [{ type: "text", text: "Top line" }] }],
-      })
+      yield* engine.attach(makeContainer(), makeTextDoc("Top line"), "page-1")
+      const record = ctx.harness.latest()
 
-      yield* engine.attach(makeContainer(), doc, "page-1")
-      const record = harness.latest()
+      const skippedHandled = record.props.handleKeyDown(
+        record.view,
+        makeKeyEvent({ key: "ArrowUp", defaultPrevented: true }),
+      )
 
-      const alreadyHandled = makeKeyEvent({ key: "ArrowUp", defaultPrevented: true })
-      const composing = makeKeyEvent({ key: "ArrowUp", isComposing: true })
-      const skippedHandled = record.props.handleKeyDown(record.view, alreadyHandled)
-      const skippedComposing = record.props.handleKeyDown(record.view, composing)
+      const skippedComposing = record.props.handleKeyDown(
+        record.view,
+        makeKeyEvent({ key: "ArrowUp", isComposing: true }),
+      )
 
       const fiber = yield* engine.events.pipe(
         Stream.take(1),
@@ -321,15 +397,11 @@ describe("createEditorEngineBrowserLayer", () => {
         prevented: true,
       })
       expect(events.map((ev) => ev._tag)).toEqual(["FocusTitleRequested"])
-    }).pipe(Effect.scoped, Effect.provide(layer))
+    }).pipe(Effect.scoped, Effect.provide(ctx.layer))
   })
 
   it.effect("uploads pasted image through handlePaste and swaps preview src with safe publicUrl", () => {
-    const env = installFakeDom()
-    restoreHooks.push(env.restore)
     restoreHooks.push(installFakeFileReader("data:image/png;base64,PASTE"))
-
-    const harness = createFakeBrowserViewHarness()
 
     const mediaLayer = Layer.succeed(
       ClientMediaService,
@@ -338,15 +410,14 @@ describe("createEditorEngineBrowserLayer", () => {
       }),
     )
 
-    const layer = createEditorEngineBrowserLayer(harness.createView).pipe(Layer.provide(mediaLayer))
+    const ctx = setupBrowserHarness(mediaLayer)
 
     return Effect.gen(function* () {
       const engine = yield* EditorEngineService
-
       const initialDoc = TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] })
 
       yield* engine.attach(makeContainer(), initialDoc, "page-paste")
-      const record = harness.latest()
+      const record = ctx.harness.latest()
 
       const fiber = yield* engine.events.pipe(
         Stream.filter(EditorEvent.guards.DocChanged),
@@ -372,20 +443,44 @@ describe("createEditorEngineBrowserLayer", () => {
         { docId: "page-paste", src: "data:image/png;base64,PASTE" },
         { docId: "page-paste", src: "/media/ws-1/pasted.png" },
       ])
-    }).pipe(Effect.scoped, Effect.provide(layer))
+    }).pipe(Effect.scoped, Effect.provide(ctx.layer))
   })
 
-  it.effect("cancels in-flight paste FileReader and upload on LoadDoc so Page A never writes into Page B", () => {
-    const env = installFakeDom()
-    restoreHooks.push(env.restore)
+  it.effect("aborts in-flight paste FileReader on LoadDoc without writing into the new page", () => {
     const reader = installControlledFileReader()
     restoreHooks.push(reader.restore)
-
-    const harness = createFakeBrowserViewHarness()
+    const ctx = setupBrowserHarness()
 
     return Effect.gen(function* () {
+      const engine = yield* EditorEngineService
+      const pageA = makeTextDoc("Page A")
+      const pageB = makeTextDoc("Page B")
+
+      yield* engine.attach(makeContainer(), pageA, "page-a")
+      const record = ctx.harness.latest()
+
+      record.props.handlePaste(
+        record.view,
+        makePasteEvent([new File([new Uint8Array([1])], "a.png", { type: "image/png" })]),
+      )
+
+      yield* engine.dispatch(EditorAction.cases.LoadDoc.make({ doc: pageB, docId: "page-b" }))
+      reader.finish("data:image/png;base64,LATE")
+
+      const docAfterAbort = yield* engine.currentDoc
+
+      expect(reader.abortCount()).toBe(1)
+      expect(docAfterAbort).toEqual(pageB)
+    }).pipe(Effect.scoped, Effect.provide(ctx.layer))
+  })
+
+  it.effect("interrupts in-flight paste upload via AbortSignal on LoadDoc", () =>
+    Effect.gen(function* () {
+      const reader = installControlledFileReader()
+      restoreHooks.push(reader.restore)
+
       const uploadStarted = yield* Deferred.make<void>()
-      const uploadGate = yield* Deferred.make<Option.Option<string>>()
+      const uploadInterrupted = yield* Deferred.make<void>()
 
       const mediaLayer = Layer.succeed(
         ClientMediaService,
@@ -394,68 +489,222 @@ describe("createEditorEngineBrowserLayer", () => {
             Effect.gen(function* () {
               yield* Deferred.succeed(uploadStarted, undefined)
 
-              return yield* Deferred.await(uploadGate)
-            }),
+              return yield* Effect.never
+            }).pipe(
+              Effect.onInterrupt(() =>
+                Deferred.succeed(uploadInterrupted, undefined).pipe(Effect.asVoid),
+              ),
+            ),
         }),
       )
 
-      const layer = createEditorEngineBrowserLayer(harness.createView).pipe(Layer.provide(mediaLayer))
+      const ctx = setupBrowserHarness(mediaLayer)
 
       return yield* Effect.gen(function* () {
         const engine = yield* EditorEngineService
-
-        const pageA = TypespaceDoc.make({
-          type: "doc",
-          content: [{ type: "paragraph", content: [{ type: "text", text: "Page A" }] }],
-        })
-
-        const pageB = TypespaceDoc.make({
-          type: "doc",
-          content: [{ type: "paragraph", content: [{ type: "text", text: "Page B" }] }],
-        })
+        const pageA = makeTextDoc("Page A")
+        const pageB = makeTextDoc("Page B")
 
         yield* engine.attach(makeContainer(), pageA, "page-a")
-        const record = harness.latest()
+        const record = ctx.harness.latest()
 
         record.props.handlePaste(
           record.view,
           makePasteEvent([new File([new Uint8Array([1])], "a.png", { type: "image/png" })]),
         )
+        reader.finish("data:image/png;base64,PAGEA")
 
+        yield* Deferred.await(uploadStarted)
         yield* engine.dispatch(EditorAction.cases.LoadDoc.make({ doc: pageB, docId: "page-b" }))
-        const abortedDuringRead = reader.abortCount()
+        yield* Deferred.await(uploadInterrupted)
 
-        reader.finish("data:image/png;base64,LATE")
-        const docAfterAbort = yield* engine.currentDoc
+        expect(yield* engine.currentDoc).toEqual(pageB)
+        expect(yield* Deferred.isDone(uploadInterrupted)).toBe(true)
+      }).pipe(Effect.scoped, Effect.provide(ctx.layer))
+    }),
+  )
+
+  it.effect("interrupts in-flight paste upload when the attached session unmounts", () =>
+    Effect.gen(function* () {
+      const reader = installControlledFileReader()
+      restoreHooks.push(reader.restore)
+
+      const uploadStarted = yield* Deferred.make<void>()
+      const uploadInterrupted = yield* Deferred.make<void>()
+
+      const mediaLayer = Layer.succeed(
+        ClientMediaService,
+        ClientMediaService.of({
+          uploadImage: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(uploadStarted, undefined)
+
+              return yield* Effect.never
+            }).pipe(
+              Effect.onInterrupt(() =>
+                Deferred.succeed(uploadInterrupted, undefined).pipe(Effect.asVoid),
+              ),
+            ),
+        }),
+      )
+
+      const ctx = setupBrowserHarness(mediaLayer)
+
+      return yield* Effect.gen(function* () {
+        const engine = yield* EditorEngineService
+        const mountScope = yield* Scope.make()
+
+        yield* engine
+          .attach(makeContainer(), makeTextDoc("Unmount"), "page-unmount")
+          .pipe(Scope.provide(mountScope))
+        const record = ctx.harness.latest()
 
         record.props.handlePaste(
           record.view,
-          makePasteEvent([new File([new Uint8Array([2])], "b.png", { type: "image/png" })]),
+          makePasteEvent([new File([new Uint8Array([1])], "u.png", { type: "image/png" })]),
         )
-        reader.finish("data:image/png;base64,PAGEB")
+        reader.finish("data:image/png;base64,UNMOUNT")
+
         yield* Deferred.await(uploadStarted)
+        yield* Scope.close(mountScope, Exit.void)
+        yield* Deferred.await(uploadInterrupted)
 
-        yield* engine.dispatch(EditorAction.cases.LoadDoc.make({ doc: pageA, docId: "page-a" }))
-        yield* Deferred.succeed(uploadGate, Option.some("/media/ws-1/stale-b.png"))
-        yield* Effect.promise(() => Promise.resolve())
+        expect(yield* Deferred.isDone(uploadInterrupted)).toBe(true)
+      }).pipe(Effect.provide(ctx.layer))
+    }),
+  )
 
-        const finalDoc = yield* engine.currentDoc
+  it.effect("suppresses stale async onCommit when LoadDoc advances the page before commit acquires semaphore", () => {
+    const ctx = setupBrowserHarness()
 
-        expect(abortedDuringRead).toBe(1)
-        expect(docAfterAbort).toEqual(pageB)
-        expect(finalDoc).toEqual(pageA)
-      }).pipe(Effect.scoped, Effect.provide(layer))
-    })
+    return Effect.gen(function* () {
+      const engine = yield* EditorEngineService
+      const pageA = makeTextDoc("Page A")
+      const pageB = makeTextDoc("Page B")
+
+      yield* engine.attach(makeContainer(), pageA, "page-a")
+      const record = ctx.harness.latest()
+
+      const events = yield* collectUntilSentinel(engine, () =>
+        Effect.gen(function* () {
+          record.setNextStateReadHook(() => {
+            const staleTr = record.view.state.tr.insertText(" edited", 1)
+            record.props.dispatchTransaction(staleTr)
+          })
+
+          yield* engine.dispatch(EditorAction.cases.LoadDoc.make({ doc: pageB, docId: "page-b" }))
+        }),
+      )
+
+      expect(events.filter(EditorEvent.guards.DocChanged)).toEqual([])
+      expect(events.map((ev) => (EditorEvent.guards.SelectionChanged(ev) ? ev.docId : ev._tag))).toEqual([
+        "page-b",
+      ])
+    }).pipe(Effect.scoped, Effect.provide(ctx.layer))
   })
 
-  it.effect("reorders blocks via drag-drop onReordered and clears hoveredBlockIndex", () => {
-    const env = installFakeDom()
-    restoreHooks.push(env.restore)
-    const harness = createFakeBrowserViewHarness()
+  it.effect("suppresses events from superseded or unmounted sessions", () => {
+    const ctx = setupBrowserHarness()
 
-    const layer = createEditorEngineBrowserLayer(harness.createView).pipe(
-      Layer.provide(localMediaClientLayer),
-    )
+    return Effect.gen(function* () {
+      const engine = yield* EditorEngineService
+      const scopeA = yield* Scope.make()
+      const scopeB = yield* Scope.make()
+
+      yield* engine
+        .attach(makeContainer(), makeTextDoc("Session A"), "doc-a")
+        .pipe(Scope.provide(scopeA))
+      const staleRecord = ctx.harness.latest()
+
+      yield* engine
+        .attach(makeContainer(), makeTextDoc("Session B"), "doc-b")
+        .pipe(Scope.provide(scopeB))
+
+      const childA = document.createElement("p")
+      setFakeBounds(childA, 100, 140)
+      staleRecord.dom.appendChild(childA)
+
+      const events = yield* collectUntilSentinel(engine, () =>
+        Effect.gen(function* () {
+          staleRecord.props.handleKeyDown(staleRecord.view, makeKeyEvent({ key: "ArrowUp" }))
+
+          const hoverEvent = Object.defineProperty(new Event("pointermove"), "target", {
+            value: childA,
+          })
+
+          staleRecord.dom.dispatchEvent(hoverEvent)
+          staleRecord.props.dispatchTransaction(staleRecord.view.state.tr.insertText("stale", 1))
+
+          yield* Scope.close(scopeA, Exit.void)
+          staleRecord.props.handleKeyDown(staleRecord.view, makeKeyEvent({ key: "ArrowUp" }))
+        }),
+      )
+
+      yield* Scope.close(scopeB, Exit.void)
+
+      expect(events).toEqual([])
+    }).pipe(Effect.provide(ctx.layer))
+  })
+
+  it.effect("clears sticky hoveredBlockIndex on focusout after mouseleave while block gutter was focused", () => {
+    const ctx = setupBrowserHarness()
+
+    return Effect.gen(function* () {
+      const engine = yield* EditorEngineService
+      const hoverRoot = document.createElement("div")
+      const container = document.createElement("div")
+      const gutter = document.createElement("div")
+      gutter.setAttribute("data-block-gutter", "true")
+      const gutterBtn = document.createElement("button")
+      gutter.appendChild(gutterBtn)
+      hoverRoot.appendChild(container)
+      hoverRoot.appendChild(gutter)
+
+      const doc = TypespaceDoc.make({
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", text: "First" }] },
+          { type: "paragraph", content: [{ type: "text", text: "Second" }] },
+        ],
+      })
+
+      yield* engine.attach(container, doc, "page-gutter")
+      const record = ctx.harness.latest()
+
+      const child0 = document.createElement("p")
+      setFakeBounds(child0, 100, 130)
+      const child1 = document.createElement("p")
+      setFakeBounds(child1, 140, 170)
+      record.dom.appendChild(child0)
+      record.dom.appendChild(child1)
+
+      const events = yield* collectUntilSentinel(engine, () =>
+        Effect.sync(() => {
+          hoverRoot.dispatchEvent(new Event("pointerenter"))
+
+          const hoverSecond = Object.assign(new Event("pointermove"), { clientY: 155 })
+          Object.defineProperty(hoverSecond, "target", { value: child1 })
+          record.dom.dispatchEvent(hoverSecond)
+
+          hoverRoot.dispatchEvent(new Event("focusin"))
+          ctx.env.setActiveElement(gutterBtn)
+          hoverRoot.dispatchEvent(new Event("mouseleave"))
+
+          ctx.env.setActiveElement(null)
+          hoverRoot.dispatchEvent(new Event("focusout"))
+        }),
+      )
+
+      const blockIndices = events
+        .filter(EditorEvent.guards.SelectionChanged)
+        .map((ev) => ev.activeBlock?.index ?? null)
+
+      expect(blockIndices).toEqual([1, 1, null])
+    }).pipe(Effect.scoped, Effect.provide(ctx.layer))
+  })
+
+  it.effect("reorders blocks via drag-drop onReordered", () => {
+    const ctx = setupBrowserHarness()
 
     return Effect.gen(function* () {
       const engine = yield* EditorEngineService
@@ -471,7 +720,7 @@ describe("createEditorEngineBrowserLayer", () => {
       })
 
       yield* engine.attach(container, doc, "page-dnd")
-      const record = harness.latest()
+      const record = ctx.harness.latest()
 
       const child0 = document.createElement("p")
       setFakeBounds(child0, 100, 140)
@@ -479,9 +728,6 @@ describe("createEditorEngineBrowserLayer", () => {
       setFakeBounds(child1, 140, 200)
       record.dom.appendChild(child0)
       record.dom.appendChild(child1)
-
-      const moveEvent = Object.defineProperty(new Event("pointermove"), "target", { value: child1 })
-      record.dom.dispatchEvent(moveEvent)
 
       const fiber = yield* engine.events.pipe(
         Stream.filter(EditorEvent.guards.DocChanged),
@@ -510,20 +756,13 @@ describe("createEditorEngineBrowserLayer", () => {
           block.content?.[0]?.type === "text" ? block.content[0].text : "",
         ),
       ).toEqual(["Second", "First"])
-    }).pipe(Effect.scoped, Effect.provide(layer))
+    }).pipe(Effect.scoped, Effect.provide(ctx.layer))
   })
 
-  it.effect("measures range end with coordsAtPos(pos, -1), republishes on ResizeObserver/scroll, and clears pointerSelecting on window blur", () => {
-    const env = installFakeDom()
-    restoreHooks.push(env.restore)
+  it.effect("republishes overlays on ResizeObserver and #workspace-scroll with coordsAtPos(end, -1)", () => {
+    const ctx = setupBrowserHarness()
     const resizeObs = makeFakeResizeObserver()
     restoreHooks.push(resizeObs.restore)
-
-    const harness = createFakeBrowserViewHarness()
-
-    const layer = createEditorEngineBrowserLayer(harness.createView).pipe(
-      Layer.provide(localMediaClientLayer),
-    )
 
     return Effect.gen(function* () {
       const engine = yield* EditorEngineService
@@ -532,13 +771,8 @@ describe("createEditorEngineBrowserLayer", () => {
       const container = document.createElement("div")
       scrollHost.appendChild(container)
 
-      const doc = TypespaceDoc.make({
-        type: "doc",
-        content: [{ type: "paragraph", content: [{ type: "text", text: "Selected" }] }],
-      })
-
-      yield* engine.attach(container, doc, "page-geo")
-      const record = harness.latest()
+      yield* engine.attach(container, makeTextDoc("Selected"), "page-geo")
+      const record = ctx.harness.latest()
 
       const selectedState = record.view.state.apply(
         record.view.state.tr.setSelection(TextSelection.create(record.view.state.doc, 1, 9)),
@@ -546,120 +780,56 @@ describe("createEditorEngineBrowserLayer", () => {
 
       record.view.updateState(selectedState)
 
-      const fiber = yield* engine.events.pipe(
-        Stream.filter(EditorEvent.guards.SelectionChanged),
-        Stream.take(4),
-        Stream.runCollect,
-        Effect.forkChild({ startImmediately: true }),
+      const events = yield* collectUntilSentinel(engine, () =>
+        Effect.sync(() => {
+          scrollHost.dispatchEvent(new Event("focusin"))
+          resizeObs.trigger()
+          scrollHost.dispatchEvent(new Event("scroll"))
+        }),
       )
 
-      scrollHost.dispatchEvent(new Event("focusin"))
+      const selectionEvents = events.filter(EditorEvent.guards.SelectionChanged)
 
-      const pointerDown = Object.assign(new Event("pointerdown"), { button: 0 })
-      record.dom.dispatchEvent(pointerDown)
-      window.dispatchEvent(new Event("blur"))
-
-      resizeObs.trigger()
-      scrollHost.dispatchEvent(new Event("scroll"))
-
-      const selectionEvents = yield* Fiber.join(fiber)
-      const withBubble = selectionEvents.find((ev) => ev.bubble !== null)
-
-      expect(selectionEvents.length).toBe(4)
-      expect(withBubble?.bubble).not.toBeNull()
+      expect(selectionEvents.length).toBe(3)
       expect(record.coordsCalls.some((call) => call.pos === 9 && call.side === -1)).toBe(true)
-    }).pipe(Effect.scoped, Effect.provide(layer))
+    }).pipe(Effect.scoped, Effect.provide(ctx.layer))
   })
 
-  it.effect("destroys the ProseMirror view if drag-drop setup fails during attach", () => {
-    const env = installFakeDom()
-    restoreHooks.push(env.restore)
-    const harness = createFakeBrowserViewHarness()
-
-    const layer = createEditorEngineBrowserLayer(harness.createView).pipe(
-      Layer.provide(localMediaClientLayer),
-    )
+  it.effect("clears pointerSelecting on window blur and dragend to restore selection bubble", () => {
+    const ctx = setupBrowserHarness()
 
     return Effect.gen(function* () {
       const engine = yield* EditorEngineService
-      const brokenContainer = document.createElement("div")
-
-      brokenContainer.appendChild = () => {
-        throw new Error("DOM append failure")
-      }
-
-      const doc = TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] })
-      const exit = yield* Effect.exit(engine.attach(brokenContainer, doc))
-
-      expect(Exit.isFailure(exit)).toBe(true)
-      expect(harness.latest().isDestroyed()).toBe(true)
-    }).pipe(Effect.scoped, Effect.provide(layer))
-  })
-
-  it.effect("snaps hover across inter-block margin gaps and hides gutter below blocks when unfocused", () => {
-    const env = installFakeDom()
-    restoreHooks.push(env.restore)
-    const harness = createFakeBrowserViewHarness()
-
-    const layer = createEditorEngineBrowserLayer(harness.createView).pipe(
-      Layer.provide(localMediaClientLayer),
-    )
-
-    return Effect.gen(function* () {
-      const engine = yield* EditorEngineService
-      const hoverRoot = document.createElement("div")
+      const host = document.createElement("div")
       const container = document.createElement("div")
-      hoverRoot.appendChild(container)
-      setFakeBounds(container, 100, 420)
+      host.appendChild(container)
 
-      const doc = TypespaceDoc.make({
-        type: "doc",
-        content: [
-          { type: "paragraph", content: [{ type: "text", text: "Top" }] },
-          { type: "paragraph", content: [{ type: "text", text: "Middle" }] },
-          { type: "callout", content: [{ type: "text", text: "Bottom" }] },
-        ],
-      })
+      yield* engine.attach(container, makeTextDoc("Selected"), "page-drag")
+      const record = ctx.harness.latest()
 
-      yield* engine.attach(container, doc, "page-hover")
-      const record = harness.latest()
-
-      const child0 = document.createElement("p")
-      setFakeBounds(child0, 100, 130)
-      const child1 = document.createElement("p")
-      setFakeBounds(child1, 146, 176)
-      const child2 = document.createElement("div")
-      setFakeBounds(child2, 200, 250)
-      record.dom.appendChild(child0)
-      record.dom.appendChild(child1)
-      record.dom.appendChild(child2)
-
-      const fiber = yield* engine.events.pipe(
-        Stream.filter(EditorEvent.guards.SelectionChanged),
-        Stream.take(3),
-        Stream.runCollect,
-        Effect.forkChild({ startImmediately: true }),
+      const selectedState = record.view.state.apply(
+        record.view.state.tr.setSelection(TextSelection.create(record.view.state.doc, 1, 9)),
       )
 
-      // 1. Direct hover on block 1
-      const hoverBlock1 = Object.assign(new Event("pointermove"), { clientY: 160 })
-      Object.defineProperty(hoverBlock1, "target", { value: child1 })
-      record.dom.dispatchEvent(hoverBlock1)
+      record.view.updateState(selectedState)
 
-      // 2. Pointer crosses the 24px margin gap (176..200) between block 1 and block 2:
-      // target is view.dom, closer to block 2 (y=194 -> dist 6 to block 2 vs dist 18 to block 1)
-      const gapToBlock2 = Object.assign(new Event("pointermove"), { clientY: 194 })
-      Object.defineProperty(gapToBlock2, "target", { value: record.dom })
-      record.dom.dispatchEvent(gapToBlock2)
+      const events = yield* collectUntilSentinel(engine, () =>
+        Effect.sync(() => {
+          host.dispatchEvent(new Event("focusin"))
 
-      // 3. Pointer moves well below the last block into empty 28vh canvas space while unfocused
-      const belowDoc = Object.assign(new Event("pointermove"), { clientY: 320 })
-      Object.defineProperty(belowDoc, "target", { value: record.dom })
-      record.dom.dispatchEvent(belowDoc)
+          record.dom.dispatchEvent(Object.assign(new Event("pointerdown"), { button: 0 }))
+          window.dispatchEvent(new Event("blur"))
 
-      const events = yield* Fiber.join(fiber)
+          record.dom.dispatchEvent(Object.assign(new Event("pointerdown"), { button: 0 }))
+          window.dispatchEvent(new Event("dragend"))
+        }),
+      )
 
-      expect(events.map((ev) => ev.activeBlock?.index ?? null)).toEqual([1, 2, null])
-    }).pipe(Effect.scoped, Effect.provide(layer))
+      const bubbles = events
+        .filter(EditorEvent.guards.SelectionChanged)
+        .map((ev) => ev.bubble !== null)
+
+      expect(bubbles).toEqual([true, true, true])
+    }).pipe(Effect.scoped, Effect.provide(ctx.layer))
   })
 })

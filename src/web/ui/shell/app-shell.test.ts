@@ -32,8 +32,8 @@ import {
   SelectionBubbleInfo,
   SlashPickerInfo,
 } from "../../editor/contract.ts"
-import { editorEngineHeadlessLayer } from "../../editor/engine-headless.ts"
-import { inMemoryWorkspaceStorageLayer } from "../../services/local-storage-workspace.ts"
+import { editorEngineHeadlessLayer } from "../../editor/test-engine.ts"
+import { inMemoryWorkspaceStorageLayer } from "../../services/test-workspace-storage.ts"
 import {
   WorkspaceEvent,
   WorkspaceEventsClient,
@@ -43,7 +43,7 @@ import { localWorkspaceSyncLayer } from "../../services/workspace-sync.ts"
 import { EditorOverlays, EditorOverlaysEvents } from "../features/editor-overlays/editor-overlays.ts"
 import { SearchPalette, SearchPaletteEvents } from "../features/search-palette/search-palette.ts"
 import { Sidebar, SidebarEvents } from "../features/sidebar/sidebar.ts"
-import { DispatchEditorAction } from "../mount/editor-mount.ts"
+import { DispatchEditorAction, editorLayer } from "../mount/editor-mount.ts"
 import { DirectoryView, DirectoryViewEvents } from "../views/directory-view.ts"
 import {
   AppMessage,
@@ -105,14 +105,13 @@ function makeLiveTestLayer(
 ) {
   const storageLayer = inMemoryWorkspaceStorageLayer(initialSnapshot)
   const syncLayer = localWorkspaceSyncLayer.pipe(Layer.provideMerge(storageLayer))
-  const editorLayers = DispatchEditorAction.layer.pipe(Layer.provideMerge(editorEngineHeadlessLayer))
 
   const workspaceCommandLayers = Layer.mergeAll(LoadWorkspace.layer, SaveWorkspace.layer).pipe(
     Layer.provideMerge(syncLayer),
   )
 
   return Layer.mergeAll(
-    editorLayers,
+    editorLayer(editorEngineHeadlessLayer),
     workspaceCommandLayers,
     eventsLayer,
     TestHost.layer(),
@@ -508,6 +507,85 @@ describe("AppShell page management", () => {
         createdFolderId: folderId,
         focusSeqAfterCreate: 1,
         focusSeqAfterSwitch: 0,
+      })
+    }),
+  )
+
+  it.effect("sets autoFocusEditorPageId on titled page creation without dispatching FocusStart and clears it on editor events", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+
+      story.send(AppMessage.ClickedCreatePage({ folderId: null, title: "Meeting Notes" }))
+      const createdId = story.model.activePageId
+
+      expect({
+        autoFocusEditorPageId: story.model.autoFocusEditorPageId,
+        titleFocusSeq: story.model.titleFocusSeq,
+        pendingCommands: story.pending.map((entry) => entry.command.name),
+      }).toEqual({
+        autoFocusEditorPageId: createdId,
+        titleFocusSeq: 0,
+        pendingCommands: ["Typespace.SaveWorkspace"],
+      })
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.send(selectionOverlayEvent(createdId))
+      expect(story.model.autoFocusEditorPageId).toBeNull()
+    }),
+  )
+
+  it.effect("clears autoFocusEditorPageId on DocChanged, blank page creation, and view switches", () =>
+    Effect.gen(function* () {
+      const story = yield* makeBootedStory()
+      const existingPage = requirePage(story.model.pages, 0)
+
+      story.send(AppMessage.ClickedCreatePage({ folderId: null, title: "Draft One" }))
+      const firstCreatedId = story.model.activePageId
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.send(
+        AppMessage.ReceivedEditorEvent({
+          event: EditorEvent.cases.DocChanged.make({
+            doc: TypespaceDoc.make({
+              type: "doc",
+              content: [{ type: "paragraph", content: [{ type: "text", text: "Typed" }] }],
+            }),
+            docId: firstCreatedId,
+          }),
+        }),
+      )
+      const afterDocChanged = story.model.autoFocusEditorPageId
+      story.resolve(ScheduleDebouncedSave, AppMessage.FlushedDebouncedSave())
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.send(AppMessage.ClickedCreatePage({ folderId: null, title: "Draft Two" }))
+      story.resolve(SaveWorkspace, localSaved)
+      story.send(AppMessage.SelectedPage({ pageId: existingPage.id }))
+      const afterSelectedPage = story.model.autoFocusEditorPageId
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.send(AppMessage.ClickedCreatePage({ folderId: null, title: "Draft Three" }))
+      story.resolve(SaveWorkspace, localSaved)
+      story.send(AppMessage.SelectedDirectory({ folderId: null }))
+      const afterSelectedDirectory = story.model.autoFocusEditorPageId
+      story.resolve(SaveWorkspace, localSaved)
+
+      story.send(AppMessage.ClickedCreatePage({ folderId: null, title: "Draft Four" }))
+      story.resolve(SaveWorkspace, localSaved)
+      story.send(AppMessage.ClickedCreatePage({ folderId: null }))
+      const afterBlankCreate = story.model.autoFocusEditorPageId
+      story.resolve(SaveWorkspace, localSaved)
+
+      expect({
+        afterDocChanged,
+        afterSelectedPage,
+        afterSelectedDirectory,
+        afterBlankCreate,
+      }).toEqual({
+        afterDocChanged: null,
+        afterSelectedPage: null,
+        afterSelectedDirectory: null,
+        afterBlankCreate: null,
       })
     }),
   )
@@ -1009,11 +1087,16 @@ describe("AppShell quick search palette", () => {
       story.send(AppMessage.OpenedSearchPalette())
       story.childEmit(SearchPalette, SearchPaletteEvents.CreatedPage({ title: "Sprint Ideas" }))
 
-      expect(story.model.pages.find((p) => p.id === story.model.activePageId)?.title).toBe(
-        "Sprint Ideas",
-      )
+      expect({
+        title: story.model.pages.find((p) => p.id === story.model.activePageId)?.title,
+        autoFocusEditorPageId: story.model.autoFocusEditorPageId,
+        pendingCommands: story.pending.map((entry) => entry.command.name),
+      }).toEqual({
+        title: "Sprint Ideas",
+        autoFocusEditorPageId: story.model.activePageId,
+        pendingCommands: ["Typespace.SaveWorkspace"],
+      })
       story.resolve(SaveWorkspace, localSaved)
-      story.resolve(DispatchEditorAction, Component.noop)
     }),
   )
 })

@@ -1,36 +1,21 @@
-import { Effect, Exit, FiberSet, Layer, Option, Predicate, PubSub, Ref, Scope } from "effect"
-
+import { Effect, Exit, FiberSet, Layer, Option, PubSub, Ref, Scope, Semaphore, Stream } from "effect"
 import { type Attrs } from "prosemirror-model"
-
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state"
-
 import { type DirectEditorProps, EditorView } from "prosemirror-view"
-
-import { TypespaceDoc } from "../../shared/domain/document.ts"
-
-import { isSafeImageUrl, isSafeLinkHref } from "../../shared/domain/url.ts"
-
+import { TypespaceDoc, defaultEmptyDoc } from "../../shared/domain/document.ts"
+import { isSafeLinkHref } from "../../shared/domain/url.ts"
 import { ClientMediaService } from "../services/media-client.ts"
-
-import { type ActiveTopLevelBlockInfo } from "./commands/block-commands.ts"
-
-import { EditorAction, EditorEngineService, EditorError, EditorEvent } from "./contract.ts"
-
-import { attachBlockDragDrop } from "./drag-drop.ts"
-
 import {
-  type BlockPoint,
-  type OverlayPoint,
-  applyPureStateAction,
-  buildSelectionEvent,
-  createEditorEngine,
-  createStateFromDoc,
-} from "./engine-core.ts"
-
+  type MeasurableEditorView,
+  buildBrowserSelectionEvent,
+  resolveHoveredBlockIndex,
+} from "./browser-geometry.ts"
+import { insertBlock } from "./commands/block-commands.ts"
+import { EditorAction, EditorEngineService, EditorError, EditorEvent } from "./contract.ts"
+import { attachBlockDragDrop } from "./drag-drop.ts"
+import { applyAction, createStateFromDoc, serializeState } from "./engine-core.ts"
 import { createChecklistNodeView } from "./node-views/checklist-view.ts"
-
 import { createImageNodeView } from "./node-views/image-view.ts"
-
 import {
   type NodeViewClients,
   isImeComposingKey,
@@ -38,33 +23,11 @@ import {
   validateImageFile,
 } from "./node-views/shared.ts"
 
-const STICKY_HEADER_CLEARANCE_PX = 56
-const BUBBLE_HALF_WIDTH_PX = 112
-const BUBBLE_HEIGHT_PX = 48
-const LINK_PILL_HALF_WIDTH_PX = 128
-const LINK_PILL_HEIGHT_PX = 52
-const SLASH_MENU_WIDTH_PX = 256
-const SLASH_MENU_HEIGHT_PX = 328
-const BLOCK_HOVER_EDGE_MARGIN_PX = 12
-
-export interface BrowserEditorView {
-  readonly state: EditorState
-  readonly dom: HTMLElement
-  readonly isDestroyed: boolean
+export interface BrowserEditorView extends MeasurableEditorView {
   updateState(state: EditorState): void
   focus(): void
   destroy(): void
   endOfTextblock(dir: "up" | "down" | "left" | "right" | "forward" | "backward"): boolean
-  coordsAtPos(
-    pos: number,
-    side?: number,
-  ): {
-    readonly left: number
-    readonly right: number
-    readonly top: number
-    readonly bottom: number
-  }
-  nodeDOM(pos: number): globalThis.Node | null
   dispatch(tr: Transaction): void
 }
 
@@ -81,256 +44,187 @@ export type BrowserEditorViewFactory = (
   props: BrowserEditorViewProps,
 ) => BrowserEditorView
 
-interface BrowserOverlayFlags {
+interface MutableBrowserOverlayFlags {
   hoveredBlockIndex: number | null
   pointerSelecting: boolean
   editorFocused: boolean
 }
 
-interface MountedBrowserEditor {
-  view: BrowserEditorView | null
-  container: HTMLElement | null
+interface BrowserSession {
+  readonly view: BrowserEditorView
+  readonly container: HTMLElement
+  readonly overlayState: MutableBrowserOverlayFlags
+  docId: string | undefined
   docGen: number
   pasteAbort: AbortController | null
 }
 
-interface ViewBox {
-  current: BrowserEditorView | null
-}
-
-interface RafState {
-  id: number | null
-}
-
-function defaultCreateView(
-  container: HTMLElement,
-  props: BrowserEditorViewProps,
-): BrowserEditorView {
-  return new EditorView(container, props)
-}
-
 export function createEditorEngineBrowserLayer(
-  createView: BrowserEditorViewFactory = defaultCreateView,
+  createView: BrowserEditorViewFactory = (container, props) => new EditorView(container, props),
 ) {
   return Layer.effect(
     EditorEngineService,
     Effect.gen(function* () {
       const mediaClient = yield* ClientMediaService
-      const runPromise = yield* FiberSet.makeRuntimePromise<never>()
+      const initialState = yield* createStateFromDoc(defaultEmptyDoc())
+      const fallbackStateRef = yield* Ref.make(initialState)
+      const sessionRef = yield* Ref.make<BrowserSession | null>(null)
+      const semaphore = yield* Semaphore.make(1)
+      const pubsub = yield* Effect.acquireRelease(PubSub.unbounded<EditorEvent>(), PubSub.shutdown)
 
-      const nodeViewClients: NodeViewClients = {
-        uploadImage: (file) =>
-          runPromise(mediaClient.uploadImage(file).pipe(Effect.map(Option.getOrNull))),
-      }
+      const publishSessionUnlocked = Effect.fn("EditorEngine.Browser.publish")(function* (
+        session: BrowserSession,
+        serializedDoc: TypespaceDoc | null,
+        docId: string | undefined = session.docId,
+      ) {
+        if (serializedDoc !== null) {
+          yield* PubSub.publish(
+            pubsub,
+            EditorEvent.cases.DocChanged.make({
+              doc: serializedDoc,
+              ...(docId !== undefined && { docId }),
+            }),
+          )
+        }
 
-      const mounted: MountedBrowserEditor = {
-        view: null,
-        container: null,
-        docGen: 0,
-        pasteAbort: null,
-      }
+        yield* PubSub.publish(
+          pubsub,
+          buildBrowserSelectionEvent(session.view, session.container, session.overlayState, docId),
+        )
+      })
 
-      const overlayState: BrowserOverlayFlags = {
-        hoveredBlockIndex: null,
-        pointerSelecting: false,
-        editorFocused: false,
-      }
+      const attach = Effect.fn("EditorEngine.Browser.attach")(function* (
+        container: HTMLElement,
+        initialDoc: TypespaceDoc,
+        docId?: string,
+      ) {
+        yield* semaphore.withPermit(
+          Effect.gen(function* () {
+            const session = yield* mountBrowserSession({
+              container,
+              initialDoc,
+              docId,
+              createView,
+              uploadImage: (file) => mediaClient.uploadImage(file).pipe(Effect.map(Option.getOrNull)),
+              onCommit: (activeSession, next, docChanged) => {
+                const committedDocId = activeSession.docId
+                const committedDocGen = activeSession.docGen
 
-      return yield* createEditorEngine({
-        spanPrefix: "EditorEngine.Browser",
-        getState: (fallback) => (mounted.view ? mounted.view.state : fallback),
-        buildSelection: (_state, docId) =>
-          mounted.view && mounted.container
-            ? buildBrowserSelectionEvent(mounted.view, mounted.container, overlayState, docId)
-            : null,
-        onActionApplied: (next, action) => {
-          if (EditorAction.guards.LoadDoc(action)) {
-            cancelPendingPaste(mounted)
-            overlayState.pointerSelecting = false
-          }
-
-          if (mounted.view) {
-            applyViewState(mounted.view, next)
-
-            if (!EditorAction.guards.LoadDoc(action) && shouldFocusAfterAction(action, next)) {
-              overlayState.editorFocused = true
-              mounted.view.focus()
-            }
-          }
-
-          overlayState.hoveredBlockIndex = null
-        },
-        attach: (core) =>
-          Effect.fn("EditorEngine.Browser.attach")(function* (
-            container: HTMLElement,
-            docToLoad: TypespaceDoc,
-            docId?: string,
-          ) {
-            const startState = yield* createStateFromDoc(docToLoad)
-
-            const mountScope = yield* Effect.acquireRelease(
-              Scope.make(),
-              (scope) => Scope.close(scope, Exit.void),
-            )
-
-            // Acquire view, drag-drop, and DOM listeners inside a child scope so any setup
-            // failure immediately tears down already-acquired resources without leaking `view`.
-            yield* Effect.gen(function* () {
-              const runAttached = yield* FiberSet.makeRuntime<never>()
-
-              const forkSafe = <A, E>(effect: Effect.Effect<A, E>) =>
-                runAttached(
-                  effect.pipe(
-                    Effect.tapError((cause) =>
-                      Effect.logError("EditorEngine.Browser background effect failed", cause),
-                    ),
-                    Effect.ignore,
-                  ),
-                )
-
-              const hoverRoot = container.parentElement ?? container
-
-              const isFocusedInsideRoot = () =>
-                typeof document !== "undefined" &&
-                document.activeElement instanceof globalThis.Node &&
-                hoverRoot.contains(document.activeElement)
-
-              const commitViewState = (
-                view: BrowserEditorView,
-                next: EditorState,
-                docChanged: boolean,
-              ) => {
-                applyViewState(view, next)
-                forkSafe(core.publishState(next, docChanged))
-              }
-
-              const publishSelection = (view: BrowserEditorView) => {
-                forkSafe(
+                return semaphore.withPermit(
                   Effect.gen(function* () {
-                    const currentDocId = yield* Ref.get(core.docIdRef)
+                    const current = yield* Ref.get(sessionRef)
 
-                    yield* PubSub.publish(
-                      core.pubsub,
-                      buildBrowserSelectionEvent(view, container, overlayState, currentDocId),
-                    )
-                  }),
-                )
-              }
-
-              const viewBox: ViewBox = { current: null }
-
-              const view = yield* Effect.acquireRelease(
-                Effect.try({
-                  try: () => {
-                    const editorView = createView(container, {
-                      state: startState,
-                      nodeViews: {
-                        checklist_item: (node, pmView, getPos) =>
-                          createChecklistNodeView(node, pmView, getPos),
-                        image_block: (node, pmView, getPos) =>
-                          createImageNodeView(node, pmView, getPos, nodeViewClients),
-                      },
-                      dispatchTransaction(tr) {
-                        const activeView = viewBox.current
-
-                        if (!activeView || activeView.isDestroyed) return
-
-                        const nextState = activeView.state.apply(tr)
-
-                        if (tr.selectionSet || tr.docChanged) {
-                          overlayState.hoveredBlockIndex = null
-
-                          if (isFocusedInsideRoot()) {
-                            overlayState.editorFocused = true
-                          }
-                        }
-
-                        commitViewState(activeView, nextState, tr.docChanged)
-                      },
-                      handleKeyDown(editorView, event) {
-                        return handleBrowserKeyDown(editorView, event, () => {
-                          forkSafe(
-                            PubSub.publish(core.pubsub, EditorEvent.cases.FocusTitleRequested.make({})),
-                          )
-                        })
-                      },
-                      handlePaste(editorView, event) {
-                        return handleBrowserPaste({
-                          view: editorView,
-                          event,
-                          mounted,
-                          clients: nodeViewClients,
-                          onCommit: (next) => {
-                            commitViewState(editorView, next, true)
-                          },
-                        })
-                      },
-                    })
-
-                    viewBox.current = editorView
-                    syncEmptyDocAttr(editorView)
-
-                    return editorView
-                  },
-                  catch: (cause) =>
-                    new EditorError({ operation: "EditorEngine.Browser.attach", cause }),
-                }),
-                (editorView) =>
-                  Effect.sync(() => {
-                    if (mounted.view === editorView) {
-                      cancelPendingPaste(mounted)
-                      mounted.view = null
-                      mounted.container = null
+                    if (
+                      current !== activeSession ||
+                      activeSession.view.isDestroyed ||
+                      activeSession.docGen !== committedDocGen
+                    ) {
+                      return
                     }
 
-                    editorView.destroy()
+                    const serializedDoc = docChanged ? yield* serializeState(next) : null
+
+                    yield* publishSessionUnlocked(activeSession, serializedDoc, committedDocId)
                   }),
-              )
+                )
+              },
+              onSelectionChange: (activeSession) =>
+                semaphore.withPermit(
+                  Effect.gen(function* () {
+                    const current = yield* Ref.get(sessionRef)
 
-              yield* Effect.acquireRelease(
-                Effect.try({
-                  try: () =>
-                    attachBlockDragDrop({
-                      container,
-                      view,
-                      onReordered: (next) => {
-                        overlayState.hoveredBlockIndex = null
-                        commitViewState(view, next, true)
-                      },
-                    }),
-                  catch: (cause) =>
-                    new EditorError({ operation: "EditorEngine.Browser.attachDragDrop", cause }),
-                }),
-                (cleanupDragDrop) => Effect.sync(cleanupDragDrop),
-              )
+                    if (current !== activeSession || activeSession.view.isDestroyed) return
 
-              yield* Effect.acquireRelease(
-                Effect.sync(() =>
-                  attachBrowserDomListeners({
-                    view,
-                    container,
-                    hoverRoot,
-                    overlayState,
-                    isFocusedInsideRoot,
-                    publishSelection,
+                    yield* publishSessionUnlocked(activeSession, null)
                   }),
                 ),
-                (cleanupListeners) => Effect.sync(cleanupListeners),
-              )
+              onFocusTitle: (activeSession) =>
+                semaphore.withPermit(
+                  Effect.gen(function* () {
+                    const current = yield* Ref.get(sessionRef)
 
-              yield* Ref.set(core.stateRef, startState)
-              yield* Ref.set(core.docIdRef, docId)
-              cancelPendingPaste(mounted)
-              mounted.view = view
-              mounted.container = container
-              overlayState.hoveredBlockIndex = null
-              overlayState.pointerSelecting = false
-              overlayState.editorFocused = isFocusedInsideRoot()
-            }).pipe(
-              Scope.provide(mountScope),
-              Effect.onError(() => Scope.close(mountScope, Exit.void)),
+                    if (current !== activeSession || activeSession.view.isDestroyed) return
+
+                    yield* PubSub.publish(pubsub, EditorEvent.cases.FocusTitleRequested.make({}))
+                  }),
+                ),
+            })
+
+            // Register this session for the mount's Scope lifetime, snapshotting state on detach.
+            yield* Effect.acquireRelease(Ref.set(sessionRef, session), () =>
+              semaphore.withPermit(
+                Effect.gen(function* () {
+                  const current = yield* Ref.get(sessionRef)
+
+                  if (current !== session) return
+
+                  yield* Ref.set(fallbackStateRef, session.view.state)
+                  yield* Ref.set(sessionRef, null)
+                }),
+              ),
             )
           }),
+        )
+      })
+
+      const dispatch = Effect.fn("EditorEngine.Browser.dispatch")(function* (action: EditorAction) {
+        yield* semaphore.withPermit(
+          Effect.gen(function* () {
+            const session = yield* Ref.get(sessionRef)
+
+            if (session === null) {
+              const current = yield* Ref.get(fallbackStateRef)
+              const next = yield* applyAction(current, action)
+
+              if (next !== null) yield* Ref.set(fallbackStateRef, next)
+
+              return
+            }
+
+            const current = session.view.state
+            const next = yield* applyAction(current, action)
+
+            if (next === null) return
+
+            const isLoad = EditorAction.guards.LoadDoc(action)
+            const docChanged = !isLoad && !next.doc.eq(current.doc)
+            const serializedDoc = docChanged ? yield* serializeState(next) : null
+
+            if (isLoad) {
+              session.docId = action.docId
+              cancelPendingPaste(session)
+              session.overlayState.pointerSelecting = false
+            }
+
+            session.overlayState.hoveredBlockIndex = null
+            applyViewState(session.view, next)
+
+            if (!isLoad && shouldFocusAfterAction(action, next)) {
+              session.overlayState.editorFocused = true
+              session.view.focus()
+            }
+
+            yield* publishSessionUnlocked(session, serializedDoc)
+          }),
+        )
+      })
+
+      const currentDoc = semaphore
+        .withPermit(
+          Effect.gen(function* () {
+            const session = yield* Ref.get(sessionRef)
+            const state = session ? session.view.state : yield* Ref.get(fallbackStateRef)
+
+            return yield* serializeState(state)
+          }),
+        )
+        .pipe(Effect.withSpan("EditorEngine.Browser.currentDoc"))
+
+      return EditorEngineService.of({
+        attach,
+        dispatch,
+        currentDoc,
+        events: Stream.fromPubSub(pubsub),
       })
     }),
   )
@@ -338,10 +232,192 @@ export function createEditorEngineBrowserLayer(
 
 export const editorEngineBrowserLayer = createEditorEngineBrowserLayer()
 
-function cancelPendingPaste(mounted: MountedBrowserEditor): void {
-  mounted.docGen += 1
-  mounted.pasteAbort?.abort()
-  mounted.pasteAbort = null
+function mountBrowserSession(args: {
+  readonly container: HTMLElement
+  readonly initialDoc: TypespaceDoc
+  readonly docId: string | undefined
+  readonly createView: BrowserEditorViewFactory
+  readonly uploadImage: (file: File) => Effect.Effect<string | null>
+  readonly onCommit: (
+    session: BrowserSession,
+    next: EditorState,
+    docChanged: boolean,
+  ) => Effect.Effect<void, EditorError>
+  readonly onSelectionChange: (session: BrowserSession) => Effect.Effect<void>
+  readonly onFocusTitle: (session: BrowserSession) => Effect.Effect<void>
+}): Effect.Effect<BrowserSession, EditorError, Scope.Scope> {
+  return Effect.gen(function* () {
+    const startState = yield* createStateFromDoc(args.initialDoc)
+
+    // Roll back partially acquired DOM resources atomically if any setup step fails.
+    const sessionScope = yield* Effect.acquireRelease(
+      Scope.make(),
+      (scope) => Scope.close(scope, Exit.void),
+    )
+
+    return yield* Effect.gen(function* () {
+      const runBackground = yield* FiberSet.makeRuntime<never>()
+      const runUploadPromise = yield* FiberSet.makeRuntimePromise<never>()
+      const hoverRoot = args.container.parentElement ?? args.container
+
+      const forkSafe = <A, E>(effect: Effect.Effect<A, E>): void => {
+        runBackground(
+          effect.pipe(
+            Effect.tapError((cause) =>
+              Effect.logError("EditorEngine.Browser background effect failed", cause),
+            ),
+            Effect.ignore,
+          ),
+        )
+      }
+
+      const nodeViewClients: NodeViewClients = {
+        uploadImage: (file, signal) =>
+          runUploadPromise(args.uploadImage(file), signal !== undefined ? { signal } : undefined),
+      }
+
+      const isFocusedInsideRoot = () =>
+        typeof document !== "undefined" &&
+        document.activeElement instanceof globalThis.Node &&
+        hoverRoot.contains(document.activeElement)
+
+      const overlayState: MutableBrowserOverlayFlags = {
+        hoveredBlockIndex: null,
+        pointerSelecting: false,
+        editorFocused: isFocusedInsideRoot(),
+      }
+
+      const sessionBox = { current: Option.none<BrowserSession>() }
+
+      const commit = (session: BrowserSession, next: EditorState, docChanged: boolean) => {
+        applyViewState(session.view, next)
+        forkSafe(args.onCommit(session, next, docChanged))
+      }
+
+      const view = yield* Effect.acquireRelease(
+        Effect.try({
+          try: () => {
+            const editorView = args.createView(args.container, {
+              state: startState,
+              nodeViews: {
+                checklist_item: (node, pmView, getPos) =>
+                  createChecklistNodeView(node, pmView, getPos),
+                image_block: (node, pmView, getPos) =>
+                  createImageNodeView(node, pmView, getPos, nodeViewClients),
+              },
+              dispatchTransaction(tr) {
+                const activeSession = Option.getOrNull(sessionBox.current)
+
+                if (!activeSession || activeSession.view.isDestroyed) return
+
+                const nextState = activeSession.view.state.apply(tr)
+
+                if (tr.selectionSet || tr.docChanged) {
+                  overlayState.hoveredBlockIndex = null
+
+                  if (isFocusedInsideRoot()) {
+                    overlayState.editorFocused = true
+                  }
+                }
+
+                commit(activeSession, nextState, tr.docChanged)
+              },
+              handleKeyDown(editorView, event) {
+                const activeSession = Option.getOrNull(sessionBox.current)
+
+                if (!activeSession || activeSession.view.isDestroyed) return false
+
+                return handleBrowserKeyDown(editorView, event, () =>
+                  forkSafe(args.onFocusTitle(activeSession)),
+                )
+              },
+              handlePaste(_editorView, event) {
+                const activeSession = Option.getOrNull(sessionBox.current)
+
+                if (!activeSession || activeSession.view.isDestroyed) return false
+
+                return handleBrowserPaste({
+                  session: activeSession,
+                  event,
+                  clients: nodeViewClients,
+                  onCommit: (next) => {
+                    commit(activeSession, next, true)
+                  },
+                })
+              },
+            })
+
+            syncEmptyDocAttr(editorView)
+
+            return editorView
+          },
+          catch: (cause) =>
+            new EditorError({ operation: "EditorEngine.Browser.attach", cause }),
+        }),
+        (editorView) =>
+          Effect.sync(() => {
+            if (Option.isSome(sessionBox.current)) {
+              cancelPendingPaste(sessionBox.current.value)
+            }
+
+            editorView.destroy()
+          }),
+      )
+
+      const session: BrowserSession = {
+        view,
+        container: args.container,
+        overlayState,
+        docId: args.docId,
+        docGen: 0,
+        pasteAbort: null,
+      }
+
+      sessionBox.current = Option.some(session)
+
+      yield* Effect.acquireRelease(
+        Effect.try({
+          try: () =>
+            attachBlockDragDrop({
+              container: args.container,
+              view,
+              onReordered: (next) => {
+                if (session.view.isDestroyed) return
+
+                overlayState.hoveredBlockIndex = null
+                commit(session, next, true)
+              },
+            }),
+          catch: (cause) =>
+            new EditorError({ operation: "EditorEngine.Browser.attachDragDrop", cause }),
+        }),
+        (cleanupDragDrop) => Effect.sync(cleanupDragDrop),
+      )
+
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          attachBrowserDomListeners({
+            session,
+            hoverRoot,
+            isFocusedInsideRoot,
+            onSelectionChange: () => forkSafe(args.onSelectionChange(session)),
+          }),
+        ),
+        (cleanupListeners) => Effect.sync(cleanupListeners),
+      )
+
+      return session
+    }).pipe(
+      Scope.provide(sessionScope),
+      Effect.onError(() => Scope.close(sessionScope, Exit.void)),
+    )
+  })
+}
+
+function cancelPendingPaste(session: BrowserSession): void {
+  session.docGen += 1
+  session.pasteAbort?.abort()
+  session.pasteAbort = null
 }
 
 function applyViewState(view: BrowserEditorView, next: EditorState): void {
@@ -385,9 +461,8 @@ function handleBrowserKeyDown(
 }
 
 function handleBrowserPaste(args: {
-  readonly view: BrowserEditorView
+  readonly session: BrowserSession
   readonly event: ClipboardEvent
-  readonly mounted: MountedBrowserEditor
   readonly clients: NodeViewClients
   readonly onCommit: (next: EditorState) => void
 }): boolean {
@@ -401,41 +476,29 @@ function handleBrowserPaste(args: {
 
   args.event.preventDefault()
 
-  if (args.mounted.pasteAbort === null) {
-    args.mounted.pasteAbort = new AbortController()
+  if (args.session.pasteAbort === null) {
+    args.session.pasteAbort = new AbortController()
   }
 
-  const pasteSignal = args.mounted.pasteAbort.signal
-  const expectedGen = args.mounted.docGen
-
-  const isStillCurrent = () =>
-    !args.view.isDestroyed &&
-    !pasteSignal.aborted &&
-    args.mounted.docGen === expectedGen &&
-    args.mounted.view === args.view
+  const pasteSignal = args.session.pasteAbort.signal
+  const expectedGen = args.session.docGen
 
   void uploadImageWithPreview(imageFile, args.clients, {
     signal: pasteSignal,
-    isStillCurrent,
+    isStillCurrent: () =>
+      !args.session.view.isDestroyed && !pasteSignal.aborted && args.session.docGen === expectedGen,
     onPreview: (dataUrl) => {
-      if (!isStillCurrent()) return
-
-      const inserted = applyPureStateAction(
-        args.view.state,
-        EditorAction.cases.InsertBlock.make({
-          kind: "image_block",
-          src: dataUrl,
-        }),
-      )
+      const inserted = insertBlock(args.session.view.state, {
+        kind: "image_block",
+        src: dataUrl,
+      })
 
       if (inserted === null) return
 
       args.onCommit(inserted)
     },
     onUploaded: (publicUrl, dataUrl) => {
-      if (!isStillCurrent() || !isSafeImageUrl(publicUrl)) return
-
-      const latest = replaceImageSrc(args.view.state, dataUrl, publicUrl.trim())
+      const latest = replaceImageSrc(args.session.view.state, dataUrl, publicUrl)
 
       if (latest === null) return
 
@@ -447,72 +510,83 @@ function handleBrowserPaste(args: {
 }
 
 function attachBrowserDomListeners(args: {
-  readonly view: BrowserEditorView
-  readonly container: HTMLElement
+  readonly session: BrowserSession
   readonly hoverRoot: HTMLElement
-  readonly overlayState: BrowserOverlayFlags
   readonly isFocusedInsideRoot: () => boolean
-  readonly publishSelection: (view: BrowserEditorView) => void
+  readonly onSelectionChange: () => void
 }): () => void {
-  const rafState: RafState = { id: null }
+  const view = args.session.view
+  const overlayState = args.session.overlayState
+
+  const listenerState = {
+    rafId: Option.none<number>(),
+    pointerInsideRoot: false,
+  }
 
   const scheduleOverlayRepublish = () => {
     if (
-      args.view.isDestroyed ||
-      (!args.overlayState.editorFocused && args.overlayState.hoveredBlockIndex === null)
+      view.isDestroyed ||
+      (!overlayState.editorFocused && overlayState.hoveredBlockIndex === null)
     ) {
       return
     }
 
-    if (rafState.id !== null) return
+    if (Option.isSome(listenerState.rafId)) return
 
     if (typeof requestAnimationFrame === "undefined") {
-      args.publishSelection(args.view)
+      args.onSelectionChange()
 
       return
     }
 
-    rafState.id = requestAnimationFrame(() => {
-      rafState.id = null
+    listenerState.rafId = Option.some(
+      requestAnimationFrame(() => {
+        listenerState.rafId = Option.none()
 
-      if (args.view.isDestroyed) return
+        if (view.isDestroyed) return
 
-      args.publishSelection(args.view)
-    })
+        args.onSelectionChange()
+      }),
+    )
+  }
+
+  const onPointerEnter = () => {
+    listenerState.pointerInsideRoot = true
   }
 
   const onPointerMove = (event: PointerEvent) => {
-    const blockIndex = resolveHoveredBlockIndex(args.view, event)
+    listenerState.pointerInsideRoot = true
+    const blockIndex = resolveHoveredBlockIndex(view, event)
 
-    if (blockIndex === args.overlayState.hoveredBlockIndex) return
+    if (blockIndex === overlayState.hoveredBlockIndex) return
 
-    args.overlayState.hoveredBlockIndex = blockIndex
-    args.publishSelection(args.view)
+    overlayState.hoveredBlockIndex = blockIndex
+    args.onSelectionChange()
   }
 
   const onPointerDown = (event: PointerEvent) => {
     if (event.button !== 0) return
 
-    args.overlayState.pointerSelecting = true
+    overlayState.pointerSelecting = true
   }
 
   const onPointerRelease = () => {
-    if (!args.overlayState.pointerSelecting) return
+    if (!overlayState.pointerSelecting) return
 
-    args.overlayState.pointerSelecting = false
+    overlayState.pointerSelecting = false
 
     if (args.isFocusedInsideRoot()) {
-      args.overlayState.editorFocused = true
+      overlayState.editorFocused = true
     }
 
-    args.publishSelection(args.view)
+    args.onSelectionChange()
   }
 
   const onFocusIn = () => {
-    if (args.overlayState.editorFocused) return
+    if (overlayState.editorFocused) return
 
-    args.overlayState.editorFocused = true
-    args.publishSelection(args.view)
+    overlayState.editorFocused = true
+    args.onSelectionChange()
   }
 
   const onFocusOut = (event: FocusEvent) => {
@@ -523,10 +597,18 @@ function attachBrowserDomListeners(args: {
       return
     }
 
-    if (!args.overlayState.editorFocused) return
+    const focusChanged = overlayState.editorFocused
+    const hoverChanged = !listenerState.pointerInsideRoot && overlayState.hoveredBlockIndex !== null
 
-    args.overlayState.editorFocused = false
-    args.publishSelection(args.view)
+    if (!focusChanged && !hoverChanged) return
+
+    overlayState.editorFocused = false
+
+    if (hoverChanged) {
+      overlayState.hoveredBlockIndex = null
+    }
+
+    args.onSelectionChange()
   }
 
   const onLinkClick = (event: MouseEvent) => {
@@ -549,21 +631,24 @@ function attachBrowserDomListeners(args: {
       return
     }
 
+    listenerState.pointerInsideRoot = false
+
     if (isFocusInsideBlockGutter(args.hoverRoot)) return
 
-    if (args.overlayState.hoveredBlockIndex === null) return
+    if (overlayState.hoveredBlockIndex === null) return
 
-    args.overlayState.hoveredBlockIndex = null
-    args.publishSelection(args.view)
+    overlayState.hoveredBlockIndex = null
+    args.onSelectionChange()
   }
 
   const listeners = new AbortController()
   const signal = listeners.signal
 
-  args.view.dom.addEventListener("pointermove", onPointerMove, { signal })
-  args.view.dom.addEventListener("pointerdown", onPointerDown, { signal })
-  args.view.dom.addEventListener("click", onLinkClick, { signal })
-  args.view.dom.addEventListener("auxclick", onLinkAuxClick, { signal })
+  view.dom.addEventListener("pointermove", onPointerMove, { signal })
+  view.dom.addEventListener("pointerdown", onPointerDown, { signal })
+  view.dom.addEventListener("click", onLinkClick, { signal })
+  view.dom.addEventListener("auxclick", onLinkAuxClick, { signal })
+  args.hoverRoot.addEventListener("pointerenter", onPointerEnter, { signal })
   args.hoverRoot.addEventListener("mouseleave", onMouseLeave, { signal })
   args.hoverRoot.addEventListener("focusin", onFocusIn, { signal })
   args.hoverRoot.addEventListener("focusout", onFocusOut, { signal })
@@ -571,10 +656,11 @@ function attachBrowserDomListeners(args: {
   if (typeof window !== "undefined") {
     window.addEventListener("pointerup", onPointerRelease, { signal })
     window.addEventListener("pointercancel", onPointerRelease, { signal })
+    window.addEventListener("dragend", onPointerRelease, { signal })
     window.addEventListener("blur", onPointerRelease, { signal })
   }
 
-  const scrollContainer = args.container.closest("#workspace-scroll")
+  const scrollContainer = args.session.container.closest("#workspace-scroll")
 
   if (scrollContainer instanceof HTMLElement) {
     scrollContainer.addEventListener("scroll", scheduleOverlayRepublish, {
@@ -586,95 +672,17 @@ function attachBrowserDomListeners(args: {
   const resizeObserver =
     typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleOverlayRepublish) : null
 
-  resizeObserver?.observe(args.container)
+  resizeObserver?.observe(args.session.container)
 
   return () => {
     listeners.abort()
     resizeObserver?.disconnect()
 
-    if (rafState.id !== null && typeof cancelAnimationFrame !== "undefined") {
-      cancelAnimationFrame(rafState.id)
-      rafState.id = null
+    if (Option.isSome(listenerState.rafId) && typeof cancelAnimationFrame !== "undefined") {
+      cancelAnimationFrame(listenerState.rafId.value)
+      listenerState.rafId = Option.none()
     }
   }
-}
-
-function collectTopLevelBlockElements(view: BrowserEditorView): ReadonlyArray<HTMLElement> {
-  const fromDoc: Array<HTMLElement> = []
-
-  view.state.doc.forEach((_node, offset) => {
-    const domNode = view.nodeDOM(offset)
-
-    if (domNode instanceof HTMLElement) {
-      fromDoc.push(domNode)
-    }
-  })
-
-  if (fromDoc.length === view.state.doc.childCount && fromDoc.length > 0) {
-    return fromDoc
-  }
-
-  return Array.from(view.dom.children).filter(
-    (child): child is HTMLElement => child instanceof HTMLElement,
-  )
-}
-
-function verticalDistanceToRect(clientY: number, rect: DOMRect): number {
-  if (clientY < rect.top) return rect.top - clientY
-
-  if (clientY > rect.bottom) return clientY - rect.bottom
-
-  return 0
-}
-
-function resolveHoveredBlockIndex(view: BrowserEditorView, event: PointerEvent): number | null {
-  const blocks = collectTopLevelBlockElements(view)
-
-  if (blocks.length === 0) return null
-
-  const target = event.target
-
-  if (target instanceof globalThis.Node) {
-    const directIndex = blocks.findIndex((block) => block.contains(target))
-
-    if (directIndex >= 0) return directIndex
-  }
-
-  // When the pointer crosses CSS margin gaps between blocks inside `view.dom`, `event.target`
-  // is `view.dom` itself. Snap vertically to the nearest block within the document bounds instead
-  // of clearing `hoveredBlockIndex` (which would flicker the gutter handle back to block 0).
-  const clientY = event.clientY
-
-  if (!Number.isFinite(clientY)) return null
-
-  const rects = blocks.flatMap((block, index) => {
-    const rect = block.getBoundingClientRect()
-
-    if (rect.height <= 0 && rect.bottom <= rect.top) return []
-
-    return [{ index, rect }]
-  })
-
-  const first = rects[0]
-  const last = rects[rects.length - 1]
-
-  if (first === undefined || last === undefined) return null
-
-  if (
-    clientY < first.rect.top - BLOCK_HOVER_EDGE_MARGIN_PX ||
-    clientY > last.rect.bottom + BLOCK_HOVER_EDGE_MARGIN_PX
-  ) {
-    return null
-  }
-
-  const nearest = rects.reduce((best, entry) => {
-    const bestDist = verticalDistanceToRect(clientY, best.rect)
-    const entryDist = verticalDistanceToRect(clientY, entry.rect)
-
-    return entryDist < bestDist ? entry : best
-  }, first)
-
-  return nearest.index
 }
 
 function isFocusInsideBlockGutter(hoverRoot: HTMLElement): boolean {
@@ -708,154 +716,9 @@ function openLinkFromEvent(event: MouseEvent): void {
   event.preventDefault()
   event.stopPropagation()
 
-  if (!isSafeLinkHref(href)) return
+  if (!isSafeLinkHref(href) || typeof window === "undefined") return
 
   window.open(href, "_blank", "noopener,noreferrer")
-}
-
-function resolveViewportBounds(container: HTMLElement) {
-  const scrollContainer = container.closest("#workspace-scroll")
-
-  if (scrollContainer instanceof HTMLElement) {
-    const rect = scrollContainer.getBoundingClientRect()
-
-    return { top: rect.top, bottom: rect.bottom }
-  }
-
-  return {
-    top: 0,
-    bottom: typeof window !== "undefined" ? window.innerHeight : 800,
-  }
-}
-
-function clampHorizontalCenter(rawX: number, containerWidth: number, halfWidth: number): number {
-  if (containerWidth <= 0) return rawX
-
-  const inset = Math.min(halfWidth, containerWidth / 2)
-
-  return Math.min(containerWidth - inset, Math.max(inset, rawX))
-}
-
-function measureCenteredRangeAnchor(
-  view: BrowserEditorView,
-  containerRect: DOMRect,
-  range: { readonly from: number; readonly to: number },
-  halfWidth: number,
-  prefer: "above" | "below",
-  shouldFlip: (edges: { readonly top: number; readonly bottom: number }) => boolean,
-): OverlayPoint {
-  const maxPos = view.state.doc.content.size
-  const startCoords = view.coordsAtPos(Math.max(0, Math.min(range.from, maxPos)))
-  const endCoords = view.coordsAtPos(Math.max(0, Math.min(range.to, maxPos)), -1)
-  const top = Math.min(startCoords.top, endCoords.top)
-  const bottom = Math.max(startCoords.bottom, endCoords.bottom)
-  const rawX = (startCoords.left + endCoords.right) / 2 - containerRect.left
-  const x = clampHorizontalCenter(rawX, containerRect.width, halfWidth)
-  const flipped = shouldFlip({ top, bottom })
-  const placement = flipped ? (prefer === "above" ? "below" : "above") : prefer
-  const y = placement === "below" ? bottom - containerRect.top + 8 : top - containerRect.top - 8
-
-  return { x, y, placement }
-}
-
-function measureSlashAnchor(
-  view: BrowserEditorView,
-  containerRect: DOMRect,
-  viewport: { readonly top: number; readonly bottom: number },
-  safeTop: number,
-  from: number,
-): OverlayPoint {
-  const coords = view.coordsAtPos(Math.max(0, Math.min(from, view.state.doc.content.size)))
-  const rawX = coords.left - containerRect.left
-
-  const x =
-    containerRect.width > 0
-      ? Math.min(Math.max(0, containerRect.width - SLASH_MENU_WIDTH_PX), Math.max(0, rawX))
-      : rawX
-
-  const spaceBelow = viewport.bottom - coords.bottom
-  const spaceAbove = coords.top - safeTop
-  const placeAbove = spaceBelow < SLASH_MENU_HEIGHT_PX && spaceAbove > spaceBelow
-  const y = placeAbove ? coords.top - containerRect.top - 6 : coords.bottom - containerRect.top + 6
-
-  return { x, y, placement: placeAbove ? "above" : "below" }
-}
-
-function computeBlockCoords(
-  view: BrowserEditorView,
-  containerRect: DOMRect,
-  block: ActiveTopLevelBlockInfo,
-): BlockPoint {
-  const domNode = view.nodeDOM(block.pos)
-
-  if (domNode instanceof HTMLElement) {
-    const blockRect = domNode.getBoundingClientRect()
-
-    return {
-      top: blockRect.top - containerRect.top,
-      left: blockRect.left - containerRect.left,
-    }
-  }
-
-  const probePos = Math.min(block.pos + 1, view.state.doc.content.size)
-  const coords = view.coordsAtPos(probePos)
-
-  return {
-    top: coords.top - containerRect.top,
-    left: coords.left - containerRect.left,
-  }
-}
-
-function buildBrowserSelectionEvent(
-  view: BrowserEditorView,
-  container: HTMLElement,
-  flags: BrowserOverlayFlags,
-  docId?: string,
-): EditorEvent {
-  if (view.isDestroyed || !view.dom.isConnected) {
-    return EditorEvent.cases.SelectionChanged.make({
-      bubble: null,
-      activeLink: null,
-      slash: null,
-      activeBlock: null,
-      ...(docId !== undefined && { docId }),
-    })
-  }
-
-  const containerRect = container.getBoundingClientRect()
-  const viewport = resolveViewportBounds(container)
-  const safeTop = viewport.top + STICKY_HEADER_CLEARANCE_PX
-
-  return buildSelectionEvent(
-    view.state,
-    {
-      canShowSelectionOverlays: flags.editorFocused && !flags.pointerSelecting,
-      canShowSlash: flags.editorFocused,
-      canShowActiveBlock: flags.editorFocused || flags.hoveredBlockIndex !== null,
-      hoveredBlockIndex: flags.hoveredBlockIndex,
-      measureBubble: (range) =>
-        measureCenteredRangeAnchor(
-          view,
-          containerRect,
-          range,
-          BUBBLE_HALF_WIDTH_PX,
-          "above",
-          (edges) => isCoarsePointer() || edges.top - BUBBLE_HEIGHT_PX < safeTop,
-        ),
-      measureLink: (range) =>
-        measureCenteredRangeAnchor(
-          view,
-          containerRect,
-          range,
-          LINK_PILL_HALF_WIDTH_PX,
-          "below",
-          (edges) => viewport.bottom - edges.bottom < LINK_PILL_HEIGHT_PX,
-        ),
-      measureSlash: (slash) => measureSlashAnchor(view, containerRect, viewport, safeTop, slash.from),
-      measureBlock: (block) => computeBlockCoords(view, containerRect, block),
-    },
-    docId,
-  )
 }
 
 function syncEmptyDocAttr(view: BrowserEditorView): void {
@@ -875,20 +738,18 @@ function syncEmptyDocAttr(view: BrowserEditorView): void {
   view.dom.removeAttribute("data-empty")
 }
 
-function isCoarsePointer(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    Predicate.isFunction(window.matchMedia) &&
-    window.matchMedia("(pointer: coarse)").matches
-  )
-}
-
-function replaceImageSrc(state: EditorState, currentSrc: string, nextSrc: string): EditorState | null {
+function replaceImageSrc(
+  state: EditorState,
+  currentSrc: string,
+  nextSrc: string,
+): EditorState | null {
   const matches: Array<{ readonly pos: number; readonly attrs: Attrs }> = []
 
-  state.doc.descendants((node, pos) => {
-    if (matches.length === 0 && node.type.name === "image_block" && node.attrs.src === currentSrc) {
-      matches.push({ pos, attrs: node.attrs })
+  state.doc.forEach((node, offset) => {
+    if (matches.length > 0) return
+
+    if (node.type.name === "image_block" && node.attrs.src === currentSrc) {
+      matches.push({ pos: offset, attrs: node.attrs })
     }
   })
 

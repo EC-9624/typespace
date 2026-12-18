@@ -337,4 +337,31 @@ describe("uploadImageWithPreview", () => {
 
     expect(events).toEqual(["error"])
   })
+
+  it("forwards handlers.signal to clients.uploadImage", async () => {
+    restoreHooks.push(installFakeFileReader("data:image/png;base64,PREVIEW"))
+
+    const receivedSignals: Array<AbortSignal | undefined> = []
+    const controller = new AbortController()
+
+    const clients: NodeViewClients = {
+      uploadImage: async (_file, signal) => {
+        receivedSignals.push(signal)
+
+        return "/media/ws-1/sig.png"
+      },
+    }
+
+    await uploadImageWithPreview(
+      new File([new Uint8Array([1])], "sig.png", { type: "image/png" }),
+      clients,
+      {
+        signal: controller.signal,
+        onPreview: () => {},
+        onUploaded: () => {},
+      },
+    )
+
+    expect(receivedSignals).toEqual([controller.signal])
+  })
 })

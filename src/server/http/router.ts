@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto"
 import { realpathSync, statSync } from "node:fs"
 import path from "node:path"
-import { Duration, Effect, Layer, Option, Result, Schema } from "effect"
+import { Effect, Layer, Option, Result, Schema } from "effect"
 import {
   HttpEffect,
   HttpRouter,
@@ -11,11 +11,8 @@ import {
 } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { TypespaceApi } from "../../shared/api/typespace-api.ts"
-import { sqliteMediaServiceLayer } from "../features/media/media-service.ts"
 import { MediaUploadRoutes, createMediaServeRoutes } from "../features/media/routes.ts"
-import { createWorkspaceEventsRoutes } from "../features/workspaces/events-routes.ts"
-import { WorkspaceEventsLayer } from "../features/workspaces/events-service.ts"
-import { DrizzleServerRepoLayer } from "../repos/drizzle-server-repo.ts"
+import { WorkspaceEventsRoutes } from "../features/workspaces/events-routes.ts"
 import { TypespaceApiHandlersLayer } from "./api-handlers.ts"
 
 const isEnoent = Schema.is(Schema.Struct({ code: Schema.Literal("ENOENT") }))
@@ -26,11 +23,10 @@ const SECURITY_HEADERS = {
   "referrer-policy": "strict-origin-when-cross-origin",
 }
 
-interface TypespaceHttpOptions {
+export interface TypespaceHttpOptions {
   readonly allowedOrigins?: ReadonlyArray<string> | undefined
   readonly apiToken?: string | undefined
   readonly staticDir?: string | undefined
-  readonly sseKeepaliveInterval?: Duration.Input | undefined
 }
 
 // Builds typed HTTP routes from `TypespaceApi`: validates inputs via Schema and maps TaggedErrors to status codes.
@@ -52,11 +48,7 @@ export function createTypespaceHttpRoutes(options: TypespaceHttpOptions = {}) {
       ? staticSpaRoutes(options.staticDir)
       : Layer.empty
 
-  const eventsRoutesLayer = createWorkspaceEventsRoutes({
-    keepaliveInterval: options.sseKeepaliveInterval,
-  })
-
-  const protectedApiRoutes = Layer.mergeAll(ApiRoutes, MediaUploadRoutes, eventsRoutesLayer)
+  const protectedApiRoutes = Layer.mergeAll(ApiRoutes, MediaUploadRoutes, WorkspaceEventsRoutes)
 
   // Apply Bearer auth structurally to protected route layers so URL normalization can never bypass it.
   const guardedApiRoutes = hasApiToken
@@ -73,20 +65,6 @@ export function createTypespaceHttpRoutes(options: TypespaceHttpOptions = {}) {
     securityHeadersLayer(),
     corsLayer,
   ).pipe(Layer.provide(HttpServer.layerServices))
-}
-
-export function createTypespaceAppLayer(
-  options: TypespaceHttpOptions & { readonly mediaDir?: string | undefined } = {},
-) {
-  return createTypespaceHttpRoutes(options).pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        DrizzleServerRepoLayer,
-        sqliteMediaServiceLayer(options.mediaDir),
-        WorkspaceEventsLayer,
-      ),
-    ),
-  )
 }
 
 function securityHeadersLayer() {
@@ -142,9 +120,10 @@ function staticSpaRoutes(staticDir: string) {
       )
 
       const indexFile = realRoot !== null ? path.join(realRoot, "index.html") : null
+      const assetsPrefix = realRoot !== null ? `${path.join(realRoot, "assets")}${path.sep}` : null
 
       const serveStatic = Effect.gen(function* () {
-        if (realRoot === null || indexFile === null) {
+        if (realRoot === null || indexFile === null || assetsPrefix === null) {
           return HttpServerResponse.text("Not Found", { status: 404 })
         }
 
@@ -207,7 +186,7 @@ function staticSpaRoutes(staticDir: string) {
         }
 
         const cacheControl =
-          safeFilePath !== null && normalizedPathname.startsWith("/assets/")
+          safeFilePath !== null && safeFilePath.startsWith(assetsPrefix)
             ? "public, max-age=31536000, immutable"
             : "no-cache"
 

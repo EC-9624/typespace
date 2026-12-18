@@ -1,31 +1,14 @@
-import { afterEach, describe, expect, it } from "@effect/vitest"
-import { Effect, Exit, Fiber, Scope, Stream } from "effect"
+import { describe, expect, it } from "@effect/vitest"
+import { Effect } from "effect"
 import { TypespaceDoc } from "../../shared/domain/document.ts"
 import { EditorAction, EditorError, EditorEvent } from "./contract.ts"
 import {
-  applyPureStateAction,
+  applyAction,
   buildSelectionEvent,
-  createEditorEngine,
   createStateFromDoc,
   serializeState,
 } from "./engine-core.ts"
-import {
-  firstTextLeaf,
-  installFakeDom,
-  makeState,
-  requireState,
-  selectText,
-} from "./test-helpers.ts"
-
-const restoreHooks: Array<() => void> = []
-
-afterEach(() => {
-  while (restoreHooks.length > 0) {
-    const fn = restoreHooks.pop()
-
-    if (fn) fn()
-  }
-})
+import { firstTextLeaf, makeState, requireState, selectText } from "./test-helpers.ts"
 
 const RICH_ROUND_TRIP_DOC = TypespaceDoc.make({
   type: "doc",
@@ -64,6 +47,25 @@ const RICH_ROUND_TRIP_DOC = TypespaceDoc.make({
   ],
 })
 
+const INVALID_CODE_DOC = TypespaceDoc.make({
+  type: "doc",
+  content: [
+    {
+      type: "code_block",
+      attrs: { language: "TypeScript" },
+      content: [{ type: "hard_break" }],
+    },
+  ],
+})
+
+function requireSelectionEvent(event: EditorEvent) {
+  if (!EditorEvent.guards.SelectionChanged(event)) {
+    throw new Error("Expected SelectionChanged event")
+  }
+
+  return event
+}
+
 describe("createStateFromDoc", () => {
   it.effect("creates a ProseMirror EditorState from a TypespaceDoc", () =>
     Effect.gen(function* () {
@@ -90,22 +92,7 @@ describe("createStateFromDoc", () => {
 
   it.effect("fails with EditorError when pmDoc.check() rejects invalid node content", () =>
     Effect.gen(function* () {
-      const invalidDoc = TypespaceDoc.make({
-        type: "doc",
-        content: [
-          {
-            type: "code_block",
-            attrs: { language: "TypeScript" },
-            content: [{ type: "hard_break" }],
-          },
-        ],
-      })
-
-      const exit = yield* Effect.exit(createStateFromDoc(invalidDoc))
-
-      expect(Exit.isFailure(exit)).toBe(true)
-
-      const failure = yield* Effect.flip(createStateFromDoc(invalidDoc))
+      const failure = yield* Effect.flip(createStateFromDoc(INVALID_CODE_DOC))
 
       expect(failure).toBeInstanceOf(EditorError)
       expect(failure.operation).toBe("EditorEngine.createStateFromDoc")
@@ -136,52 +123,127 @@ describe("serializeState", () => {
   )
 })
 
-describe("applyPureStateAction", () => {
-  it("applies block and focus actions while returning null for LoadDoc", () => {
-    const base = makeState([{ type: "paragraph", content: [{ type: "text", text: "Hello" }] }])
+describe("applyAction", () => {
+  it.effect("loads a fresh EditorState for LoadDoc", () =>
+    Effect.gen(function* () {
+      const base = makeState([{ type: "paragraph", content: [{ type: "text", text: "Hello" }] }])
 
-    const asHeading = requireState(
-      applyPureStateAction(base, EditorAction.cases.SetBlockType.make({ kind: "heading2", blockIndex: 0 })),
-    )
+      const nextDoc = TypespaceDoc.make({
+        type: "doc",
+        content: [{ type: "callout", content: [{ type: "text", text: "Loaded" }] }],
+      })
 
-    const focusedEnd = requireState(applyPureStateAction(asHeading, EditorAction.cases.FocusEnd.make({})))
+      const loaded = requireState(
+        yield* applyAction(base, EditorAction.cases.LoadDoc.make({ doc: nextDoc, docId: "page-2" })),
+      )
 
-    expect({
-      type: focusedEnd.doc.child(0).type.name,
-      level: focusedEnd.doc.child(0).attrs.level,
-      childCount: focusedEnd.doc.childCount,
-    }).toEqual({ type: "heading", level: 2, childCount: 2 })
-    expect(
-      applyPureStateAction(
-        focusedEnd,
-        EditorAction.cases.LoadDoc.make({ doc: TypespaceDoc.make({ type: "doc", content: [{ type: "paragraph" }] }) }),
-      ),
-    ).toBeNull()
-  })
+      expect(loaded.doc.child(0).type.name).toBe("callout")
+    }),
+  )
+
+  it.effect("fails with EditorError when LoadDoc contains invalid node content", () =>
+    Effect.gen(function* () {
+      const base = makeState([{ type: "paragraph", content: [{ type: "text", text: "Hello" }] }])
+
+      const failure = yield* Effect.flip(
+        applyAction(base, EditorAction.cases.LoadDoc.make({ doc: INVALID_CODE_DOC })),
+      )
+
+      expect(failure).toBeInstanceOf(EditorError)
+      expect(failure.operation).toBe("EditorEngine.createStateFromDoc")
+    }),
+  )
+
+  it.effect("applies block conversion and focus actions", () =>
+    Effect.gen(function* () {
+      const base = makeState([{ type: "paragraph", content: [{ type: "text", text: "Hello" }] }])
+
+      const asHeading = requireState(
+        yield* applyAction(base, EditorAction.cases.SetBlockType.make({ kind: "heading2", blockIndex: 0 })),
+      )
+
+      const focusedEnd = requireState(
+        yield* applyAction(asHeading, EditorAction.cases.FocusEnd.make({})),
+      )
+
+      expect({
+        type: focusedEnd.doc.child(0).type.name,
+        level: focusedEnd.doc.child(0).attrs.level,
+        childCount: focusedEnd.doc.childCount,
+      }).toEqual({ type: "heading", level: 2, childCount: 2 })
+    }),
+  )
+
+  it.effect("applies inline mark, slash, and structural block actions", () =>
+    Effect.gen(function* () {
+      const base = selectText(
+        makeState([{ type: "paragraph", content: [{ type: "text", text: "Hello /h1" }] }]),
+        1,
+        6,
+      )
+
+      const bolded = requireState(
+        yield* applyAction(base, EditorAction.cases.ToggleMark.make({ mark: "bold" })),
+      )
+
+      const slashed = requireState(
+        yield* applyAction(
+          bolded,
+          EditorAction.cases.ApplySlashItem.make({ kind: "heading1", from: 7, to: 10 }),
+        ),
+      )
+
+      const duplicated = requireState(
+        yield* applyAction(slashed, EditorAction.cases.DuplicateBlock.make({ blockIndex: 0 })),
+      )
+
+      expect(duplicated.doc.childCount).toBe(2)
+      expect(duplicated.doc.child(0).type.name).toBe("heading")
+      expect(duplicated.doc.child(0).child(0).marks.map((mark) => mark.type.name)).toEqual(["bold"])
+    }),
+  )
 })
 
 describe("buildSelectionEvent", () => {
-  it("builds a SelectionChanged event using provided geometry, overlay gates, and optional docId", () => {
+  it("uses HEADLESS_GEOMETRY defaults with zero coordinates when geometry is omitted", () => {
     const state = selectText(
       makeState([{ type: "paragraph", content: [{ type: "text", text: "Effect" }] }]),
       1,
       7,
     )
 
-    const event = buildSelectionEvent(
-      state,
-      {
-        measureBubble: () => ({ x: 42, y: 12, placement: "above" }),
-        measureLink: () => ({ x: 0, y: 0 }),
-        measureSlash: () => ({ x: 0, y: 0 }),
-        measureBlock: () => ({ top: 8, left: 4 }),
-      },
-      "page-42",
+    const event = requireSelectionEvent(buildSelectionEvent(state))
+
+    expect({
+      docId: event.docId,
+      bubble: event.bubble,
+      activeBlock: event.activeBlock,
+    }).toEqual({
+      docId: undefined,
+      bubble: { from: 1, to: 7, x: 0, y: 0, marks: [], linkHref: null },
+      activeBlock: { index: 0, kind: "paragraph", blockCount: 1, top: 0, left: 0 },
+    })
+  })
+
+  it("builds a SelectionChanged event using provided geometry and optional docId", () => {
+    const state = selectText(
+      makeState([{ type: "paragraph", content: [{ type: "text", text: "Effect" }] }]),
+      1,
+      7,
     )
 
-    if (!EditorEvent.guards.SelectionChanged(event)) {
-      throw new Error("Expected SelectionChanged event")
-    }
+    const event = requireSelectionEvent(
+      buildSelectionEvent(
+        state,
+        {
+          measureBubble: () => ({ x: 42, y: 12, placement: "above" }),
+          measureLink: () => ({ x: 0, y: 0 }),
+          measureSlash: () => ({ x: 0, y: 0 }),
+          measureBlock: () => ({ top: 8, left: 4 }),
+        },
+        "page-42",
+      ),
+    )
 
     expect({
       docId: event.docId,
@@ -196,102 +258,62 @@ describe("buildSelectionEvent", () => {
     })
   })
 
-  it("omits activeBlock when canShowActiveBlock is false", () => {
-    const state = makeState([{ type: "paragraph", content: [{ type: "text", text: "Idle" }] }])
+  it("suppresses bubble and activeLink when canShowSelectionOverlays is false", () => {
+    const rangeState = selectText(
+      makeState([{ type: "paragraph", content: [{ type: "text", text: "Effect" }] }]),
+      1,
+      7,
+    )
 
-    const event = buildSelectionEvent(state, {
-      canShowActiveBlock: false,
-      measureBubble: () => ({ x: 0, y: 0 }),
-      measureLink: () => ({ x: 0, y: 0 }),
+    const linkState = selectText(
+      makeState([
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "Docs",
+              marks: [{ type: "link", attrs: { href: "https://typespace.dev" } }],
+            },
+          ],
+        },
+      ]),
+      3,
+    )
+
+    const zeroGeometry = {
+      canShowSelectionOverlays: false,
+      measureBubble: () => ({ x: 10, y: 20 }),
+      measureLink: () => ({ x: 10, y: 20 }),
       measureSlash: () => ({ x: 0, y: 0 }),
       measureBlock: () => ({ top: 8, left: 4 }),
-    })
-
-    if (!EditorEvent.guards.SelectionChanged(event)) {
-      throw new Error("Expected SelectionChanged event")
     }
 
+    const rangeEvent = requireSelectionEvent(buildSelectionEvent(rangeState, zeroGeometry))
+    const linkEvent = requireSelectionEvent(buildSelectionEvent(linkState, zeroGeometry))
+
+    expect(rangeEvent.bubble).toBeNull()
+    expect(linkEvent.activeLink).toBeNull()
+  })
+
+  it("suppresses slash and activeBlock when canShowSlash or canShowActiveBlock is false", () => {
+    const state = selectText(
+      makeState([{ type: "paragraph", content: [{ type: "text", text: "Hi /call" }] }]),
+      9,
+    )
+
+    const event = requireSelectionEvent(
+      buildSelectionEvent(state, {
+        canShowSlash: false,
+        canShowActiveBlock: false,
+        measureBubble: () => ({ x: 0, y: 0 }),
+        measureLink: () => ({ x: 0, y: 0 }),
+        measureSlash: () => ({ x: 10, y: 20 }),
+        measureBlock: () => ({ top: 8, left: 4 }),
+      }),
+    )
+
+    expect(event.slash).toBeNull()
     expect(event.activeBlock).toBeNull()
   })
-})
-
-describe("createEditorEngine", () => {
-  it.effect("invokes onActionApplied hook and updates currentDoc on dispatch", () =>
-    Effect.gen(function* () {
-      const appliedTags: Array<EditorAction["_tag"]> = []
-
-      const engine = yield* createEditorEngine({
-        onActionApplied: (_next, action) => {
-          appliedTags.push(action._tag)
-        },
-      })
-
-      yield* engine.dispatch(EditorAction.cases.SetBlockType.make({ kind: "callout", blockIndex: 0 }))
-      const doc = yield* engine.currentDoc
-
-      expect(appliedTags).toEqual(["SetBlockType"])
-      expect(doc.content[0]?.type).toBe("callout")
-    }).pipe(Effect.scoped),
-  )
-
-  it.effect("loads initialDoc and docId in default attach and propagates docId onto events", () =>
-    Effect.gen(function* () {
-      const engine = yield* createEditorEngine()
-
-      const initialDoc = TypespaceDoc.make({
-        type: "doc",
-        content: [{ type: "paragraph", content: [{ type: "text", text: "Attached" }] }],
-      })
-
-      const env = installFakeDom()
-      restoreHooks.push(env.restore)
-      const container = document.createElement("div")
-
-      yield* engine.attach(container, initialDoc, "doc-attached")
-      const loaded = yield* engine.currentDoc
-
-      const fiber = yield* engine.events.pipe(
-        Stream.take(3),
-        Stream.runCollect,
-        Effect.forkChild({ startImmediately: true }),
-      )
-
-      yield* engine.dispatch(EditorAction.cases.SetBlockType.make({ kind: "blockquote", blockIndex: 0 }))
-      yield* engine.dispatch(EditorAction.cases.LoadDoc.make({ doc: initialDoc, docId: "doc-reloaded" }))
-
-      const events = yield* Fiber.join(fiber)
-
-      expect(loaded).toEqual(initialDoc)
-      expect(
-        events.map((ev) =>
-          EditorEvent.match(ev, {
-            DocChanged: (changed) => ({ tag: changed._tag, docId: changed.docId }),
-            SelectionChanged: (sel) => ({ tag: sel._tag, docId: sel.docId }),
-            FocusTitleRequested: () => ({ tag: "FocusTitleRequested", docId: undefined }),
-          }),
-        ),
-      ).toEqual([
-        { tag: "DocChanged", docId: "doc-attached" },
-        { tag: "SelectionChanged", docId: "doc-attached" },
-        { tag: "SelectionChanged", docId: "doc-reloaded" },
-      ])
-    }).pipe(Effect.scoped),
-  )
-
-  it.effect("shuts down the event stream when the engine scope closes", () =>
-    Effect.gen(function* () {
-      const scope = yield* Scope.make()
-      const engine = yield* createEditorEngine().pipe(Scope.provide(scope))
-
-      const streamFiber = yield* engine.events.pipe(
-        Stream.runCollect,
-        Effect.forkChild({ startImmediately: true }),
-      )
-
-      yield* Scope.close(scope, Exit.void)
-      const collected = yield* Fiber.join(streamFiber)
-
-      expect(collected).toEqual([])
-    }),
-  )
 })

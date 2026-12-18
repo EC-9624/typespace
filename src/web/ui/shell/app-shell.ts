@@ -296,6 +296,7 @@ export const AppShell = Html.component({
         hydrated: true,
         theme: snapshot.theme,
         titleFocusSeq: 0,
+        autoFocusEditorPageId: null,
         folders: [...loadedFolders],
         pages: [...loadedPages],
         pageVersions:
@@ -406,6 +407,7 @@ export const AppShell = Html.component({
         activeView: nextActiveView,
         headerScrolled: viewChanged ? false : $.model.headerScrolled,
         titleFocusSeq: viewChanged ? 0 : $.model.titleFocusSeq,
+        autoFocusEditorPageId: viewChanged ? null : $.model.autoFocusEditorPageId,
         pendingRemoteRefresh: false,
       }
 
@@ -605,27 +607,18 @@ export const AppShell = Html.component({
         doc: defaultEmptyDoc(),
       })
 
-      const patch: Partial<AppModel> = {
+      return commitAndSave($, {
         ...CLEARED_OVERLAYS,
         searchOpen: false,
         sidebarOpen: $.model.mobileViewport ? false : $.model.sidebarOpen,
         titleFocusSeq: explicitTitle.length === 0 ? $.model.titleFocusSeq + 1 : 0,
+        autoFocusEditorPageId: explicitTitle.length > 0 ? created.id : null,
         folders: openFolderAncestors($.model.folders, validFolderId),
         pages: [created, ...$.model.pages],
         activePageId: created.id,
         activeView: fileView(created.id),
         headerScrolled: false,
-      }
-
-      if (explicitTitle.length > 0) {
-        return commitAndSave(
-          $,
-          patch,
-          DispatchEditorAction.make({ action: EditorAction.cases.FocusStart.make({}) }),
-        )
-      }
-
-      return commitAndSave($, patch)
+      })
     },
     RenamedFolder: ($, payload) =>
       commitAndSave($, {
@@ -661,6 +654,7 @@ export const AppShell = Html.component({
         sidebarOpen: $.model.mobileViewport ? false : $.model.sidebarOpen,
         headerScrolled: false,
         titleFocusSeq: 0,
+        autoFocusEditorPageId: null,
         pages: [duplicate, ...$.model.pages],
         activePageId: duplicate.id,
         activeView: fileView(duplicate.id),
@@ -726,6 +720,10 @@ export const AppShell = Html.component({
           activeView: nextView,
           headerScrolled: viewChanged ? false : $.model.headerScrolled,
           titleFocusSeq: viewChanged ? 0 : $.model.titleFocusSeq,
+          autoFocusEditorPageId:
+            viewChanged || $.model.autoFocusEditorPageId === payload.pageId
+              ? null
+              : $.model.autoFocusEditorPageId,
           conflict: nextConflict,
           dirtyPageId: nextDirtyPageId,
           undoEntry,
@@ -791,6 +789,7 @@ export const AppShell = Html.component({
           activeView: nextView,
           headerScrolled: viewChanged ? false : $.model.headerScrolled,
           titleFocusSeq: viewChanged ? 0 : $.model.titleFocusSeq,
+          autoFocusEditorPageId: viewChanged ? null : $.model.autoFocusEditorPageId,
           undoEntry,
         },
         ScheduleUndoDismiss.make(),
@@ -879,6 +878,7 @@ export const AppShell = Html.component({
             activeLink: selEvent.activeLink,
             slash: selEvent.slash,
             activeBlock: selEvent.activeBlock,
+            autoFocusEditorPageId: clearAutoFocusForActivePage($.model),
           })
         },
         FocusTitleRequested: () => {
@@ -886,6 +886,7 @@ export const AppShell = Html.component({
 
           return $.evolve({
             titleFocusSeq: $.model.titleFocusSeq + 1,
+            autoFocusEditorPageId: clearAutoFocusForActivePage($.model),
           })
         },
       }),
@@ -923,6 +924,7 @@ export const AppShell = Html.component({
         activeView: restored.activeView,
         headerScrolled: viewChanged ? false : $.model.headerScrolled,
         titleFocusSeq: viewChanged ? 0 : $.model.titleFocusSeq,
+        autoFocusEditorPageId: viewChanged ? null : $.model.autoFocusEditorPageId,
         undoEntry: null,
       }
 
@@ -962,7 +964,12 @@ function navigateToView($: AppStep, nextView: WorkspaceView, extraPatch: Partial
     activeView: nextView,
     headerScrolled: false,
     titleFocusSeq: 0,
+    autoFocusEditorPageId: null,
   })
+}
+
+function clearAutoFocusForActivePage(model: AppModel): PageId | null {
+  return model.autoFocusEditorPageId === model.activePageId ? null : model.autoFocusEditorPageId
 }
 
 function loadDocCmd(doc: Page["doc"], docId: PageId) {
@@ -975,6 +982,7 @@ function scheduleActivePageEdit($: AppStep, updater: (page: Page) => Page) {
   return $.evolve({
     pages: updateById($.model.pages, $.model.activePageId, updater),
     dirtyPageId: $.model.activePageId,
+    autoFocusEditorPageId: clearAutoFocusForActivePage($.model),
     savePending: true,
     saveStatus: $.model.saveStatus === "error" ? "error" : "idle",
   }).run(ScheduleDebouncedSave.make())

@@ -274,6 +274,7 @@ describe("buildInitialModel", () => {
     expect({
       theme: model.theme,
       hydrated: model.hydrated,
+      autoFocusEditorPageId: model.autoFocusEditorPageId,
       saveInFlight: model.saveInFlight,
       saveQueued: model.saveQueued,
       dirtyPageId: model.dirtyPageId,
@@ -285,6 +286,7 @@ describe("buildInitialModel", () => {
     }).toEqual({
       theme: "light",
       hydrated: false,
+      autoFocusEditorPageId: null,
       saveInFlight: false,
       saveQueued: false,
       dirtyPageId: null,

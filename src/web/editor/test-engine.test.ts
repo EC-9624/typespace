@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from "@effect/vitest"
-import { Effect, Fiber, Stream } from "effect"
+import { Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import { TypespaceDoc, defaultEmptyDoc, seedPages } from "../../shared/domain/document.ts"
 import { EditorAction, EditorEngineService, EditorError, EditorEvent } from "./contract.ts"
-import { editorEngineHeadlessLayer } from "./engine-headless.ts"
+import { editorEngineHeadlessLayer } from "./test-engine.ts"
 import { installFakeDom } from "./test-helpers.ts"
 
 const restoreHooks: Array<() => void> = []
@@ -247,5 +247,83 @@ describe("editorEngineHeadlessLayer", () => {
       expect(normalized).toEqual(defaultEmptyDoc())
       expect(error).toBeInstanceOf(EditorError)
     }).pipe(Effect.scoped, Effect.provide(editorEngineHeadlessLayer)),
+  )
+
+  it.effect("emits no events when a dispatched action is a no-op", () =>
+    Effect.gen(function* () {
+      const engine = yield* EditorEngineService
+
+      yield* engine.dispatch(
+        EditorAction.cases.LoadDoc.make({
+          doc: TypespaceDoc.make({
+            type: "doc",
+            content: [{ type: "paragraph", content: [{ type: "text", text: "Only block" }] }],
+          }),
+          docId: "page-noop",
+        }),
+      )
+
+      const events = yield* collectEvents(1, (currentEngine) =>
+        Effect.gen(function* () {
+          yield* currentEngine.dispatch(
+            EditorAction.cases.MoveBlock.make({ blockIndex: 0, direction: "up" }),
+          )
+          yield* currentEngine.dispatch(EditorAction.cases.FocusEnd.make({}))
+        }),
+      )
+
+      const onlyEvent = requireSelectionEvent(events[0])
+
+      expect(events.length).toBe(1)
+      expect(onlyEvent.docId).toBe("page-noop")
+    }).pipe(Effect.provide(editorEngineHeadlessLayer)),
+  )
+
+  it.effect("clears docId on subsequent events when LoadDoc omits docId", () =>
+    Effect.gen(function* () {
+      const engine = yield* EditorEngineService
+
+      yield* engine.dispatch(
+        EditorAction.cases.LoadDoc.make({ doc: defaultEmptyDoc(), docId: "page-1" }),
+      )
+
+      const events = yield* collectEvents(3, (currentEngine) =>
+        Effect.gen(function* () {
+          yield* currentEngine.dispatch(EditorAction.cases.LoadDoc.make({ doc: defaultEmptyDoc() }))
+          yield* currentEngine.dispatch(
+            EditorAction.cases.SetBlockType.make({ kind: "callout", blockIndex: 0 }),
+          )
+        }),
+      )
+
+      const loadSelection = requireSelectionEvent(events[0])
+      const editSelection = requireSelectionEvent(events[2])
+
+      expect(loadSelection.docId).toBeUndefined()
+      expect(EditorEvent.guards.DocChanged(events[1]) ? events[1].docId : "unexpected").toBeUndefined()
+      expect(editSelection.docId).toBeUndefined()
+    }).pipe(Effect.provide(editorEngineHeadlessLayer)),
+  )
+
+  it.effect("shuts down the event stream when the layer scope closes", () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make()
+      const services = yield* Layer.buildWithScope(editorEngineHeadlessLayer, scope)
+
+      const collected = yield* Effect.gen(function* () {
+        const engine = yield* EditorEngineService
+
+        const streamFiber = yield* engine.events.pipe(
+          Stream.runCollect,
+          Effect.forkChild({ startImmediately: true }),
+        )
+
+        yield* Scope.close(scope, Exit.void)
+
+        return yield* Fiber.join(streamFiber)
+      }).pipe(Effect.provide(services))
+
+      expect(collected).toEqual([])
+    }),
   )
 })
